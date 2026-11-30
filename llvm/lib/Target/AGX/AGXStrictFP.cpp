@@ -106,6 +106,12 @@ struct Term {
   Value *E;
 };
 
+static cl::opt<bool> CompareOnEqual(
+    "agx-ieee-compare-on-equal", cl::init(true), cl::Hidden,
+    cl::desc("IEEE comparisons of operands that may be denormal: the integer "
+             "keys where the hardware sees the operands equal, its own result "
+             "otherwise (not where both have a zero exponent)"));
+
 /// Builds the integer implementations at the builder's insertion point.
 static cl::opt<bool> ClassKey(
     "agx-ieee-class-key", cl::init(true), cl::Hidden,
@@ -835,7 +841,11 @@ public:
       if (Value *R = compareZero(CmpInst::getSwappedPredicate(P), Y))
         return R;
     Value *XB = bits(X), *YB = bits(Y);
-    Value *Both = B.CreateAnd(expZero(XB), expZero(YB));
+    // The hardware's comparison is right unless it sees the operands equal
+    // (both flushed to zero, or equal): then the integer keys (an order of
+    // all non-NaN values) decide; a NaN operand is never seen equal.
+    Value *Both = CompareOnEqual ? B.CreateFCmpOEQ(X, Y)
+                                 : B.CreateAnd(expZero(XB), expZero(YB));
     Value *VX = denormalOrder(XB), *VY = denormalOrder(YB);
     Value *Int;
     switch (P) {
@@ -1305,6 +1315,50 @@ static bool factorTests(Instruction &I, SoftFloat &SF, IRBuilderBase &B,
   return false;
 }
 
+static cl::opt<bool> RunDenormalFlags(
+    "agx-ieee-run-denormal-flags", cl::init(true), cl::Hidden,
+    cl::desc("IEEE runs: an operand that an earlier run's join gives (its "
+             "hardware result or its exact path's) is tested for denormals "
+             "by that run's condition (its exact path taken), once per run, "
+             "not by a test of its bits"));
+
+namespace {
+/// A run's join (lowerIEEEGroup): its float results are phis of the
+/// hardware result, never denormal, and the exact path's; the run's
+/// condition (whether it took the exact path) bounds whether any is.
+struct RunJoin {
+  Value *Bad;
+};
+} // namespace
+
+static SmallVector<std::unique_ptr<RunJoin>, 16> RunJoins;
+static DenseMap<const Value *, RunJoin *> JoinOf;
+/// The earlier runs whose conditions the run being collected already tests.
+static SmallPtrSet<RunJoin *, 8> FlagsInRun;
+/// The earlier runs that give the run being collected enough operands for
+/// their condition to replace the operands' own tests.
+static SmallPtrSet<RunJoin *, 8> FlagRuns;
+
+static cl::opt<unsigned> RunDenormalFlagsMin(
+    "agx-ieee-run-denormal-flags-min", cl::init(3), cl::Hidden,
+    cl::desc("Fewest operands of a run from one earlier run for that run's "
+             "condition to stand for their denormal tests (one operand's "
+             "test merges with the others' as a minimum of keys)"));
+
+/// Operand V's denormal test in a run being collected: an earlier run's
+/// result is that run's flag, once per run (nullptr: no test needed, the
+/// run tests the flag already); else the test of its bits.
+static Value *operandDenormal(Value *V, Value *VB, SoftFloat &SF) {
+  if (RunDenormalFlags && SPMode == SlowPathMode::Collect)
+    if (auto It = JoinOf.find(V);
+        It != JoinOf.end() && FlagRuns.contains(It->second)) {
+      if (!FlagsInRun.insert(It->second).second)
+        return nullptr;
+      return It->second->Bad;
+    }
+  return SF.isDenormal(VB);
+}
+
 template <typename CondFn, typename SlowFn>
 static void lowerWithSlowPath(Instruction &I, CondFn BuildCond,
                               SlowFn BuildSlow) {
@@ -1553,7 +1607,9 @@ static bool lowerIEEE(Instruction &I) {
             // (the factors' tests are Den already where they are shared)
             if (operandNotDenormal(I, K++) || (Shared && K <= 2))
               continue;
-            Value *D = SF.isDenormal(VB);
+            Value *D = operandDenormal(I.getOperand(K - 1), VB, SF);
+            if (!D)
+              continue;
             Den = Den ? B.CreateOr(Den, D) : D;
           }
           if (!Den)
@@ -2085,6 +2141,20 @@ static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
     FastVals.push_back(I);
   SPMode = SlowPathMode::Collect;
   SPInvalid.clear();
+  FlagsInRun.clear();
+  FlagRuns.clear();
+  {
+    DenseMap<RunJoin *, unsigned> Count;
+    SmallPtrSet<Value *, 16> Seen;
+    for (Instruction *I : Region)
+      if (Members.contains(I))
+        for (Value *Op : I->operands())
+          if (auto It = JoinOf.find(Op); It != JoinOf.end() && Seen.insert(Op).second)
+            ++Count[It->second];
+    for (auto [R, N] : Count)
+      if (N >= RunDenormalFlagsMin)
+        FlagRuns.insert(R);
+  }
   Value *Bad = nullptr;
   for (auto [I, FV] : zip(Region, FastVals)) {
     if (!Members.contains(I))
@@ -2152,6 +2222,9 @@ static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
         if (auto *EI = dyn_cast<Instruction>(E))
           NewWork.push_back(EI);
   IRBuilder<> B(Join, Join->begin());
+  auto RJ = std::make_unique<RunJoin>();
+  RJ->Bad = Bad;
+  bool Exported = false;
   for (unsigned K = 0; K < Region.size(); ++K) {
     Value *F = FastVals[K], *E = ExactVals[K];
     if (!F || !E || F->getType()->isVoidTy())
@@ -2164,9 +2237,18 @@ static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
       return UI && UI != Phi && UI->getParent() != Head &&
              UI->getParent() != Then;
     });
-    if (Phi->use_empty())
+    if (Phi->use_empty()) {
       Phi->eraseFromParent();
+      continue;
+    }
+    // (a member's result: its hardware value is never denormal)
+    if (isF32(Phi) && Members.contains(Region[K]) && GroupFast.count(F)) {
+      JoinOf[Phi] = RJ.get();
+      Exported = true;
+    }
   }
+  if (Exported)
+    RunJoins.push_back(std::move(RJ));
 }
 
 /// Operations whose IEEE lowering tests their operands for denormals (and
@@ -2197,7 +2279,7 @@ static cl::opt<bool> GroupTrailing(
              "run's results as never denormal"));
 
 static cl::opt<unsigned> IEEEGroupLiveIns(
-    "agx-ieee-group-live-ins", cl::init(6), cl::Hidden,
+    "agx-ieee-group-live-ins", cl::init(8), cl::Hidden,
     cl::desc("Most operands of a run of IEEE binary32 operations checked "
              "together that would otherwise die inside it (the exact path "
              "keeps them live to its end)"));
@@ -2465,6 +2547,8 @@ bool AGXStrictFP::runOnFunction(Function &F) {
   }
   GroupFast.clear();
   OperandNotDenormal.clear();
+  JoinOf.clear();
+  RunJoins.clear();
   return Changed;
 }
 

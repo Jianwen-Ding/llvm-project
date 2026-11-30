@@ -980,8 +980,12 @@ between the members that depend on them are part of the run (copied into the
 exact path, IEEE ones lowered there too); a call that is convergent (a
 SIMD-group shuffle), a memory access, a division, a square root or a
 ``log2`` ends it, and so do the operands that would die inside a run but must
-live to its end for the exact path, beyond ``-agx-ieee-group-live-ins`` (6:
-each costs a register where the run ends).
+live to its end for the exact path, beyond ``-agx-ieee-group-live-ins`` (8:
+each costs a register where the run ends). A run's results reach later runs
+through phis of the hardware result and the exact path's; where a later run
+takes three or more of one earlier run's results, that run's condition (it
+took its exact path) stands for their denormal tests, tested once
+(``-agx-ieee-run-denormal-flags``).
 
 Operands that are never denormal by what computes them (conversions from
 integers and from ``half``, square roots, reciprocal square roots, roundings
@@ -991,9 +995,11 @@ compared with zero as floats. Denormal and zero tests read ``0xfffffe -
 of a product that may both be denormal (one of them in no other product) are
 tested on the unsigned minimum of their two keys: below ``0xfffffd`` one is
 denormal, ``0xfffffe`` one is zero and neither denormal. ``x + 0``
-is ``x`` with ``-0`` made ``+0`` (a select, no hardware addition). Where both
-operands of a comparison have a zero exponent it compares their bits as signed
-integers, a negative ``x`` as ``0x80000000 - x`` (``-0`` is ``0``); a comparison
+is ``x`` with ``-0`` made ``+0`` (a select, no hardware addition). Where the
+hardware sees the operands of a comparison equal (both flushed to zero, or
+equal) it compares their bits as signed integers, a negative ``x`` as
+``0x80000000 - x`` (``-0`` is ``0``: an order of all non-NaN values), and keeps
+its own result otherwise (``-agx-ieee-compare-on-equal``); a comparison
 with zero tests the bits alone (equality ``0xfffffe - 2|x| == 0xfffffe``,
 above zero ``x - 1 <u 0x7f800000``, below zero ``x - 0x80000001 <u
 0x7f800000``), without the hardware comparison.

@@ -2,13 +2,15 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -verify-machineinstrs < %s -o /dev/null
 
 ; IEEE comparisons of operands that may be denormal (the hardware compares
-; them as zero): where both have a zero exponent, the operands' bits as signed
-; integers, -|x| for a negative x being 0x80000000 - x (no mask; -0 is 0, as
-; +0). A comparison with zero needs no hardware compare: equality is a zero
+; them as zero): where the hardware sees them equal (both flushed to zero, or
+; equal), the operands' bits as signed integers, -|x| for a negative x being
+; 0x80000000 - x (no mask; -0 is 0, as +0; an order of all non-NaN values);
+; the hardware's result otherwise. A comparison with zero needs no hardware compare: equality is a zero
 ; test of the bits, above / below zero a range of them.
 
 ; CHECK-LABEL: define agx_kernel void @gt(
 ; CHECK:         %c = fcmp ogt float %x, %y
+; CHECK:         [[EQ:%.*]] = fcmp oeq float %x, %y
 ; CHECK:         [[XN:%.*]] = icmp slt i32 [[XB:%.*]], 0
 ; CHECK-NEXT:    [[XM:%.*]] = sub i32 -2147483648, [[XB]]
 ; CHECK-NEXT:    [[XK:%.*]] = select i1 [[XN]], i32 [[XM]], i32 [[XB]]
@@ -16,7 +18,7 @@
 ; CHECK-NEXT:    [[YM:%.*]] = sub i32 -2147483648, [[YB]]
 ; CHECK-NEXT:    [[YK:%.*]] = select i1 [[YN]], i32 [[YM]], i32 [[YB]]
 ; CHECK-NEXT:    [[GT:%.*]] = icmp sgt i32 [[XK]], [[YK]]
-; CHECK-NEXT:    select i1 %{{[0-9]+}}, i1 [[GT]], i1 %c
+; CHECK-NEXT:    select i1 [[EQ]], i1 [[GT]], i1 %c
 define agx_kernel void @gt(ptr addrspace(1) %out, float %x, float %y) {
   %c = fcmp ogt float %x, %y, !agx.keep-denormals !0
   %z = zext i1 %c to i32
