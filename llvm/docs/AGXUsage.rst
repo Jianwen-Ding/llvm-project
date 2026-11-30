@@ -668,10 +668,18 @@ cannot be counted and the unroller leaves it alone. An innermost loop of one
 block that loads device memory and that the unrolling preferences would unroll
 with a remainder runs as two copies: where the stride ``s`` is positive and
 neither the start nor the bound exceeds ``INT_MAX - s`` (``UINT_MAX`` for an
-unsigned bound), a copy whose ``add`` has no wrap, which the unroller counts
-(dividing by the stride once) and unrolls, and the loop as it was
-(``AGXStrideLoopVersioning``, ``-agx-stride-loop-versioning``; not for a
-constant stride, double arithmetic or convergent operations).
+unsigned bound; ``16 s`` for the masked copies below), a copy whose ``add``
+has no wrap, and the loop as it was (``AGXStrideLoopVersioning``,
+``-agx-stride-loop-versioning``; not for a constant stride, double arithmetic
+or convergent operations). Where the loop's block holds only pure
+instructions and loads whose addresses come from the index, the copy is
+unrolled there by the preferences' factor (at most 8,
+``-agx-stride-loop-masked-max``) as masked copies: copy ``k`` reads at ``i +
+k s`` where that is below the bound and at ``i`` otherwise (the first copy's
+index, so its loads stay in bounds), and its new running values are selected
+only where its index is below the bound; there is no remainder loop
+(``-agx-stride-loop-masked``). Otherwise the unroller counts the copy (dividing
+by the stride once) and unrolls it with a remainder loop.
 
 In each block of an innermost loop, the device loads and the arithmetic that
 only computes their addresses move ahead of the block's other work, keeping
