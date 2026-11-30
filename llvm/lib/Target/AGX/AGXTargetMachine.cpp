@@ -82,6 +82,8 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAGXTarget() {
   initializeAGXHoistGuardedLoadsPass(PR);
   initializeAGXAliasVersioningPass(PR);
   initializeAGXWideIndexVersioningPass(PR);
+  initializeAGXClusterLoopLoadsPass(PR);
+  initializeAGXBatchGuardedLoadsPass(PR);
   initializeAGXAlignmentVersioningPass(PR);
   initializeAGXNarrowInductionsPass(PR);
   initializeAGXSplitWideAccumulatorsPass(PR);
@@ -240,8 +242,18 @@ void AGXTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
   // (L15-E731).
   PB.registerVectorizerStartEPCallback(
       [](FunctionPassManager &FPM, OptimizationLevel Level) {
-        if (Level != OptimizationLevel::O0)
+        if (Level != OptimizationLevel::O0) {
           FPM.addPass(AGXMarkExpsBelowMaxPass());
+          FPM.addPass(AGXStrideLoopVersioningPass());
+        }
+      });
+  PB.registerPipelineParsingCallback(
+      [](StringRef Name, FunctionPassManager &FPM,
+         ArrayRef<PassBuilder::PipelineElement>) {
+        if (Name != "agx-stride-loop-versioning")
+          return false;
+        FPM.addPass(AGXStrideLoopVersioningPass());
+        return true;
       });
   PB.registerPipelineParsingCallback(
       [](StringRef Name, FunctionPassManager &FPM,
@@ -1136,6 +1148,13 @@ void AGXPassConfig::addIRPasses() {
   addPass(createAGXLowerFPEnvPass());
   addPass(createAGXSoftF64Pass());
   addPass(createAGXCodeGenPreparePass());
+  // Guarded taps' loads together, their work after the last guard; and a
+  // loop's device loads ahead of its work, before the IEEE checks' slow
+  // paths divide the loop into blocks.
+  if (getOptLevel() != CodeGenOptLevel::None) {
+    addPass(createAGXBatchGuardedLoadsPass());
+    addPass(createAGXClusterLoopLoadsPass());
+  }
   // Software IEEE binary32 arithmetic and canonical NaNs, when enabled.
   addPass(createAGXStrictFPPass());
 
@@ -1201,6 +1220,9 @@ bool AGXPassConfig::addPreISel() {
   addPass(createAGXAnnotateControlFlowPass());
   // Before LCSSA, which would put phis between addresses and their uses.
   addPass(createAGXSinkAddressesPass());
+  // After it, which copies address arithmetic next to the accesses.
+  if (getOptLevel() != CodeGenOptLevel::None)
+    addPass(createAGXClusterLoopLoadsPass());
   addPass(createLCSSAPass());
   return false;
 }

@@ -18,6 +18,8 @@
 ; CHECK-NEXT:    bitcast float %m to i32
 ; CHECK-NEXT:    bitcast float %z to i32
 ; CHECK-NEXT:    bitcast float %w to i32
+; CHECK-NEXT:    fcmp oeq float %m, 0.000000e+00
+; CHECK:         icmp eq i32 {{.*}}, 16777214
 ; CHECK-NEXT:    shl i32
 ; CHECK-NEXT:    sub i32 16777214,
 ; CHECK-NEXT:    icmp ult i32 {{.*}}, 16777213
@@ -53,6 +55,8 @@ define agx_kernel void @run(ptr addrspace(1) %out, float %x, float %y, float %z,
 ; CHECK-NEXT:    bitcast float %c to i32
 ; CHECK-NEXT:    bitcast float %y to i32
 ; CHECK-NEXT:    bitcast float %x to i32
+; CHECK-NEXT:    fcmp oeq float %c, 0.000000e+00
+; CHECK:         icmp eq i32 {{.*}}, 16777214
 ; CHECK-NEXT:    shl i32
 ; CHECK-NEXT:    sub i32 16777214,
 ; CHECK-NEXT:    icmp ult i32 {{.*}}, 16777213
@@ -81,6 +85,26 @@ define agx_kernel void @unchecked(ptr addrspace(1) %out, float %x) {
   %a = fadd float %x, 0.0, !agx.keep-denormals !0
   %b = fadd float %a, 1.0, !agx.keep-denormals !0
   store float %b, ptr addrspace(1) %out
+  ret void
+}
+
+
+; The run's last members' hardware results are never denormal where the
+; run's check passes, also where an operation before the run took a slow path
+; of its own (which moves the run to a new block), and also for an operation
+; after the members with an IEEE lowering of its own that ends the run (the
+; reciprocal square root stays in it): no scaling of its operand there.
+; CHECK-LABEL: define agx_kernel void @after_div(
+; CHECK:         %s = fadd float %m, %y
+; CHECK:         %r = call float @llvm.agx.rsqrt.f32(float %s)
+; CHECK-NOT:     uitofp
+; CHECK:         br i1
+define agx_kernel void @after_div(ptr addrspace(1) %out, float %a, float %b, float %x, float %y) {
+  %d = fdiv float %a, %b, !agx.keep-denormals !0
+  %m = fmul float %d, %x, !agx.keep-denormals !0
+  %s = fadd float %m, %y, !agx.keep-denormals !0
+  %r = call float @llvm.agx.rsqrt.f32(float %s), !agx.keep-denormals !0
+  store float %r, ptr addrspace(1) %out
   ret void
 }
 

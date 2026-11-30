@@ -662,6 +662,35 @@ for ``j`` was loaded before the loop (``AGXHoistGuardedLoads``,
 then issues the loads of its unrolled copies together instead of one after
 another.
 
+A block-stride or grid-stride loop as a PTX front end gives it steps a 32-bit
+index by a runtime amount with an ``add`` that may wrap, so its iterations
+cannot be counted and the unroller leaves it alone. An innermost loop of one
+block that loads device memory and that the unrolling preferences would unroll
+with a remainder runs as two copies: where the stride ``s`` is positive and
+neither the start nor the bound exceeds ``INT_MAX - s`` (``UINT_MAX`` for an
+unsigned bound), a copy whose ``add`` has no wrap, which the unroller counts
+(dividing by the stride once) and unrolls, and the loop as it was
+(``AGXStrideLoopVersioning``, ``-agx-stride-loop-versioning``; not for a
+constant stride, double arithmetic or convergent operations).
+
+In each block of an innermost loop, the device loads and the arithmetic that
+only computes their addresses move ahead of the block's other work, keeping
+their order with stores, atomics, barriers and calls, where other work sits
+between them (``AGXClusterLoopLoads``, ``-agx-loop-loads-ahead``, at most 16
+loads; before the IEEE checks divide the block, and again before instruction
+selection): the copies of an unrolled loop whose work depends on the previous
+copy's (a running maximum) issue their loads back to back, where the machine
+scheduler kept each next to its reader.
+
+A chain of guarded blocks of loads and work, each joining before the next
+guard (a convolution's taps inside the image), has its work moved after the
+last guard as selects on the guards, the loads reaching it through phis that
+are zero where a guard skips them (``AGXBatchGuardedLoads``,
+``-agx-guarded-loads-ahead``): the guarded blocks keep only their loads and
+their addresses, which then issue before the first wait. The moved work is
+pure (no memory access, nothing convergent, no division); a guard or an
+address that needs it ends the chain.
+
 Memory loads, stack loads and atomics complete asynchronously. A ``wait`` is
 inserted before the first instruction that reads or overwrites a pending
 result, before barriers and at the end of each block.
@@ -936,8 +965,9 @@ path (so that it needs no more registers than without runs). Inside a run the
 members' results are never denormal where the run's check passes (the
 hardware flushes its results, and the check fails where the exact result is
 denormal), so they get no denormal tests there: an fma's check tests only its
-other operands, a reciprocal square root or a rounding of one is the hardware
-operation, and its zero test is a float comparison. The pure operations
+other operands, a reciprocal square root, a rounding or a comparison of one is
+the hardware operation (also right after the run's last member: such an
+operation stays in the run), and its zero test is a float comparison. The pure operations
 between the members that depend on them are part of the run (copied into the
 exact path, IEEE ones lowered there too); a call that is convergent (a
 SIMD-group shuffle), a memory access, a division, a square root or a
@@ -949,8 +979,16 @@ Operands that are never denormal by what computes them (conversions from
 integers and from ``half``, square roots, reciprocal square roots, roundings
 to integers, through selects and phis) are not tested for denormals, and are
 compared with zero as floats. Denormal and zero tests read ``0xfffffe -
-2|x|``, one ``isub`` with a shifted operand that both tests share. ``x + 0``
-is ``x`` with ``-0`` made ``+0`` (a select, no hardware addition).
+2|x|``, one ``isub`` with a shifted operand that both tests share; the factors
+of a product that may both be denormal (one of them in no other product) are
+tested on the unsigned minimum of their two keys: below ``0xfffffd`` one is
+denormal, ``0xfffffe`` one is zero and neither denormal. ``x + 0``
+is ``x`` with ``-0`` made ``+0`` (a select, no hardware addition). Where both
+operands of a comparison have a zero exponent it compares their bits as signed
+integers, a negative ``x`` as ``0x80000000 - x`` (``-0`` is ``0``); a comparison
+with zero tests the bits alone (equality ``0xfffffe - 2|x| == 0xfffffe``,
+above zero ``x - 1 <u 0x7f800000``, below zero ``x - 0x80000001 <u
+0x7f800000``), without the hardware comparison.
 
 Measured on the functional simulator, per SIMD-group and operation with
 normal operands in a dependent chain, ``ieee-fp32`` adds about 2.3

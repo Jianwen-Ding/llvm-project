@@ -1,9 +1,11 @@
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-sched-keep-occupancy-need=0 -agx-sched-loads-first-min-groups=0 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-sched-keep-occupancy-need=0 -agx-sched-original-order-loads-first=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-sched-keep-occupancy-need=0 -agx-sched-loads-first-limit=0 < %s | FileCheck %s --check-prefix=DEF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-sched-keep-occupancy-need=0 < %s | FileCheck %s --check-prefix=LIM
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s --check-prefix=NEED
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants < %s | FileCheck %s --check-prefix=UNIF
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-loop-loads-ahead=0 -O3 -agx-sched-keep-occupancy-need=0 -agx-sched-loads-first-min-groups=0 < %s | FileCheck %s
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-loop-loads-ahead=0 -O3 -agx-sched-keep-occupancy-need=0 -agx-sched-original-order-loads-first=0 < %s | FileCheck %s --check-prefix=OFF
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-loop-loads-ahead=0 -O3 -agx-sched-keep-occupancy-need=0 -agx-sched-loads-first-limit=0 < %s | FileCheck %s --check-prefix=DEF
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-loop-loads-ahead=0 -O3 -agx-sched-keep-occupancy-need=0 < %s | FileCheck %s --check-prefix=LIM
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-loop-loads-ahead=0 -O3 < %s | FileCheck %s --check-prefix=NEED
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-loop-loads-ahead=0 -O3 -agx-uniform-constants < %s | FileCheck %s --check-prefix=UNIF
+; (-agx-loop-loads-ahead=0: the order the scheduler chooses itself, which
+; AGXClusterLoopLoads's loads ahead of the loop's work would otherwise set.)
 ;
 ; MLIR's attention decode (mlir/utils/agx-kernels/bench/attn_decode_f16):
 ; its loop's free schedule needs registers that cut its resident groups, so

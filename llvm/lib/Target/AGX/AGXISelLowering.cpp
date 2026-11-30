@@ -1912,10 +1912,112 @@ static cl::opt<bool> SelectBooleanLogic(
 /// materializing the comparison's 0/1 and then the and / or. The select
 /// reads the compared pair and b: at most one issue cycle more than the
 /// comparison alone (three 32-bit registers), which is what the and took.
+static cl::opt<bool> SelectBooleanLogic16(
+    "agx-select-boolean-logic16",
+    cl::desc("and / or of a comparison and a 16-bit truth value (a promoted "
+             "i1: chains of selects, as IEEE checks build) as one select"),
+    cl::init(true), cl::Hidden);
+
+/// Whether V (i16) is 0 or 1: a promoted i1 made by comparisons, 0 / 1
+/// constants, selects between such values and and / or / xor of them. Long
+/// select chains (the IEEE checks of a run of operations, each falling back
+/// to the run's condition so far) are deeper than computeKnownBits looks;
+/// each node is visited once, at most Budget of them.
+static bool isTruth16(SDValue V, SelectionDAG &DAG,
+                      DenseMap<SDNode *, bool> &Memo, unsigned &Budget) {
+  if (auto *C = dyn_cast<ConstantSDNode>(V))
+    return C->getZExtValue() <= 1;
+  if (V.getValueType() != MVT::i16 || V.getResNo() != 0)
+    return false;
+  if (auto It = Memo.find(V.getNode()); It != Memo.end())
+    return It->second;
+  if (Budget == 0)
+    return false;
+  --Budget;
+  Memo[V.getNode()] = false; // (cycles cannot occur; a revisit is pending)
+  bool R = false;
+  switch (V.getOpcode()) {
+  case ISD::SETCC:
+    R = true;
+    break;
+  case ISD::TRUNCATE: {
+    SDValue X = V.getOperand(0);
+    R = X.getValueType() == MVT::i32 &&
+        (X.getOpcode() == ISD::SETCC ||
+         DAG.computeKnownBits(X).countMaxActiveBits() <= 1);
+    break;
+  }
+  case ISD::SELECT:
+  case AGXISD::TRUTH_SELECT:
+    R = isTruth16(V.getOperand(1), DAG, Memo, Budget) &&
+        isTruth16(V.getOperand(2), DAG, Memo, Budget);
+    break;
+  case ISD::AND:
+  case ISD::OR:
+  case ISD::XOR:
+    R = isTruth16(V.getOperand(0), DAG, Memo, Budget) &&
+        isTruth16(V.getOperand(1), DAG, Memo, Budget);
+    break;
+  default:
+    R = DAG.computeKnownBits(V).countMaxActiveBits() <= 1;
+    break;
+  }
+  Memo[V.getNode()] = R;
+  return R;
+}
+
+static bool isTruth16(SDValue V, SelectionDAG &DAG) {
+  DenseMap<SDNode *, bool> Memo;
+  unsigned Budget = 96;
+  return isTruth16(V, DAG, Memo, Budget);
+}
+
+/// The 16-bit forms: or(trunc(setcc), b) is setcc ? 1 : b and
+/// and(trunc(setcc), b) is setcc ? b : 0 for a truth value b, one
+/// compare-select writing the half; and the low bit of an any-extended
+/// truth value is its zero extension.
+static SDValue performBooleanLogic16(SDNode *N, SelectionDAG &DAG) {
+  SDLoc DL(N);
+  if (N->getValueType(0) == MVT::i32 && N->getOpcode() == ISD::AND &&
+      isOneConstant(N->getOperand(1)) &&
+      N->getOperand(0).getOpcode() == ISD::ANY_EXTEND &&
+      N->getOperand(0).getOperand(0).getValueType() == MVT::i16 &&
+      isTruth16(N->getOperand(0).getOperand(0), DAG))
+    return DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i32,
+                       N->getOperand(0).getOperand(0));
+  if (N->getValueType(0) != MVT::i16 || N->getOpcode() == ISD::XOR)
+    return SDValue();
+  for (unsigned I = 0; I < 2; ++I) {
+    SDValue T = N->getOperand(I), B = N->getOperand(1 - I);
+    if (T.getOpcode() != ISD::TRUNCATE || !T.hasOneUse())
+      continue;
+    SDValue C = T.getOperand(0);
+    if (C.getOpcode() != ISD::SETCC || C.getValueType() != MVT::i32 ||
+        !C.hasOneUse())
+      continue;
+    EVT CT = C.getOperand(0).getValueType();
+    if (CT != MVT::i32 && CT != MVT::f32)
+      continue;
+    if (!isTruth16(B, DAG))
+      continue;
+    SDValue Zero = DAG.getConstant(0, DL, MVT::i16);
+    SDValue One = DAG.getConstant(1, DL, MVT::i16);
+    // (TRUTH_SELECT: its patterns take 0 / 1 as immediate arms)
+    return N->getOpcode() == ISD::AND
+               ? DAG.getNode(AGXISD::TRUTH_SELECT, DL, MVT::i16, C, B, Zero)
+               : DAG.getNode(AGXISD::TRUTH_SELECT, DL, MVT::i16, C, One, B);
+  }
+  return SDValue();
+}
+
 static SDValue performBooleanLogicCombine(SDNode *N,
                                           TargetLowering::DAGCombinerInfo &DCI) {
-  if (!SelectBooleanLogic || !DCI.isAfterLegalizeDAG() ||
-      N->getValueType(0) != MVT::i32)
+  if (!SelectBooleanLogic || !DCI.isAfterLegalizeDAG())
+    return SDValue();
+  if (SelectBooleanLogic16)
+    if (SDValue V = performBooleanLogic16(N, DCI.DAG))
+      return V;
+  if (N->getValueType(0) != MVT::i32)
     return SDValue();
   SelectionDAG &DAG = DCI.DAG;
   for (unsigned I = 0; I < 2; ++I) {

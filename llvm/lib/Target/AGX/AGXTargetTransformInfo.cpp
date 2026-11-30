@@ -1223,6 +1223,10 @@ void AGXTTIImpl::getUnrollingPreferences(
       }
       if (Light && Far && Insts <= 24) {
         UP.Partial = UP.Runtime = true;
+        // (a block- or grid-stride loop that AGXStrideLoopVersioning made
+        // countable: its trip count divides by the stride, once per loop)
+        if (findStringMetadataForLoop(L, "llvm.loop.agx.stride.counted"))
+          UP.AllowExpensiveTripCount = true;
         // (8 where the far loads step by a runtime stride, a column: matmul
         // 141.3 -> 138.3, colsum_dyn 408.8 -> 323.1; a gather's 8 lost,
         // spmv_csr 41.0 -> 45.0, L15-E537)

@@ -1,0 +1,195 @@
+//===-- AGXClusterLoopLoads.cpp - A loop's device loads issued together ---===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// An unrolled loop of one block keeps each copy's load next to the copy's
+// work in program order:
+//
+//   v0 = load a0;  best = v0 > best ? v0 : best   (a running maximum, say)
+//   v1 = load a1;  best = v1 > best ? v1 : best
+//   ...
+//
+// The machine scheduler's device-load clusters (AGXMemCluster) are weak
+// edges, which its register pressure and latency heuristics outweigh where
+// each copy's work depends on the previous copy's: every load then waits for
+// its result alone, and the iterations' memory latencies add up. Here the
+// device loads of such a block, with the address arithmetic that only they
+// need, move to the earliest point that keeps their order with the block's
+// stores, atomics, barriers and calls, so that they issue back to back and
+// their latencies overlap. Gathers (a load whose address another load in the
+// block gives) stay.
+//
+//===----------------------------------------------------------------------===//
+
+#include "AGX.h"
+#include "Utils/AGXBaseInfo.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/InitializePasses.h"
+#include "llvm/Pass.h"
+#include "llvm/Support/CommandLine.h"
+
+using namespace llvm;
+
+#define DEBUG_TYPE "agx-cluster-loop-loads"
+
+static cl::opt<unsigned> ClusterLoopLoadsMax(
+    "agx-loop-loads-ahead", cl::init(16), cl::Hidden,
+    cl::desc("Most device loads of a one-block loop moved to issue together, "
+             "ahead of the loop's other work (0 or 1: off)"));
+
+namespace {
+
+class AGXClusterLoopLoads : public FunctionPass {
+public:
+  static char ID;
+  AGXClusterLoopLoads() : FunctionPass(ID) {}
+  StringRef getPassName() const override { return "AGX Cluster Loop Loads"; }
+  bool runOnFunction(Function &F) override;
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.addRequired<LoopInfoWrapperPass>();
+    AU.setPreservesCFG();
+    AU.addPreserved<LoopInfoWrapperPass>();
+    AU.addPreserved<DominatorTreeWrapperPass>();
+  }
+};
+
+} // namespace
+
+char AGXClusterLoopLoads::ID = 0;
+
+INITIALIZE_PASS_BEGIN(AGXClusterLoopLoads, DEBUG_TYPE,
+                      "AGX Cluster Loop Loads", false, false)
+INITIALIZE_PASS_DEPENDENCY(LoopInfoWrapperPass)
+INITIALIZE_PASS_END(AGXClusterLoopLoads, DEBUG_TYPE, "AGX Cluster Loop Loads",
+                    false, false)
+
+FunctionPass *llvm::createAGXClusterLoopLoadsPass() {
+  return new AGXClusterLoopLoads();
+}
+
+static bool isDeviceLoad(const Instruction &I) {
+  auto *LI = dyn_cast<LoadInst>(&I);
+  return LI && LI->isSimple() &&
+         LI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS;
+}
+
+/// An instruction the loads must stay after (or before): anything that may
+/// write memory or synchronize.
+static bool isBarrier(const Instruction &I) {
+  if (isa<LoadInst>(I))
+    return !cast<LoadInst>(I).isSimple();
+  if (auto *CB = dyn_cast<CallBase>(&I))
+    return CB->mayWriteToMemory() || CB->isConvergent() ||
+           CB->mayHaveSideEffects();
+  return I.mayWriteToMemory() || I.isFenceLike() || I.mayHaveSideEffects();
+}
+
+/// Moves the device loads of BB (a loop of one block) and the arithmetic
+/// that only computes their addresses before IP-points as described above.
+static bool clusterBlock(BasicBlock &BB) {
+  unsigned NumLoads = count_if(BB, isDeviceLoad);
+  if (NumLoads < 2)
+    return false;
+  // (nothing to do where only the loads' own addresses sit between them)
+  {
+    SmallPtrSet<Instruction *, 32> Addr;
+    SmallVector<Instruction *, 32> Work;
+    Instruction *First = nullptr, *Last = nullptr;
+    for (Instruction &I : BB)
+      if (isDeviceLoad(I)) {
+        First = First ? First : &I;
+        Last = &I;
+        Work.push_back(&I);
+      }
+    while (!Work.empty()) {
+      Instruction *X = Work.pop_back_val();
+      for (Value *Op : X->operands())
+        if (auto *OI = dyn_cast<Instruction>(Op);
+            OI && OI->getParent() == &BB && !isa<PHINode>(OI) &&
+            Addr.insert(OI).second)
+          Work.push_back(OI);
+    }
+    bool Between = false;
+    for (Instruction *I = First; I != Last && !Between; I = I->getNextNode())
+      Between = !isDeviceLoad(*I) && !Addr.contains(I);
+    if (!Between)
+      return false;
+  }
+  bool Changed = false;
+  Instruction *IP = &*BB.getFirstInsertionPt();
+  unsigned Moved = 0;
+  SmallVector<Instruction *, 64> Order;
+  for (Instruction &I : BB)
+    Order.push_back(&I);
+  for (Instruction *I : Order) {
+    if (I->isTerminator())
+      break;
+    if (isBarrier(*I)) {
+      // (loads after it may move up to it, not past it)
+      if (I->getNextNode())
+        IP = I->getNextNode();
+      continue;
+    }
+    if (!isDeviceLoad(*I) || Moved >= ClusterLoopLoadsMax)
+      continue;
+    if (I == IP) {
+      IP = I->getNextNode();
+      ++Moved;
+      continue;
+    }
+    // the instructions of BB after IP that compute the address
+    SmallVector<Instruction *, 8> Tree;
+    SmallPtrSet<Instruction *, 8> Seen;
+    SmallVector<Instruction *, 8> Work{I};
+    bool Ok = true;
+    while (!Work.empty() && Ok) {
+      Instruction *X = Work.pop_back_val();
+      for (Value *Op : X->operands()) {
+        auto *OI = dyn_cast<Instruction>(Op);
+        if (!OI || OI->getParent() != &BB || isa<PHINode>(OI) ||
+            OI->comesBefore(IP) || !Seen.insert(OI).second)
+          continue;
+        // (a gather, or an operand only a barrier's side may compute)
+        if (OI->mayReadOrWriteMemory() || OI->mayHaveSideEffects() ||
+            isa<CallBase>(OI) || Seen.size() > 16) {
+          Ok = false;
+          break;
+        }
+        Tree.push_back(OI);
+        Work.push_back(OI);
+      }
+    }
+    if (!Ok)
+      continue;
+    // (IP itself computing the address: the insertion point is past it)
+    while (Seen.contains(IP))
+      IP = IP->getNextNode();
+    sort(Tree, [](Instruction *A, Instruction *B) { return A->comesBefore(B); });
+    for (Instruction *X : Tree)
+      X->moveBefore(IP->getIterator());
+    I->moveBefore(IP->getIterator());
+    ++Moved;
+    Changed = true;
+  }
+  return Changed;
+}
+
+bool AGXClusterLoopLoads::runOnFunction(Function &F) {
+  if (ClusterLoopLoadsMax < 2 || skipFunction(F))
+    return false;
+  auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
+  bool Changed = false;
+  for (Loop *L : LI.getLoopsInPreorder())
+    if (L->isInnermost())
+      for (BasicBlock *BB : L->blocks())
+        Changed |= clusterBlock(*BB);
+  return Changed;
+}

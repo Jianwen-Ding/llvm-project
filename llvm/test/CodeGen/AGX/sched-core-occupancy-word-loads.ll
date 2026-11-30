@@ -1,5 +1,7 @@
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants -agx-sched-core-occupancy-many-cut=0 < %s | FileCheck %s --check-prefix=FREE
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-loop-loads-ahead=0 -O3 -agx-uniform-constants < %s | FileCheck %s
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-loop-loads-ahead=0 -O3 -agx-uniform-constants -agx-sched-core-occupancy-many-cut=0 < %s | FileCheck %s --check-prefix=FREE
+; (-agx-loop-loads-ahead=0: the order the scheduler chooses itself, which
+; AGXClusterLoopLoads's loads ahead of the loop's work would otherwise set.)
 ;
 ; MLIR's matmul_naive (a thread per element of C, A's row and B's column
 ; read a word at a time; mlir-opt, opt -O3): its unrolled K loop is 20 word

@@ -63,6 +63,8 @@ FunctionPass *createAGXThreadgroupAddressesPass();
 FunctionPass *createAGXHoistGuardedLoadsPass();
 FunctionPass *createAGXAliasVersioningPass();
 FunctionPass *createAGXWideIndexVersioningPass();
+FunctionPass *createAGXClusterLoopLoadsPass();
+FunctionPass *createAGXBatchGuardedLoadsPass();
 FunctionPass *createAGXAlignmentVersioningPass();
 FunctionPass *createAGXNarrowInductionsPass();
 FunctionPass *createAGXSplitWideAccumulatorsPass();
@@ -173,6 +175,8 @@ void initializeAGXThreadgroupAddressesPass(PassRegistry &);
 void initializeAGXHoistGuardedLoadsPass(PassRegistry &);
 void initializeAGXAliasVersioningPass(PassRegistry &);
 void initializeAGXWideIndexVersioningPass(PassRegistry &);
+void initializeAGXClusterLoopLoadsPass(PassRegistry &);
+void initializeAGXBatchGuardedLoadsPass(PassRegistry &);
 void initializeAGXAlignmentVersioningPass(PassRegistry &);
 void initializeAGXNarrowInductionsPass(PassRegistry &);
 void initializeAGXSplitWideAccumulatorsPass(PassRegistry &);
@@ -212,6 +216,15 @@ public:
 /// before the loop unroller, whose copies keep the mark (L15-E731).
 class AGXMarkExpsBelowMaxPass
     : public OptionalPassInfoMixin<AGXMarkExpsBelowMaxPass> {
+public:
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+};
+
+/// Innermost device-load loops stepping a 32-bit index by a runtime stride
+/// versioned on the index not wrapping, in opt before the loop unroller,
+/// which can then count and unroll the copy (AGXStrideLoopVersioning.cpp).
+class AGXStrideLoopVersioningPass
+    : public OptionalPassInfoMixin<AGXStrideLoopVersioningPass> {
 public:
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 };
