@@ -211,7 +211,14 @@ rope 114%.
   register instead gave byte-identical objects and no speedup, so it was
   not kept. A cap would change code. An exact fix needs a per-register cache
   of use blocks and PHI uses, maintained through MachineCSE's use-list
-  changes, in generic CodeGen.
+  changes, in generic CodeGen. Tried a per-register summary dropped at
+  every use-list change: byte-identical objects, but MachineCSE took 15.2 s
+  against 12.2 s. Each CSE invalidates the register queried next, so the
+  summary is rebuilt every time. The pressure check's walk of up to 1024
+  uses into a SmallPtrSet (`-csuses-threshold`) costs as much. Only
+  incremental per-register bookkeeping would help: use counts per block,
+  PHI counts and use sets, updated on replace, erase, duplicate and copy
+  propagation. Not attempted.
 - [ ] 1.6.2 Set the inlining and unrolling thresholds for huge helper-heavy
   kernels so they don't produce multi-MB IR.
 
