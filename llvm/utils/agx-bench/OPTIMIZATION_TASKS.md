@@ -201,8 +201,17 @@ rope 114%.
   repacking.
 
 ### 1.6 Compile time and code size
-- [ ] 1.6.1 Measure `-ftime-report` on tex-mip (7.4 MB of IR, 10 s strict) and
-  the tma tests, and fix the slowest passes.
+- [~ measured 2026-12-01] 1.6.1 Measure `-ftime-report` on tex-mip (7.4 MB of IR, 10 s strict) and
+  the tma tests, and fix the slowest passes. Measured with `-j 1 -time-passes`
+  on tex-mip strict: 76 s in total. ISel takes 14.3 s and MachineCSE 13.9 s.
+  About three quarters of MachineCSE's time, sampled with gdb, is
+  `isProfitableToCSE` heuristic #3, which walks every use of CSReg with no
+  cap (unlike the pressure check's CSUsesThreshold). A constant register
+  with thousands of uses makes that quadratic. Clearing kill flags once per
+  register instead gave byte-identical objects and no speedup, so it was
+  not kept. A cap would change code. An exact fix needs a per-register cache
+  of use blocks and PHI uses, maintained through MachineCSE's use-list
+  changes, in generic CodeGen.
 - [ ] 1.6.2 Set the inlining and unrolling thresholds for huge helper-heavy
   kernels so they don't produce multi-MB IR.
 
