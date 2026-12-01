@@ -29,6 +29,7 @@
 #include "Utils/AGXBaseInfo.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/PostDominators.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -56,6 +57,14 @@ static cl::opt<bool> InvariantPastBarriers(
     cl::desc("Invariant device loads (!invariant.load: ld.global.nc) move "
              "past the block's stores, atomics and barriers too: nothing "
              "writes their memory while they are dereferenceable"));
+
+static cl::opt<bool> HoistToHeader(
+    "agx-loop-loads-to-header", cl::init(false), cl::Hidden,
+    cl::desc("A loop of several blocks: device loads of blocks that run "
+             "whenever its header does (control-equivalent: dominated by the "
+             "header, post-dominating it) move into the header, with their "
+             "addresses, where nothing in the loop writes memory or "
+             "synchronizes (or the load is invariant)"));
 
 namespace {
 
@@ -217,11 +226,81 @@ static bool clusterBlock(BasicBlock &BB) {
   return Changed;
 }
 
+/// Moves the device loads of L's blocks that are control-equivalent to its
+/// header into the header, before its terminator, with the address
+/// arithmetic of their own block that only they need (as clusterBlock moves
+/// it); clusterBlock then issues them with the header's loads.
+static bool hoistToHeader(Loop &L, DominatorTree &DT, PostDominatorTree &PDT) {
+  BasicBlock *H = L.getHeader();
+  // (memory writes and synchronization; not convergence alone, which a
+  // SIMD-group reduction has, nor "may throw", which calls of intrinsics
+  // without nounwind report: nothing throws on the GPU)
+  bool Writes = false;
+  for (BasicBlock *BB : L.blocks())
+    for (Instruction &I : *BB)
+      Writes |= I.mayWriteToMemory() || I.isFenceLike() ||
+                (isa<LoadInst>(I) && !cast<LoadInst>(I).isSimple());
+  bool Changed = false;
+  for (BasicBlock *BB : L.blocks()) {
+    if (BB == H || !DT.dominates(H, BB) || !PDT.dominates(BB, H))
+      continue;
+    SmallVector<Instruction *, 16> Loads;
+    for (Instruction &I : *BB)
+      if (isDeviceLoad(I) &&
+          (!Writes || (InvariantPastBarriers &&
+                       I.hasMetadata(LLVMContext::MD_invariant_load))))
+        Loads.push_back(&I);
+    for (Instruction *I : Loads) {
+      // its address arithmetic in BB, none of it a phi or a memory access;
+      // anything else must already dominate the header's end
+      SmallVector<Instruction *, 8> Tree;
+      SmallPtrSet<Instruction *, 8> Seen;
+      SmallVector<Instruction *, 8> Work{I};
+      bool Ok = true;
+      while (!Work.empty() && Ok) {
+        Instruction *X = Work.pop_back_val();
+        for (Value *Op : X->operands()) {
+          auto *OI = dyn_cast<Instruction>(Op);
+          if (!OI || !Seen.insert(OI).second)
+            continue;
+          if (OI->getParent() != BB) {
+            if (!DT.dominates(OI, H->getTerminator()))
+              Ok = false;
+            continue;
+          }
+          if (isa<PHINode>(OI) || OI->mayReadOrWriteMemory() ||
+              OI->mayHaveSideEffects() || isa<CallBase>(OI) || Seen.size() > 16) {
+            Ok = false;
+            break;
+          }
+          Tree.push_back(OI);
+          Work.push_back(OI);
+        }
+      }
+      if (!Ok)
+        continue;
+      sort(Tree, [](Instruction *A, Instruction *B) { return A->comesBefore(B); });
+      for (Instruction *X : Tree)
+        X->moveBefore(H->getTerminator()->getIterator());
+      I->moveBefore(H->getTerminator()->getIterator());
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
 bool AGXClusterLoopLoads::runOnFunction(Function &F) {
   if (ClusterLoopLoadsMax < 2 || skipFunction(F))
     return false;
   auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
   bool Changed = false;
+  if (HoistToHeader) {
+    DominatorTree DT(F);
+    PostDominatorTree PDT(F);
+    for (Loop *L : LI.getLoopsInPreorder())
+      if (L->isInnermost() && L->getNumBlocks() > 1)
+        Changed |= hoistToHeader(*L, DT, PDT);
+  }
   for (Loop *L : LI.getLoopsInPreorder())
     if (L->isInnermost())
       for (BasicBlock *BB : L->blocks())
