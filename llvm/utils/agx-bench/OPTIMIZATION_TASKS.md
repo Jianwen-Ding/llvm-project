@@ -281,7 +281,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   helper instead of copying them per call site (keep them bit-exact).
 - [ ] 2.3.2 tex-mip strict (7.4 MB of IR): split the sampler by filter mode
   at compile time when the descriptor is uniform and known.
-- [ ] 2.3.3 Cache compiled metallib/AGX objects on disk, keyed by PTX hash and
+- [~ part 1's session 2026-12-01] 2.3.3 Cache compiled metallib/AGX objects on disk, keyed by PTX hash and
   flags, for driver launch latency.
 - [ ] 2.3.4 Run `ptx2metallib` and `llvm-air2agx` on several modules in
   parallel when a module has many kernels.
