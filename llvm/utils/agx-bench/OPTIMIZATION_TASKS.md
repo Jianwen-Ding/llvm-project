@@ -171,6 +171,14 @@ rope 114%.
   issues address arithmetic ahead of the loads.
 - [- no change: the loops of bitonic_smem, scan_blelloch, sgemm, softmax and layernorm keep their loads behind barriers, or already issue them together] 1.2.6 Cluster threadgroup-memory loads like device loads in
   bitonic_smem and scan_blelloch (AGXClusterLoopLoads for addrspace 3).
+- [ ] 1.2.8 Stride loop versioning for multi-block loops. In strict mode the
+  exact helpers' branches (ex2, tanh) make the grid-stride loops of gelu_f16,
+  swiglu and softmax_online multi-block, so AGXStrideLoopVersioning (one
+  block only, `L->getNumBlocks() != 1`) skips them. They lose the masked
+  copies that fast mode gets; gelu_f16 is 16.9 us strict against 8.4 fast.
+  This needs whole-loop cloning and unrolling (LoopVersioning plus
+  UnrollLoop) rather than the one-block clone. Measure it against round 1's
+  exclusion (compact +0.8% for multi-block).
 - [ ] 1.2.7 Reduce wait counts: merge `wait` instructions that fall between
   independent loads.
 
