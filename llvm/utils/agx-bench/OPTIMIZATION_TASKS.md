@@ -149,7 +149,7 @@ rope 114%.
   uniform operand is checked once per loop instead of once per iteration.
 - [ ] 1.1.6 Use the same IEEE treatment for f16 runs as for f32 (gelu_f16 and
   layernorm_f16 in strict mode).
-- [ ] 1.1.7 Revisit the live-in budget of 8 per register class or per kernel.
+- [x pending gates] 1.1.7 Revisit the live-in budget of 8 per register class or per kernel.
   It helps sgemm, but costs attn_decode 4% in fast mode.
 
 ### 1.2 Memory and loads

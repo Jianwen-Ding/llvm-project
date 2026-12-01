@@ -2285,7 +2285,7 @@ static cl::opt<unsigned> IEEEGroupLiveIns(
              "keeps them live to its end)"));
 
 static cl::opt<unsigned> IEEEGroupDeviceLoadLiveIns(
-    "agx-ieee-group-device-load-live-ins", cl::init(8), cl::Hidden,
+    "agx-ieee-group-device-load-live-ins", cl::init(3), cl::Hidden,
     cl::desc("Of -agx-ieee-group-live-ins, most that are device memory "
              "loads: a run checked together starts after all of them arrive"));
 
