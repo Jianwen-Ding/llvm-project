@@ -145,7 +145,7 @@ rope 114%.
 - [ ] 1.1.4 Prove operand ranges, using known-bits and float-range analysis, so
   checks can be dropped. Sources: constants, `fabs`+`fadd` of a normal value,
   and the results of exp/rsqrt helpers.
-- [ ] 1.1.5 Hoist loop-invariant denormal checks out of loops. A weight or
+- [- L16-E30: IR LICM after StrictFP is worse; MachineLICM already hoists what pays] 1.1.5 Hoist loop-invariant denormal checks out of loops. A weight or
   uniform operand is checked once per loop instead of once per iteration.
 - [ ] 1.1.6 Use the same IEEE treatment for f16 runs as for f32 (gelu_f16 and
   layernorm_f16 in strict mode).
