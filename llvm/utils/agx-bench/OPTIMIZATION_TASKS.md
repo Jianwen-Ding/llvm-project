@@ -178,7 +178,12 @@ rope 114%.
   copies that fast mode gets; gelu_f16 is 16.9 us strict against 8.4 fast.
   This needs whole-loop cloning and unrolling (LoopVersioning plus
   UnrollLoop) rather than the one-block clone. Measure it against round 1's
-  exclusion (compact +0.8% for multi-block).
+  exclusion (compact +0.8% for multi-block). Caveat (2026-12-01): these
+  strict loops also exceed `-agx-stride-loop-max-size` (32 instructions) by
+  far. gelu_f16's has 28 blocks with the exact tanh inlined, so 8 copies
+  would mostly add slow-path code to fetch (compare ddot +142% when software
+  f64 was unrolled). The strict-over-fast gap is the helper itself
+  (task 2.1.x), so expect little here.
 - [ ] 1.2.7 Reduce wait counts: merge `wait` instructions that fall between
   independent loads.
 
