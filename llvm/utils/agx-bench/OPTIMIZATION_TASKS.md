@@ -181,7 +181,7 @@ rope 114%.
 
 ### 1.4 Integer, control flow and SIMD
 - [ ] 1.4.1 Recover reduce_shfl's +3.8%: let the scheduler see shuffle latency.
-- [ ] 1.4.2 Remove more of mandelbrot's compare-select chains (+1.3% since
+- [- L16-E31: mandelbrot no longer loses with the combine (4.58 with it, 4.59 without); the combine pays elsewhere] 1.4.2 Remove more of mandelbrot's compare-select chains (+1.3% since
   L16-E15).
 - [ ] 1.4.3 Atomics (index_add 24 us, radix_hist 8.4 us): aggregate
   same-address atomics within a SIMD group without the regressions that
