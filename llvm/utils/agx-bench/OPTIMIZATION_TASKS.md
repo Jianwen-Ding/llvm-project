@@ -77,8 +77,8 @@ Measured at llvm-project `dbd0efbc8`, ZLUDA `227231b` and simulator `5c33da6`.
   fast: philox +13.8%, rmsnorm +6.2%, softmax_online +6.2%, layernorm_f16
   +5.4%, the rest under 4%. Compare new results against this baseline, with
   ZLUDA built against the merged simulator.
-* **From L16-E32 the bench has 29 kernels** (index_add_nc added), so compare
-  geomeans per kernel, or with that kernel left out.
+* **From L16-E32/E33 the bench has 30 kernels** (index_add_nc and
+  attn_decode_nc added), so compare geomeans per kernel, or with those left out.
 
 | kernel | strict us | fast us | GPRs (strict) | notes |
 |---|---|---|---|---|
