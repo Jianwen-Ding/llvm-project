@@ -66,7 +66,7 @@ static cl::opt<bool> AGXFieldBase16Opt(
 bool llvm::AGX::fieldBase16() { return AGXFieldBase16Opt; }
 
 static cl::opt<bool> AGXFieldBaseAndOpt(
-    "agx-field-base-and", cl::init(false), cl::Hidden,
+    "agx-field-base-and", cl::init(true), cl::Hidden,
     cl::desc("-agx-field-base-16 for x & m too (no shift)"));
 
 bool llvm::AGX::fieldBaseAnd() { return AGXFieldBaseAndOpt; }
