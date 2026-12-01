@@ -1084,8 +1084,8 @@ static Value *matchBitsCanonicalNaN(SelectInst &S) {
 /// it is wrong; in Exact mode they replace the instruction by its exact
 /// software result. Normal: a conditional slow path per operation.
 enum class SlowPathMode { Normal, Collect, Exact };
-static SlowPathMode SPMode = SlowPathMode::Normal;
-static SmallVector<Value *, 16> SPInvalid;
+static thread_local SlowPathMode SPMode = SlowPathMode::Normal;
+static thread_local SmallVector<Value *, 16> SPInvalid;
 
 /// Hardware results of grouped IEEE operations (lowerIEEEGroup), with the
 /// block in which their run's check covers them: there they are never
@@ -1094,7 +1094,7 @@ static SmallVector<Value *, 16> SPInvalid;
 /// The block is the one holding the recorded instruction (the run's last
 /// instruction, then its conditional branch), which per-operation slow paths
 /// split off later move along with the run.
-static DenseMap<const Value *, const Instruction *> GroupFast;
+static thread_local DenseMap<const Value *, const Instruction *> GroupFast;
 
 static cl::opt<bool> GroupNormal(
     "agx-ieee-group-normal", cl::init(true), cl::Hidden,
@@ -1203,7 +1203,7 @@ static cl::opt<bool> OperandRanges(
 /// The operands of each operation that are never denormal (bit K for operand
 /// K), from the IR before any lowering: a lowering replaces an operation by
 /// one of the same value, so the bits stay right for its users.
-static DenseMap<const Instruction *, unsigned> OperandNotDenormal;
+static thread_local DenseMap<const Instruction *, unsigned> OperandNotDenormal;
 
 static void recordOperandRanges(ArrayRef<Instruction *> Ops) {
   OperandNotDenormal.clear();
@@ -1238,8 +1238,8 @@ static cl::opt<bool> GroupChain(
 
 /// In a run's collection (lowerIEEEGroup): the condition of the run so far,
 /// which a chained condition includes.
-static Value *SPPrev = nullptr;
-static bool SPChained = false;
+static thread_local Value *SPPrev = nullptr;
+static thread_local bool SPChained = false;
 static Value *chainPrev() {
   if (SPMode != SlowPathMode::Collect || !GroupChain || !SPPrev)
     return nullptr;
@@ -1331,13 +1331,13 @@ struct RunJoin {
 };
 } // namespace
 
-static SmallVector<std::unique_ptr<RunJoin>, 16> RunJoins;
-static DenseMap<const Value *, RunJoin *> JoinOf;
+static thread_local SmallVector<std::unique_ptr<RunJoin>, 16> RunJoins;
+static thread_local DenseMap<const Value *, RunJoin *> JoinOf;
 /// The earlier runs whose conditions the run being collected already tests.
-static SmallPtrSet<RunJoin *, 8> FlagsInRun;
+static thread_local SmallPtrSet<RunJoin *, 8> FlagsInRun;
 /// The earlier runs that give the run being collected enough operands for
 /// their condition to replace the operands' own tests.
-static SmallPtrSet<RunJoin *, 8> FlagRuns;
+static thread_local SmallPtrSet<RunJoin *, 8> FlagRuns;
 
 static cl::opt<unsigned> RunDenormalFlagsMin(
     "agx-ieee-run-denormal-flags-min", cl::init(3), cl::Hidden,

@@ -56,7 +56,7 @@ static cl::opt<unsigned> RecursionStackSizeOpt(
              "recursive functions (default: four times the module flag "
              "agx-stack-size, else 4096)"));
 
-static unsigned RecursionStackSize = 4096;
+static thread_local unsigned RecursionStackSize = 4096;
 
 namespace {
 
