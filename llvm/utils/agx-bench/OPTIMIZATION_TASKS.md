@@ -233,10 +233,20 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
 **Taken by:** open.
 
 ### 2.1 Precise math helpers (strict and fast)
-- [~ part 1's session (llvm-project claude/kind-hawking-rtjnti) 2026-12-01] 2.1.1 Strict `rsqrt.approx.f32`: find a cheaper bit-exact expansion.
+- [ ] 2.1.1 Strict `rsqrt.approx.f32`: find a cheaper bit-exact expansion.
   Today it is a sqrt and a Newton step, then a reciprocal and a Newton step,
   plus denormal scaling. Check it exhaustively over all 2^32 inputs on the
   host.
+  Analysis on 2026-12-01 by part 1's session, now released: frsqrt_f32's
+  fast path is f_sqrt_rn followed by __zluda_nd_fdiv_f32(1, s). Both are
+  never-denormal operations (no !agx.keep-denormals), so the backend emits
+  its correctly rounded sequences: about 18 instructions (rsqrt_special and
+  two Newton fmas for the root, rcp and two for the quotient, with fix-up
+  selects). That is close to the minimum for RN(1/RN(sqrt x)) on hardware
+  estimates of unknown exact error. A shorter sequence would have to be
+  proven against the real rcp/rsqrt error bounds, which needs hardware.
+  nbody's remaining strict-over-fast cost is mostly the canonical-NaN
+  handling of every float operation, which strict mode requires.
 - [ ] 2.1.2 Strict `ex2.approx`, `lg2.approx` and `sin`/`cos.approx`: the
   same, also checked exhaustively.
 - [ ] 2.1.3 Precise `expf` as used by attn_decode and softmax: shorten the
