@@ -77,6 +77,8 @@ Measured at llvm-project `dbd0efbc8`, ZLUDA `227231b` and simulator `5c33da6`.
   fast: philox +13.8%, rmsnorm +6.2%, softmax_online +6.2%, layernorm_f16
   +5.4%, the rest under 4%. Compare new results against this baseline, with
   ZLUDA built against the merged simulator.
+* **From L16-E32 the bench has 29 kernels** (index_add_nc added), so compare
+  geomeans per kernel, or with that kernel left out.
 
 | kernel | strict us | fast us | GPRs (strict) | notes |
 |---|---|---|---|---|
@@ -264,7 +266,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
 ### 2.2 PTX -> AIR lowering quality (air_lower.cpp)
 - [ ] 2.2.1 Mark address computations `nuw`/`nsw` and `inbounds` wherever PTX
   semantics allow, so the backend can fold them.
-- [ ] 2.2.2 (2026-12-01: emit_ld in ptx/src/pass/llvm/emit.rs ignores `non_coherent`; but none of the 28 bench kernels has ld.global.nc, since clang emits it only for `const __restrict__`, and 3 ptxconf tests do, so a bench kernel with `__restrict__` is needed to measure it) Lower `ld.global.nc` and `ld.const` as invariant loads with
+- [x pending gates; ZLUDA ptx/src/pass/llvm/emit.rs, L16-E32] 2.2.2 (2026-12-01: emit_ld in ptx/src/pass/llvm/emit.rs ignores `non_coherent`; but none of the 28 bench kernels has ld.global.nc, since clang emits it only for `const __restrict__`, and 3 ptxconf tests do, so a bench kernel with `__restrict__` is needed to measure it) Lower `ld.global.nc` and `ld.const` as invariant loads with
   `!invariant.load` and `noalias` metadata.
 - [ ] 2.2.3 Emit `llvm.assume` for `ntid`/`nctaid` ranges, and use
   `.reqntid`/`.maxntid` to pass range metadata on thread ids.

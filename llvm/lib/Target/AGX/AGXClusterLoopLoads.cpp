@@ -51,6 +51,12 @@ static cl::opt<bool> KeepSharedData(
              "data value of the loop's other work (an index a running argmax "
              "keeps): moving it ahead keeps that value live across the copies"));
 
+static cl::opt<bool> InvariantPastBarriers(
+    "agx-loop-loads-invariant-past-barriers", cl::init(true), cl::Hidden,
+    cl::desc("Invariant device loads (!invariant.load: ld.global.nc) move "
+             "past the block's stores, atomics and barriers too: nothing "
+             "writes their memory while they are dereferenceable"));
+
 namespace {
 
 class AGXClusterLoopLoads : public FunctionPass {
@@ -131,6 +137,8 @@ static bool clusterBlock(BasicBlock &BB) {
   }
   bool Changed = false;
   Instruction *IP = &*BB.getFirstInsertionPt();
+  // (invariant loads' insertion point, which barriers do not advance)
+  Instruction *InvIP = IP;
   unsigned Moved = 0;
   SmallVector<Instruction *, 64> Order;
   for (Instruction &I : BB)
@@ -146,8 +154,13 @@ static bool clusterBlock(BasicBlock &BB) {
     }
     if (!isDeviceLoad(*I) || Moved >= ClusterLoopLoadsMax)
       continue;
-    if (I == IP) {
-      IP = I->getNextNode();
+    bool Inv = InvariantPastBarriers &&
+               I->hasMetadata(LLVMContext::MD_invariant_load);
+    Instruction *&P = Inv ? InvIP : IP;
+    if (I == P) {
+      P = I->getNextNode();
+      if (!Inv && InvIP == I)
+        InvIP = P;
       ++Moved;
       continue;
     }
@@ -161,7 +174,7 @@ static bool clusterBlock(BasicBlock &BB) {
       for (Value *Op : X->operands()) {
         auto *OI = dyn_cast<Instruction>(Op);
         if (!OI || OI->getParent() != &BB || isa<PHINode>(OI) ||
-            OI->comesBefore(IP) || !Seen.insert(OI).second)
+            OI->comesBefore(P) || !Seen.insert(OI).second)
           continue;
         // (a gather, or an operand only a barrier's side may compute)
         if (OI->mayReadOrWriteMemory() || OI->mayHaveSideEffects() ||
@@ -191,13 +204,13 @@ static bool clusterBlock(BasicBlock &BB) {
         }
     if (!Ok)
       continue;
-    // (IP itself computing the address: the insertion point is past it)
-    while (Seen.contains(IP))
-      IP = IP->getNextNode();
+    // (P itself computing the address: the insertion point is past it)
+    while (Seen.contains(P))
+      P = P->getNextNode();
     sort(Tree, [](Instruction *A, Instruction *B) { return A->comesBefore(B); });
     for (Instruction *X : Tree)
-      X->moveBefore(IP->getIterator());
-    I->moveBefore(IP->getIterator());
+      X->moveBefore(P->getIterator());
+    I->moveBefore(P->getIterator());
     ++Moved;
     Changed = true;
   }
