@@ -59,7 +59,7 @@ static cl::opt<bool> InvariantPastBarriers(
              "writes their memory while they are dereferenceable"));
 
 static cl::opt<bool> HoistToHeader(
-    "agx-loop-loads-to-header", cl::init(false), cl::Hidden,
+    "agx-loop-loads-to-header", cl::init(true), cl::Hidden,
     cl::desc("A loop of several blocks: device loads of blocks that run "
              "whenever its header does (control-equivalent: dominated by the "
              "header, post-dominating it) move into the header, with their "
