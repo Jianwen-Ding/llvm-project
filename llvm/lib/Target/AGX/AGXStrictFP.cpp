@@ -2284,6 +2284,11 @@ static cl::opt<unsigned> IEEEGroupLiveIns(
              "together that would otherwise die inside it (the exact path "
              "keeps them live to its end)"));
 
+static cl::opt<unsigned> IEEEGroupDeviceLoadLiveIns(
+    "agx-ieee-group-device-load-live-ins", cl::init(8), cl::Hidden,
+    cl::desc("Of -agx-ieee-group-live-ins, most that are device memory "
+             "loads: a run checked together starts after all of them arrive"));
+
 /// Groups the IEEE operations of each basic block of Ops (in program order)
 /// for lowerIEEEGroup; returns the operations left for the per-operation
 /// lowering. Copies that need their own lowering are added to NewWork.
@@ -2327,7 +2332,7 @@ static bool lowerIEEEGroups(Function &F, SmallVectorImpl<Instruction *> &Ops,
     };
     // Operands from outside the run that die in it up to position End: the
     // exact path keeps them live to the run's end.
-    auto Extended = [&](unsigned End) {
+    auto Extended = [&](unsigned End, unsigned *Loads = nullptr) {
       unsigned K = 0;
       for (Instruction *O : Inputs) {
         bool Dies = all_of(O->users(), [&](User *U) {
@@ -2336,6 +2341,9 @@ static bool lowerIEEEGroups(Function &F, SmallVectorImpl<Instruction *> &Ops,
                  Pos.lookup(UI) <= End;
         });
         K += Dies;
+        if (Loads && Dies)
+          if (auto *L = dyn_cast<LoadInst>(O); L && L->getPointerAddressSpace() == 1)
+            ++*Loads;
       }
       return K;
     };
@@ -2355,9 +2363,10 @@ static bool lowerIEEEGroups(Function &F, SmallVectorImpl<Instruction *> &Ops,
         else if (!Mem.empty() && IEEEGroupLiveIns) {
           SmallSetVector<Instruction *, 16> Saved = Inputs;
           AddInputs(I, Inputs);
-          unsigned K = Extended(Pos[&I]);
+          unsigned Loads = 0;
+          unsigned K = Extended(Pos[&I], &Loads);
           Inputs = Saved;
-          if (K > IEEEGroupLiveIns)
+          if (K > IEEEGroupLiveIns || Loads > IEEEGroupDeviceLoadLiveIns)
             Close();
         }
         AddInputs(I, Inputs);
