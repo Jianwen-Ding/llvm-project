@@ -153,7 +153,7 @@ rope 114%.
   It helps sgemm, but costs attn_decode 4% in fast mode.
 
 ### 1.2 Memory and loads
-- [~ this session 2026-12-01; more copies rejected, L16-E24] 1.2.1 Find out what argmax is waiting on: use agx_cost per-PC stall
+- [x pending gates; L16-E24, L16-E25] 1.2.1 Find out what argmax is waiting on: use agx_cost per-PC stall
   attribution, then try wider (vector) loads in stride loops.
 - [ ] 1.2.2 Vectorize device loads in versioned stride loops when the stride
   is 1 and the alignment is proven (masked copies, L16-E18).

@@ -45,6 +45,12 @@ static cl::opt<unsigned> ClusterLoopLoadsMax(
     cl::desc("Most device loads of a one-block loop moved to issue together, "
              "ahead of the loop's other work (0 or 1: off)"));
 
+static cl::opt<bool> KeepSharedData(
+    "agx-loop-loads-keep-shared-data", cl::init(true), cl::Hidden,
+    cl::desc("Leave a load in place where its address arithmetic is also a "
+             "data value of the loop's other work (an index a running argmax "
+             "keeps): moving it ahead keeps that value live across the copies"));
+
 namespace {
 
 class AGXClusterLoopLoads : public FunctionPass {
@@ -167,6 +173,22 @@ static bool clusterBlock(BasicBlock &BB) {
         Work.push_back(OI);
       }
     }
+    // (an address value the other work keeps as data: not a compare's
+    // operand, nor a select's condition, nor another address)
+    if (Ok && KeepSharedData)
+      for (Instruction *X : Tree)
+        for (User *U : X->users()) {
+          auto *UI = dyn_cast<Instruction>(U);
+          if (!UI || UI == I || Seen.contains(UI) || isa<CmpInst>(UI) ||
+              isa<GetElementPtrInst>(UI) || isDeviceLoad(*UI))
+            continue;
+          if (auto *Sel = dyn_cast<SelectInst>(UI); Sel && Sel->getCondition() == X)
+            continue;
+          if (isa<SelectInst>(UI) || isa<PHINode>(UI) || isa<StoreInst>(UI)) {
+            Ok = false;
+            break;
+          }
+        }
     if (!Ok)
       continue;
     // (IP itself computing the address: the insertion point is past it)
