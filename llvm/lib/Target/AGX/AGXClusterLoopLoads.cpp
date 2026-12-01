@@ -103,14 +103,25 @@ static bool isDeviceLoad(const Instruction &I) {
          LI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS;
 }
 
+static cl::opt<bool> MemFreeConvergentNotBarrier(
+    "agx-loop-loads-past-shuffles", cl::init(true), cl::Hidden,
+    cl::desc("Device loads move past convergent calls that access no memory "
+             "(SIMD-group shuffles and reductions)"));
+
 /// An instruction the loads must stay after (or before): anything that may
 /// write memory or synchronize.
 static bool isBarrier(const Instruction &I) {
   if (isa<LoadInst>(I))
     return !cast<LoadInst>(I).isSimple();
-  if (auto *CB = dyn_cast<CallBase>(&I))
+  if (auto *CB = dyn_cast<CallBase>(&I)) {
+    // (a convergent call that touches no memory, a SIMD-group shuffle or
+    // reduction, orders nothing a load could see)
+    if (MemFreeConvergentNotBarrier && CB->isConvergent() &&
+        CB->doesNotAccessMemory() && !CB->mayHaveSideEffects())
+      return false;
     return CB->mayWriteToMemory() || CB->isConvergent() ||
            CB->mayHaveSideEffects();
+  }
   return I.mayWriteToMemory() || I.isFenceLike() || I.mayHaveSideEffects();
 }
 
