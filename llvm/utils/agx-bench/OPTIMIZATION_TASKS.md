@@ -68,6 +68,12 @@ Expected results:
 Measured at llvm-project `dbd0efbc8`, ZLUDA `227231b` and simulator `5c33da6`.
 
 * **Bench geomean:** **14.739 us** strict, **13.194 us** fast.
+* **Simulator update.** From simulator 0f0d6d0c (merged 2026-12-01), the store
+  drain and jump fetch timing (AGX_STORE_DRAIN, AGX_JUMP_FETCH) are on by
+  default. The same code then measures **14.991 us** strict and **13.419 us**
+  fast: philox +13.8%, rmsnorm +6.2%, softmax_online +6.2%, layernorm_f16
+  +5.4%, the rest under 4%. Compare new results against this baseline, with
+  ZLUDA built against the merged simulator.
 
 | kernel | strict us | fast us | GPRs (strict) | notes |
 |---|---|---|---|---|
@@ -112,7 +118,7 @@ edits within its own section.
 `claude/kind-hawking-rtjnti`).
 
 ### 1.0 Housekeeping
-- [x d6d033c33] 1.0.1 Merge the unmerged `origin/claude/*` branches of llvm-project into
+- [x d6d033c33, gates pass] 1.0.1 Merge the unmerged `origin/claude/*` branches of llvm-project into
   `claude/kind-hawking-rtjnti`. For each one, first check with `git cherry`
   whether its commits are already in the branch in another form. Then run the
   lit tests and the full gates.
@@ -335,8 +341,11 @@ Owns:
 - [ ] 3.3.3 Audit the decoder against the encoder for every operand kind.
   This would have caught the cmpsel uniform bit-8 bug (5c33da6): round-trip
   every field over its full range.
-- [~ this session 2026-12-01] 3.3.4 Merge the simulator's unmerged
-  `origin/claude/*` branches. alive2's branches are merged (10e431e).
+- [x 0f0d6d0c] 3.3.4 Merge the simulator's unmerged `origin/claude/*`
+  branches. Merged focused-franklin, partial-threadgroups, eager-ptolemy and
+  jump-fetch. Skipped agx-cost-launch-inputs: an older copy of history from
+  before the squashed import, with all its features already present.
+  alive2's branches are merged too (10e431e).
 
 ### 3.4 metal-cpp path
 - [ ] 3.4.1 Run the ZLUDA bench through metal-cpp's `METAL_ASAHI_DEVICE=sim`
