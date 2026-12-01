@@ -249,13 +249,14 @@ static bool hoistToHeader(Loop &L, DominatorTree &DT, PostDominatorTree &PDT) {
         default:
           break;
         }
-  // (memory writes and synchronization; not convergence alone, which a
-  // SIMD-group reduction has, nor "may throw", which calls of intrinsics
-  // without nounwind report: nothing throws on the GPU)
+  // (memory writes and fences; not convergence alone, which a SIMD-group
+  // reduction has, nor "may throw", which calls of intrinsics without
+  // nounwind report: nothing throws on the GPU; and not isFenceLike, true
+  // of every call: a barrier's call writes memory by its memory effects)
   bool Writes = false;
   for (BasicBlock *BB : L.blocks())
     for (Instruction &I : *BB)
-      Writes |= I.mayWriteToMemory() || I.isFenceLike() ||
+      Writes |= I.mayWriteToMemory() || isa<FenceInst>(I) ||
                 (isa<LoadInst>(I) && !cast<LoadInst>(I).isSimple());
   bool Changed = false;
   for (BasicBlock *BB : L.blocks()) {
