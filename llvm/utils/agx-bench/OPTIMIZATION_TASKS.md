@@ -164,7 +164,7 @@ rope 114%.
   in the model, so treat it with caution.
 - [ ] 1.2.5 Check whether gather/scatter in spmv_csr, embedding and permute4d
   issues address arithmetic ahead of the loads.
-- [ ] 1.2.6 Cluster threadgroup-memory loads like device loads in
+- [- no change: the loops of bitonic_smem, scan_blelloch, sgemm, softmax and layernorm keep their loads behind barriers, or already issue them together] 1.2.6 Cluster threadgroup-memory loads like device loads in
   bitonic_smem and scan_blelloch (AGXClusterLoopLoads for addrspace 3).
 - [ ] 1.2.7 Reduce wait counts: merge `wait` instructions that fall between
   independent loads.
