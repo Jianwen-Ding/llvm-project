@@ -49,6 +49,9 @@ python3 tests/bench/cuda_bench.py --lib $L --fp-mode strict
 python3 tests/bench/cuda_bench.py --lib $L --fp-mode fast
 ```
 
+Set `ZLUDA_AGX_CACHE=<dir>` to reuse compiled objects between gate runs
+(keyed by metallib, flags and the llvm-air2agx binary; exact on hit).
+
 For backend changes, also run `llvm-lit llvm/test/CodeGen/AGX llvm/test/MC/AGX
 llvm/test/tools/llvm-air2agx`.
 
@@ -281,7 +284,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   helper instead of copying them per call site (keep them bit-exact).
 - [ ] 2.3.2 tex-mip strict (7.4 MB of IR): split the sampler by filter mode
   at compile time when the descriptor is uniform and known.
-- [~ part 1's session 2026-12-01] 2.3.3 Cache compiled metallib/AGX objects on disk, keyed by PTX hash and
+- [x ZLUDA 'agx: an opt-in cache of compiled objects (ZLUDA_AGX_CACHE)'] 2.3.3 Cache compiled metallib/AGX objects on disk, keyed by PTX hash and
   flags, for driver launch latency.
 - [ ] 2.3.4 Run `ptx2metallib` and `llvm-air2agx` on several modules in
   parallel when a module has many kernels.
