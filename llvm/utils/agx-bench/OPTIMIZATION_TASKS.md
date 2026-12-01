@@ -266,7 +266,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
 ### 2.2 PTX -> AIR lowering quality (air_lower.cpp)
 - [ ] 2.2.1 Mark address computations `nuw`/`nsw` and `inbounds` wherever PTX
   semantics allow, so the backend can fold them.
-- [x pending gates; ZLUDA ptx/src/pass/llvm/emit.rs, L16-E32] 2.2.2 (2026-12-01: emit_ld in ptx/src/pass/llvm/emit.rs ignores `non_coherent`; but none of the 28 bench kernels has ld.global.nc, since clang emits it only for `const __restrict__`, and 3 ptxconf tests do, so a bench kernel with `__restrict__` is needed to measure it) Lower `ld.global.nc` and `ld.const` as invariant loads with
+- [x ZLUDA 4f16f30 + llvm 0bde2ed9b, gates pass; L16-E32] 2.2.2 (2026-12-01: emit_ld in ptx/src/pass/llvm/emit.rs ignores `non_coherent`; but none of the 28 bench kernels has ld.global.nc, since clang emits it only for `const __restrict__`, and 3 ptxconf tests do, so a bench kernel with `__restrict__` is needed to measure it) Lower `ld.global.nc` and `ld.const` as invariant loads with
   `!invariant.load` and `noalias` metadata.
 - [ ] 2.2.3 Emit `llvm.assume` for `ntid`/`nctaid` ranges, and use
   `.reqntid`/`.maxntid` to pass range metadata on thread ids.
