@@ -112,10 +112,17 @@ edits within its own section.
 `claude/kind-hawking-rtjnti`).
 
 ### 1.0 Housekeeping
-- [ ] 1.0.1 Merge the unmerged `origin/claude/*` branches of llvm-project into
+- [x d6d033c33] 1.0.1 Merge the unmerged `origin/claude/*` branches of llvm-project into
   `claude/kind-hawking-rtjnti`. For each one, first check with `git cherry`
   whether its commits are already in the branch in another form. Then run the
   lit tests and the full gates.
+  Merged focused-franklin-n82lij, dazzling-cori-yxqr10 (scripts/ptx-tv only)
+  and metal-cpp-asahi (the duplicate air.atomic load/store handler was
+  dropped). Not merged: air-calls-generic-pointers, air-correctness,
+  bold-davinci-46xi9q, cycles-from-source, geekbench-agx, perf-air-agx and
+  serene-tesla-fwv2f2. These are October and early-November snapshots whose
+  tip features are already in the branch; a merge would delete 32,000 to
+  67,000 lines of current AGX code. All 473 AGX lit tests pass.
 - [ ] 1.0.2 Make `-agx-uniform-constants` the backend default. ZLUDA passes it
   today, but every driver that fills extension 6 could use it. Check with
   metal-cpp's sim device first (requested by part 3: a launcher check).
