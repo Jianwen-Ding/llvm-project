@@ -233,7 +233,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
 **Taken by:** open.
 
 ### 2.1 Precise math helpers (strict and fast)
-- [ ] 2.1.1 Strict `rsqrt.approx.f32`: find a cheaper bit-exact expansion.
+- [~ part 1's session (llvm-project claude/kind-hawking-rtjnti) 2026-12-01] 2.1.1 Strict `rsqrt.approx.f32`: find a cheaper bit-exact expansion.
   Today it is a sqrt and a Newton step, then a reciprocal and a Newton step,
   plus denormal scaling. Check it exhaustively over all 2^32 inputs on the
   host.
