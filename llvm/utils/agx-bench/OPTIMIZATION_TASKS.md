@@ -289,6 +289,19 @@ Owns:
 - [ ] 3.1.1 Run per-pass alive2 (`zluda_metal/tests/alive/opt_check.py
   --per-pass`) on every ptxconf program, and on stress files that previously
   hit the time cap, using longer SMT timeouts. Fix the gaps in the model.
+- [ ] 3.1.1a Fix `opt_check.py --per-pass`. It runs llvm-air2agx without
+  `-j 1`, so the IR dumps of a multi-kernel program interleave and the wrong
+  module pairs are compared. That caused about 2,231 of 3,259 earlier
+  "error" results, over 59 files, and may have checked some "correct" ones
+  against the wrong pair. Pass `-j 1`, read the `-print-changed` dump as a
+  stream rather than in memory (tex-mip went over 4 GB), then rerun the
+  multi-kernel files. A fixed private copy and the file list are noted in
+  the 2026-12-01 alive2 coverage report.
+- [ ] 3.1.1b alive2 runs out of memory while encoding the tc-*/tcx/tcsp
+  kernels; it ran out even at 12 GB. This needs an encoding change, not a
+  flag. tex, tex-forms and tex-mip exceed alive2's function size limit
+  (tex-mip has 57,041 instructions and 13,401 blocks), so check them per
+  helper instead.
 - [ ] 3.1.2 Check the AGX-specific IR passes (AGXStrideLoopVersioning,
   AGXBatchGuardedLoads, AGXClusterLoopLoads) with alive2 by running
   `opt -passes=...` on the bench kernels' IR, before and after.
@@ -322,8 +335,8 @@ Owns:
 - [ ] 3.3.3 Audit the decoder against the encoder for every operand kind.
   This would have caught the cmpsel uniform bit-8 bug (5c33da6): round-trip
   every field over its full range.
-- [ ] 3.3.4 Merge the simulator's unmerged `origin/claude/*` branches. A
-  merge is in progress as of 2026-12-01.
+- [~ this session 2026-12-01] 3.3.4 Merge the simulator's unmerged
+  `origin/claude/*` branches. alive2's branches are merged (10e431e).
 
 ### 3.4 metal-cpp path
 - [ ] 3.4.1 Run the ZLUDA bench through metal-cpp's `METAL_ASAHI_DEVICE=sim`
