@@ -33,6 +33,7 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/IntrinsicsAGX.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
@@ -232,6 +233,22 @@ static bool clusterBlock(BasicBlock &BB) {
 /// it); clusterBlock then issues them with the header's loads.
 static bool hoistToHeader(Loop &L, DominatorTree &DT, PostDominatorTree &PDT) {
   BasicBlock *H = L.getHeader();
+  // (not once control flow is structurized: the header then ends with an
+  // llvm.agx.if whose lowering changes the active lanes before the branch,
+  // and a load moved before the terminator would run under that mask)
+  for (BasicBlock *BB : L.blocks())
+    for (Instruction &I : *BB)
+      if (auto *II = dyn_cast<IntrinsicInst>(&I))
+        switch (II->getIntrinsicID()) {
+        case Intrinsic::agx_if:
+        case Intrinsic::agx_else:
+        case Intrinsic::agx_end_cf:
+        case Intrinsic::agx_loop_begin:
+        case Intrinsic::agx_loop:
+          return false;
+        default:
+          break;
+        }
   // (memory writes and synchronization; not convergence alone, which a
   // SIMD-group reduction has, nor "may throw", which calls of intrinsics
   // without nounwind report: nothing throws on the GPU)
