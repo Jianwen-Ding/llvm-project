@@ -149,11 +149,11 @@ rope 114%.
   uniform operand is checked once per loop instead of once per iteration.
 - [ ] 1.1.6 Use the same IEEE treatment for f16 runs as for f32 (gelu_f16 and
   layernorm_f16 in strict mode).
-- [x pending gates] 1.1.7 Revisit the live-in budget of 8 per register class or per kernel.
+- [x 6f6f5e062, gates pass] 1.1.7 Revisit the live-in budget of 8 per register class or per kernel.
   It helps sgemm, but costs attn_decode 4% in fast mode.
 
 ### 1.2 Memory and loads
-- [ ] 1.2.1 Find out what argmax is waiting on: use agx_cost per-PC stall
+- [~ this session 2026-12-01; more copies rejected, L16-E24] 1.2.1 Find out what argmax is waiting on: use agx_cost per-PC stall
   attribution, then try wider (vector) loads in stride loops.
 - [ ] 1.2.2 Vectorize device loads in versioned stride loops when the stride
   is 1 and the alignment is proven (masked copies, L16-E18).
