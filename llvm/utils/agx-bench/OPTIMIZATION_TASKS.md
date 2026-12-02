@@ -162,7 +162,7 @@ rope 114%.
   attribution, then try wider (vector) loads in stride loops.
 - [ ] 1.2.2 Vectorize device loads in versioned stride loops when the stride
   is 1 and the alignment is proven (masked copies, L16-E18).
-- [ ] 1.2.3 Coalesce adjacent 8- and 16-bit loads in q4/q8_matvec into one
+- [- 2026-12-02: hardware-gated: q8_matvec's 16 2-byte loads at 2-byte steps (34-byte q8_0 blocks: 2-byte aligned) merge only under -agx-element-aligned-vectors (EXPERIMENTS R23, L15-E360: page-straddling element-aligned vectors unrecorded on hardware)] 1.2.3 Coalesce adjacent 8- and 16-bit loads in q4/q8_matvec into one
   32-bit load plus extracts.
 - [ ] 1.2.4 Issue conv3x3's weight load before the pixel load only where the
   ordering is generally sound (uniform address first). The gain may only exist
@@ -184,7 +184,7 @@ rope 114%.
   would mostly add slow-path code to fetch (compare ddot +142% when software
   f64 was unrolled). The strict-over-fast gap is the helper itself
   (task 2.1.x), so expect little here.
-- [ ] 1.2.7 Reduce wait counts: merge `wait` instructions that fall between
+- [- 2026-12-02: no opportunity: no kernel of the 30 (fast) has two `wait`s without an instruction between them; index_add's 25 waits are its atomics' ordering (index_add_nc: 13)] 1.2.7 Reduce wait counts: merge `wait` instructions that fall between
   independent loads.
 
 ### 1.3 Registers and occupancy
@@ -198,7 +198,7 @@ rope 114%.
   offsets from a uniform 64-bit base where the offset cannot overflow.
 
 ### 1.4 Integer, control flow and SIMD
-- [ ] 1.4.1 Recover reduce_shfl's +3.8%: let the scheduler see shuffle latency.
+- [- 2026-12-02: already modelled: AGXSchedule.td WriteShuffle latency 5, 2 issue cycles; the simulator's measured simd_shuffle is 4.85 cycles, 1.99 issue (cost.rs). reduce_shfl's +3.8% was recovered by L16-E23] 1.4.1 Recover reduce_shfl's +3.8%: let the scheduler see shuffle latency.
 - [- L16-E31: mandelbrot no longer loses with the combine (4.58 with it, 4.59 without); the combine pays elsewhere] 1.4.2 Remove more of mandelbrot's compare-select chains (+1.3% since
   L16-E15).
 - [ ] 1.4.3 Atomics (index_add 24 us, radix_hist 8.4 us): aggregate
