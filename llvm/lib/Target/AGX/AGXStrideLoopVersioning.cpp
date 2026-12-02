@@ -56,8 +56,11 @@
 // copies run with the lanes the iterations ran with, and the loop after it
 // starts at an iteration each lane would run (the first, or one the ballot
 // saw below n). ok: s > 0 and max(start, n) <= MAX - 2 s (no add wraps).
-// Loops of one block only by default (-agx-stride-loop-vote-unroll-max-blocks):
-// copies of strict mode's exact helpers (branches) were slower.
+// In a loop of several blocks (strict mode's exact helpers: branches) that
+// writes no memory, the work of a later copy that its first and last blocks
+// can do from values already computed moves to the end of the first copy's
+// first block (-agx-stride-loop-vote-unroll-hoist): without it the copies
+// ran one after the other and were slower than the loop.
 //
 //===----------------------------------------------------------------------===//
 
@@ -316,6 +319,13 @@ static void maskedUnroll(Loop *L, const StrideExit &E, Value *Step,
   }
 }
 
+static cl::opt<bool> StrideLoopVoteUnrollHoist(
+    "agx-stride-loop-vote-unroll-hoist", cl::init(true), cl::Hidden,
+    cl::desc("In a loop of several blocks that writes no memory, the start "
+             "of each later copy's first block (pure work, loads, SIMD-group "
+             "operations with no memory effects, from values already there) "
+             "moved to the end of the first copy's first block"));
+
 static cl::opt<bool> StrideLoopVoteUnroll(
     "agx-stride-loop-vote-unroll", cl::init(true), cl::Hidden,
     cl::desc("Stride loops with SIMD-group operations unrolled by 2 while a "
@@ -327,7 +337,7 @@ static cl::opt<unsigned> StrideLoopVoteUnrollCount(
     cl::desc("Copies of the body agx-stride-loop-vote-unroll runs together"));
 
 static cl::opt<unsigned> StrideLoopVoteUnrollMaxBlocks(
-    "agx-stride-loop-vote-unroll-max-blocks", cl::init(1), cl::Hidden,
+    "agx-stride-loop-vote-unroll-max-blocks", cl::init(64), cl::Hidden,
     cl::desc("Most blocks of a loop agx-stride-loop-vote-unroll copies"));
 
 static cl::opt<unsigned> StrideLoopVoteUnrollMaxSize(
@@ -344,10 +354,12 @@ static std::optional<StrideExit> voteUnrollable(Loop *L, DominatorTree &DT) {
       L->getNumBlocks() > StrideLoopVoteUnrollMaxBlocks)
     return std::nullopt;
   unsigned Size = 0;
-  bool Convergent = false;
+  bool Convergent = false, Writes = false;
   for (BasicBlock *BB : L->blocks())
     for (Instruction &I : *BB) {
       ++Size;
+      Writes |= I.mayWriteToMemory() || isa<FenceInst>(I) ||
+                (isa<LoadInst>(I) && !cast<LoadInst>(I).isSimple());
       if (I.getType()->isTokenLikeTy())
         return std::nullopt;
       if (auto *CB = dyn_cast<CallBase>(&I); CB && CB->isConvergent())
@@ -355,7 +367,11 @@ static std::optional<StrideExit> voteUnrollable(Loop *L, DominatorTree &DT) {
       if (isa<FPMathOperator>(I) && I.getType()->isDoubleTy())
         return std::nullopt;
     }
-  if (!Convergent || Size > StrideLoopVoteUnrollMaxSize)
+  // (several blocks: only where the later copies' work can move up, which
+  // needs a loop that writes no memory; copies one after the other were
+  // slower)
+  if (!Convergent || Size > StrideLoopVoteUnrollMaxSize ||
+      (L->getNumBlocks() > 1 && (Writes || !StrideLoopVoteUnrollHoist)))
     return std::nullopt;
   std::optional<StrideExit> E = matchStrideExit(L);
   if (!E || isa<Constant>(E->S))
@@ -420,6 +436,9 @@ static void voteUnroll(Loop *L, const StrideExit &E) {
   for (PHINode *P : Phis)
     In[P] = UPhi[P];
   BasicBlock *FirstHeader = nullptr, *PrevLatch = nullptr;
+  SmallVector<BasicBlock *, 4> CopyHeaders;
+  SmallPtrSet<BasicBlock *, 32> CopyBlocks;
+  SmallVector<Instruction *, 4> CopyIncs;
   for (unsigned K = 0; K < Count; ++K) {
     ValueToValueMapTy VM;
     SmallVector<BasicBlock *, 16> Clones;
@@ -432,6 +451,17 @@ static void voteUnroll(Loop *L, const StrideExit &E) {
     remapInstructionsInBlocks(Clones, VM);
     auto *CH = cast<BasicBlock>(VM[H]);
     auto *CL = cast<BasicBlock>(VM[Latch]);
+    // (each copy's first and last blocks run whenever the unrolled loop's
+    // first block does: where its later work may move from, in order)
+    if (K > 0)
+      CopyHeaders.push_back(CH);
+    if (CL != CH)
+      CopyHeaders.push_back(CL);
+    CopyBlocks.insert(Clones.begin(), Clones.end());
+    // (the copy's next index computed in the unrolled loop's first copy's
+    // header, where a later copy's work moved there can read it)
+    if (auto *CI = dyn_cast<Instruction>(VM[E.Inc]); CI && Blocks.size() > 1)
+      CopyIncs.push_back(CI);
     // the next copy's inputs: this copy's latch values (a header phi's
     // latch value that is a header phi: that phi's input)
     DenseMap<PHINode *, Value *> Next;
@@ -462,6 +492,56 @@ static void voteUnroll(Loop *L, const StrideExit &E) {
   }
   for (PHINode *P : Phis)
     UPhi[P]->addIncoming(In[P], PrevLatch);
+
+  // (several blocks: a later copy's first block waits behind the first
+  // copy's branches; what it can compute from the first block's values is
+  // moved there. Every lane of the unrolled loop runs both blocks, so a
+  // SIMD-group operation meets the same lanes and a load runs as before; no
+  // block of the loop writes memory, so no load passes a store.)
+  if (StrideLoopVoteUnrollHoist && Blocks.size() > 1)
+    for (Instruction *CI : CopyIncs)
+      // (i + s of the previous copy's index: an add of an index and the
+      // invariant stride; in order, each index before the next)
+      CI->moveBefore(FirstHeader->getTerminator()->getIterator());
+  if (StrideLoopVoteUnrollHoist && Blocks.size() > 1 &&
+      none_of(Blocks, [](BasicBlock *BB) {
+        return any_of(*BB, [](Instruction &I) {
+          return I.mayWriteToMemory() || isa<FenceInst>(I) ||
+                 (isa<LoadInst>(I) && !cast<LoadInst>(I).isSimple());
+        });
+      })) {
+    Instruction *At = FirstHeader->getTerminator();
+    SmallPtrSet<Instruction *, 32> Moved;
+    // the copies' indices first: each copy's next index is its index plus s
+    for (BasicBlock *CH : CopyHeaders) {
+      for (auto It = CH->begin(); It != CH->end();) {
+        Instruction &I = *It++;
+        if (I.isTerminator())
+          break;
+        bool Avail = all_of(I.operands(), [&](Value *Op) {
+          auto *OI = dyn_cast<Instruction>(Op);
+          return !OI || Moved.contains(OI) || OI->getParent() == FirstHeader ||
+                 OI->getParent() == UH || !CopyBlocks.contains(OI->getParent());
+        });
+        if (!Avail)
+          continue;
+        auto *CB = dyn_cast<CallBase>(&I);
+        bool Ok = false;
+        if (auto *LdI = dyn_cast<LoadInst>(&I))
+          Ok = LdI->isSimple();
+        else if (CB)
+          Ok = isa<IntrinsicInst>(CB) && CB->doesNotAccessMemory() &&
+               !CB->mayHaveSideEffects();
+        else
+          Ok = !I.mayReadOrWriteMemory() && !I.mayHaveSideEffects() &&
+               !isa<PHINode>(I) && !isa<AllocaInst>(I);
+        if (!Ok)
+          continue;
+        I.moveBefore(At->getIterator());
+        Moved.insert(&I);
+      }
+    }
+  }
 
   // enter the copies while no active lane is within two strides of n
   B.SetInsertPoint(UH);

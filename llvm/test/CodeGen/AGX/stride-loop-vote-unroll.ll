@@ -1,5 +1,6 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes=agx-stride-loop-versioning -S < %s | FileCheck %s
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes=agx-stride-loop-versioning -agx-stride-loop-vote-unroll=0 -S < %s | FileCheck %s --check-prefix=OFF
+; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes=agx-stride-loop-versioning -agx-stride-loop-vote-unroll-hoist=0 -S < %s | FileCheck %s --check-prefix=NOHOIST
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s -o /dev/null
 
 ; A block-stride loop with a SIMD-group shuffle (attn_decode's dot product
@@ -72,12 +73,23 @@ exit:
   ret void
 }
 
-; Two blocks (a branch in the body): left alone by default
-; (-agx-stride-loop-vote-unroll-max-blocks 1: strict mode's exact helpers
-; made attn_decode's copies slower).
+; Two blocks (a branch in the body) and no store: the second copy's load and
+; shuffle, which need only the first copy's index, move to the end of the
+; first copy's first block (every lane of the unrolled loop runs it), ahead
+; of the first copy's branch.
 ; CHECK-LABEL: @twoblocks(
-; CHECK-NOT:     ballot
-; CHECK:         ret void
+; CHECK:       loop.vu0:
+; CHECK:         [[O0:%.*]] = call float @llvm.agx.simd.shuffle.xor.f32(
+; CHECK:         [[I1:%.*]] = add i32 %i.vu, %s
+; CHECK:         [[P1:%.*]] = getelementptr float, ptr addrspace(1) %x, i32 [[I1]]
+; CHECK-NEXT:    [[V1:%.*]] = load float, ptr addrspace(1) [[P1]]
+; CHECK-NEXT:    call float @llvm.agx.simd.shuffle.xor.f32(float [[V1]], i32 1)
+; CHECK:         br i1 %neg.vu0, label %flip.vu0, label %latch.vu0
+; CHECK:       loop.vu1:
+; CHECK-NEXT:    br i1 %neg.vu1, label %flip.vu1, label %latch.vu1
+; NOHOIST-LABEL: @twoblocks(
+; NOHOIST-NOT:   ballot
+; NOHOIST:       ret void
 define agx_kernel void @twoblocks(ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %start, i32 %s, i32 %n) {
 entry:
   %g = icmp slt i32 %start, %n
@@ -106,6 +118,38 @@ latch:
 exit:
   %r = phi float [ 0.0, %entry ], [ %acc.next, %latch ]
   store float %r, ptr addrspace(1) %out, align 4
+  ret void
+}
+
+; Two blocks and a store: its copies could only run one after the other
+; (slower than the loop), so it is left alone.
+; CHECK-LABEL: @twoblocks_store(
+; CHECK-NOT:     ballot
+; CHECK:         ret void
+define agx_kernel void @twoblocks_store(ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %start, i32 %s, i32 %n) {
+entry:
+  %g = icmp slt i32 %start, %n
+  br i1 %g, label %loop, label %exit
+
+loop:
+  %i = phi i32 [ %start, %entry ], [ %i.next, %latch ]
+  %p = getelementptr float, ptr addrspace(1) %x, i32 %i
+  %v = load float, ptr addrspace(1) %p, align 4
+  %o = call float @llvm.agx.simd.shuffle.xor.f32(float %v, i32 1)
+  %neg = fcmp olt float %o, 0.0
+  br i1 %neg, label %flip, label %latch
+
+flip:
+  %q = getelementptr float, ptr addrspace(1) %out, i32 %i
+  store float %o, ptr addrspace(1) %q, align 4
+  br label %latch
+
+latch:
+  %i.next = add i32 %i, %s
+  %c = icmp slt i32 %i.next, %n
+  br i1 %c, label %loop, label %exit
+
+exit:
   ret void
 }
 
