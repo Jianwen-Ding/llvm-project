@@ -204,7 +204,7 @@ rope 114%.
 - [ ] 1.4.3 Atomics (index_add 24 us, radix_hist 8.4 us): aggregate
   same-address atomics within a SIMD group without the regressions that
   `-agx-atomic-optimizer` showed (compact).
-- [ ] 1.4.4 Remove more divergent branch overhead (push_exec/pop_exec) by
+- [- 2026-12-02: measured: the 30 kernels' ifs are already the cold layout (if_icmp, one jmp_exec_any to the out-of-line body, a pop_exec at the flow block; mostly the IEEE checks' rare exact paths), nothing generic to remove] 1.4.4 Remove more divergent branch overhead (push_exec/pop_exec) by
   if-converting small diamonds into selects.
 - [ ] 1.4.5 Turn an urem/udiv by a power of two from a runtime argument into
   a shift and mask behind a uniform check. Benchmarks do not use
@@ -213,7 +213,7 @@ rope 114%.
   32-bit arithmetic when trip counts fit.
 
 ### 1.5 Soft f64
-- [ ] 1.5.1 Speed up ddot (soft f64 add/mul/fma): add fast paths for normal
+- [- 2026-12-02: worked through already in L15-E658 - E839 (fast paths, field frame, operand checks); nothing sure-fire left found] 1.5.1 Speed up ddot (soft f64 add/mul/fma): add fast paths for normal
   operands with no carry.
 - [ ] 1.5.2 Keep f64 values in register pairs across operations without
   repacking.
