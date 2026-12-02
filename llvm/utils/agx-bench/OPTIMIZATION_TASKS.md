@@ -171,7 +171,7 @@ rope 114%.
   issues address arithmetic ahead of the loads.
 - [- no change: the loops of bitonic_smem, scan_blelloch, sgemm, softmax and layernorm keep their loads behind barriers, or already issue them together] 1.2.6 Cluster threadgroup-memory loads like device loads in
   bitonic_smem and scan_blelloch (AGXClusterLoopLoads for addrspace 3).
-- [ ] 1.2.8 Stride loop versioning for multi-block loops. In strict mode the
+- [- 2026-12-02: premise refuted: in fast mode -agx-stride-loop-versioning=0 leaves gelu_f16 (8.44), swiglu (4.98) and softmax_online (19.47 us) unchanged, so the masked copies are not what strict mode lacks; the strict / fast gap is the exact helpers themselves] 1.2.8 Stride loop versioning for multi-block loops. In strict mode the
   exact helpers' branches (ex2, tanh) make the grid-stride loops of gelu_f16,
   swiglu and softmax_online multi-block, so AGXStrideLoopVersioning (one
   block only, `L->getNumBlocks() != 1`) skips them. They lose the masked
