@@ -205,6 +205,16 @@ static cl::opt<bool> AGXDeviceUnrollRuntimeStoresNarrow(
     cl::desc("-agx-device-unroll-runtime-stores also for 1- and 2-byte "
              "accesses (and roundeven)"));
 
+static cl::opt<bool> AGXDeviceUnrollRuntimeThreadgroupAtomics(
+    "agx-device-unroll-runtime-tg-atomics", cl::init(true), cl::Hidden,
+    cl::desc("A relaxed threadgroup atomic (a histogram's count) keeps a "
+             "far-load loop light: unrolled with a remainder, its device loads "
+             "issue together (they cannot alias threadgroup memory)"));
+
+static cl::opt<unsigned> AGXDeviceUnrollRuntimeThreadgroupAtomicsFactor(
+    "agx-device-unroll-runtime-tg-atomics-factor", cl::init(2), cl::Hidden,
+    cl::desc("The factor of -agx-device-unroll-runtime-tg-atomics' loops"));
+
 static cl::opt<bool> AGXDeviceUnrollRuntimeExp(
     "agx-device-unroll-runtime-exp", cl::init(true), cl::Hidden,
     cl::desc("-agx-device-unroll-runtime-contiguous also for a thread's row "
@@ -868,7 +878,13 @@ void AGXTTIImpl::getUnrollingPreferences(
           }
         if (isa<CallBase>(I) && !isa<IntrinsicInst>(I))
           Other = true;
-        if (I.getOpcode() == Instruction::FDiv || I.isAtomic())
+        if (I.getOpcode() == Instruction::FDiv ||
+            (I.isAtomic() && !(AGXDeviceUnrollRuntimeThreadgroupAtomics &&
+                               isa<AtomicRMWInst>(I) &&
+                               cast<AtomicRMWInst>(I).getPointerAddressSpace() ==
+                                   AGX::THREADGROUP_ADDRESS &&
+                               cast<AtomicRMWInst>(I).getOrdering() ==
+                                   AtomicOrdering::Monotonic)))
           Light = false;
       }
       // (a column of a runtime length, y[i][c] = f(x[i][c], w[i]): its trip
@@ -1245,6 +1261,12 @@ void AGXTTIImpl::getUnrollingPreferences(
         // 138.0 -> 146.5, L15-E603)
         if (!Gather && AGXDeviceUnrollRuntimeColumnsOnly && Far == RowLoads)
           Count *= 2;
+        // (a histogram's: its counts' atomics, one an element, take
+        // their time; and the copies' loads are all live across them)
+        if (any_of(*L->getHeader(), [](const Instruction &I) {
+              return isa<AtomicRMWInst>(I);
+            }))
+          Count = AGXDeviceUnrollRuntimeThreadgroupAtomicsFactor;
         UP.DefaultUnrollRuntimeCount = UP.MaxCount = Count;
         UP.PartialThreshold = std::max(UP.PartialThreshold, 600u);
       }

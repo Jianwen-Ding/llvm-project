@@ -108,9 +108,23 @@ static cl::opt<bool> MemFreeConvergentNotBarrier(
     cl::desc("Device loads move past convergent calls that access no memory "
              "(SIMD-group shuffles and reductions)"));
 
+static cl::opt<bool> PastThreadgroupWrites(
+    "agx-loop-loads-past-threadgroup-atomics", cl::init(true), cl::Hidden,
+    cl::desc("Device loads move past relaxed threadgroup atomics (disjoint "
+             "address spaces; not past threadgroup stores: a matrix "
+             "product's tile copy, matrixMul tput +1.7%)"));
+
 /// An instruction the loads must stay after (or before): anything that may
 /// write memory or synchronize.
 static bool isBarrier(const Instruction &I) {
+  // (an atomic of threadgroup memory, which no device load reads, with no
+  // ordering beyond its own address: a histogram's count)
+  if (PastThreadgroupWrites) {
+    if (auto *RMW = dyn_cast<AtomicRMWInst>(&I);
+        RMW && RMW->getPointerAddressSpace() == AGX::THREADGROUP_ADDRESS &&
+        RMW->getOrdering() == AtomicOrdering::Monotonic)
+      return false;
+  }
   if (isa<LoadInst>(I))
     return !cast<LoadInst>(I).isSimple();
   if (auto *CB = dyn_cast<CallBase>(&I)) {

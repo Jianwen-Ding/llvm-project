@@ -566,6 +566,43 @@ static void voteUnroll(Loop *L, const StrideExit &E) {
   PrevLatch->getTerminator()->setMetadata(LLVMContext::MD_loop, Id);
 }
 
+static cl::opt<bool> StrideLoopTripCounter(
+    "agx-stride-loop-trip-counter", cl::init(true), cl::Hidden,
+    cl::desc("Exit the counted copy on a unit-step counter against its trip "
+             "count where scalar evolution cannot count the index (a loop "
+             "with a volatile atomic: no proof that the index's nsw step is "
+             "reached), so that the unroller can unroll it"));
+
+/// The counted copy L (entered where the index cannot wrap: i + s <= MAX for
+/// every index value) exits on c + 1 < T, c counting its iterations from 0
+/// and T = (max(n, start + 1) - start - 1) /u s + 1 its trip count (one
+/// where start >= n: it runs once), instead of on i + s < n. A unit step
+/// against a loop-invariant bound scalar evolution counts without the
+/// no-wrap facts it cannot take from the index.
+static void addTripCounter(Loop *L, const StrideExit &E, Value *Step) {
+  BasicBlock *H = L->getHeader(), *Latch = L->getLoopLatch(),
+             *PH = L->getLoopPreheader();
+  auto *Br = cast<CondBrInst>(Latch->getTerminator());
+  auto *Cmp = cast<Instruction>(Br->getCondition());
+  bool Continue = Br->getSuccessor(0) == H;
+  IRBuilder<> B(PH->getTerminator());
+  Value *Next = B.CreateAdd(E.Start, B.getInt32(1));
+  Value *Hi = E.Signed ? B.CreateBinaryIntrinsic(Intrinsic::smax, E.N, Next)
+                       : B.CreateBinaryIntrinsic(Intrinsic::umax, E.N, Next);
+  Value *Span = B.CreateSub(B.CreateSub(Hi, E.Start), B.getInt32(1));
+  Value *T = B.CreateAdd(B.CreateUDiv(Span, Step), B.getInt32(1), "trips");
+  PHINode *C = PHINode::Create(B.getInt32Ty(), 2, "trip");
+  C->insertBefore(H->begin());
+  B.SetInsertPoint(Br);
+  Value *CN = B.CreateAdd(C, B.getInt32(1), "trip.next", /*HasNUW=*/true);
+  C->addIncoming(B.getInt32(0), PH);
+  C->addIncoming(CN, Latch);
+  Value *Cond = Continue ? B.CreateICmpULT(CN, T) : B.CreateICmpUGE(CN, T);
+  Br->setCondition(Cond);
+  if (Cmp->use_empty())
+    Cmp->eraseFromParent();
+}
+
 static bool versionStrideLoops(Function &F, LoopInfo &LI, DominatorTree &DT,
                                ScalarEvolution &SE, AssumptionCache &AC,
                                const TargetTransformInfo &TTI,
@@ -700,6 +737,11 @@ static bool versionStrideLoops(Function &F, LoopInfo &LI, DominatorTree &DT,
         maskedUnroll(L, *E, Step, Counted);
         addStringMetadataToLoop(L, "llvm.loop.unroll.disable");
       }
+    }
+    if (!Masked && StrideLoopTripCounter) {
+      SE.forgetLoop(L);
+      if (isa<SCEVCouldNotCompute>(SE.getBackedgeTakenCount(L)))
+        addTripCounter(L, *E, Step);
     }
     LLVM_DEBUG(dbgs() << "agx-stride-loop-versioning: " << F.getName() << " "
                       << L->getHeader()->getName() << "\n");
