@@ -352,7 +352,7 @@ Owns:
   flag. tex, tex-forms and tex-mip exceed alive2's function size limit
   (tex-mip has 57,041 instructions and 13,401 blocks), so check them per
   helper instead.
-- [ ] 3.1.2 Check the AGX-specific IR passes (AGXStrideLoopVersioning,
+- [~ part 1's session 2026-12-02] 3.1.2 Check the AGX-specific IR passes (AGXStrideLoopVersioning,
   AGXBatchGuardedLoads, AGXClusterLoopLoads) with alive2 by running
   `opt -passes=...` on the bench kernels' IR, before and after.
 - [ ] 3.1.3 Model the remaining GPU intrinsics in `llvm_util/gpu.cpp`
