@@ -62,6 +62,10 @@ static cl::opt<unsigned> AtomicLoadVersioningMaxChecks(
     "agx-atomic-load-versioning-max-checks", cl::init(16), cl::Hidden,
     cl::desc("Most (atomic, load) overlap checks a block gets"));
 
+static cl::opt<bool> AtomicLoadVersioningRanges(
+    "agx-atomic-load-versioning-ranges", cl::init(true), cl::Hidden,
+    cl::desc("Check the loads at constant offsets of one base as one range"));
+
 namespace {
 
 class AGXAtomicLoadVersioning : public FunctionPass {
@@ -232,14 +236,48 @@ static bool versionBlock(BasicBlock &BB) {
   IRBuilder<> B(IP);
   Type *I64 = Type::getInt64Ty(Ctx);
   Value *Ok = nullptr;
-  for (auto [L, As] : zip(P.Loads, P.Before)) {
-    uint64_t SL = DL.getTypeStoreSize(L->getType());
-    Value *PL = B.CreatePtrToInt(
-        materialize(L->getPointerOperand(), IP, *Slow, P.First, Memo), I64);
-    for (AtomicRMWInst *A : As) {
-      uint64_t SA = DL.getTypeStoreSize(A->getValOperand()->getType());
-      Value *PA = B.CreatePtrToInt(
-          materialize(A->getPointerOperand(), IP, *Slow, P.First, Memo), I64);
+  // Per atomic, the loads after it as ranges: loads at constant offsets from
+  // one base (a row's consecutive indices) checked as the one range that
+  // covers them (-agx-atomic-load-versioning-ranges), each other load alone.
+  SmallVector<AtomicRMWInst *, 8> Atomics;
+  for (auto &As : P.Before)
+    for (AtomicRMWInst *A : As)
+      if (!is_contained(Atomics, A))
+        Atomics.push_back(A);
+  for (AtomicRMWInst *A : Atomics) {
+    uint64_t SA = DL.getTypeStoreSize(A->getValOperand()->getType());
+    Value *PA = B.CreatePtrToInt(
+        materialize(A->getPointerOperand(), IP, *Slow, P.First, Memo), I64);
+    // base -> [lowest offset, end)
+    SmallVector<std::pair<Value *, std::pair<int64_t, int64_t>>, 8> Ranges;
+    for (auto [L, As] : zip(P.Loads, P.Before)) {
+      if (!is_contained(As, A))
+        continue;
+      int64_t SL = DL.getTypeStoreSize(L->getType());
+      Value *Ptr = materialize(L->getPointerOperand(), IP, *Slow, P.First, Memo);
+      APInt Off(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+      Value *Base = Ptr;
+      if (AtomicLoadVersioningRanges)
+        Base = Ptr->stripAndAccumulateConstantOffsets(DL, Off, true);
+      int64_t O = Off.getSExtValue();
+      auto *It = find_if(Ranges, [&](auto &R) { return R.first == Base; });
+      // (a range at most 256 bytes: offsets of one row)
+      if (It != Ranges.end() &&
+          std::max(It->second.second, O + SL) - std::min(It->second.first, O) <=
+              256) {
+        It->second.first = std::min(It->second.first, O);
+        It->second.second = std::max(It->second.second, O + SL);
+        continue;
+      }
+      if (It != Ranges.end())
+        Base = Ptr, O = 0;
+      Ranges.push_back({Base, {O, O + SL}});
+    }
+    for (auto &[Base, R] : Ranges) {
+      int64_t SL = R.second - R.first;
+      Value *PL = B.CreatePtrToInt(Base, I64);
+      if (R.first)
+        PL = B.CreateAdd(PL, ConstantInt::get(I64, R.first));
       // overlap iff -SL < PL - PA < SA, i.e. (PL - PA + SL - 1) <u SA + SL - 1
       Value *D = B.CreateAdd(B.CreateSub(PL, PA), ConstantInt::get(I64, SL - 1));
       Value *Disjoint =
