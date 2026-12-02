@@ -377,7 +377,7 @@ Owns:
   compiled objects between strict and fast runs where the flags allow.
 
 ### 3.3 Simulator tooling (no scheduler or OOB model changes)
-- [~ part 1's session 2026-12-02] 3.3.1 Fix the flaky test
+- [x simulator 'tests: the fragment setup no longer leaks into other tests'; a test-isolation bug: a fragment test's process-wide setup scaled other tests' cycles by 1.25; the simulation was deterministic] 3.3.1 Fix the flaky test
   `dispatch::tests::observed_peak_controls_partial_wave_and_launch_work`.
   It fails about 8 in 12 runs on HEAD.
 - [ ] 3.3.2 Per-PC stall attribution in agx_cost output that part 1 can read,
