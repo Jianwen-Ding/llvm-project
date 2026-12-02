@@ -382,7 +382,7 @@ Owns:
   It fails about 8 in 12 runs on HEAD.
 - [ ] 3.3.2 Per-PC stall attribution in agx_cost output that part 1 can read,
   covering memory, ALU dependencies, fetch and wait.
-- [~ part 1's session 2026-12-02] 3.3.3 Audit the decoder against the encoder for every operand kind.
+- [~ released 2026-12-02: an ignored audit test, isa::tests::audit_decode_encode, is in the simulator; its first run found 24,939 of 89,685 same-form round trips changing an operand-field bit, mostly bits the text does not carry. Next: generate encodings from mesa.rs's forms, so that only meaningful bits count] 3.3.3 Audit the decoder against the encoder for every operand kind.
   This would have caught the cmpsel uniform bit-8 bug (5c33da6): round-trip
   every field over its full range.
 - [x 0f0d6d0c] 3.3.4 Merge the simulator's unmerged `origin/claude/*`
