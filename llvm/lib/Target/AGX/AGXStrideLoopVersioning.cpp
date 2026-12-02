@@ -43,6 +43,22 @@
 // is not a constant, no double arithmetic and no convergent operation (each
 // thread may take either copy).
 //
+// A stride loop with SIMD-group operations (shuffles, ballots: convergent) is
+// instead unrolled by 2 behind a ballot (-agx-stride-loop-vote-unroll):
+//
+//   for (i = start; ; i += 2 s) {     // while no active lane's i + 2 s >= n
+//     if (ballot(!(i + 2 s < n && ok)) != 0) break;
+//     body(i); body(i + s);
+//   }
+//   loop as it was, from i
+//
+// Every lane in the unrolled loop has at least three iterations left, so the
+// copies run with the lanes the iterations ran with, and the loop after it
+// starts at an iteration each lane would run (the first, or one the ballot
+// saw below n). ok: s > 0 and max(start, n) <= MAX - 2 s (no add wraps).
+// Loops of one block only by default (-agx-stride-loop-vote-unroll-max-blocks):
+// copies of strict mode's exact helpers (branches) were slower.
+//
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
@@ -56,6 +72,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/IntrinsicsAGX.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
@@ -299,9 +316,175 @@ static void maskedUnroll(Loop *L, const StrideExit &E, Value *Step,
   }
 }
 
+static cl::opt<bool> StrideLoopVoteUnroll(
+    "agx-stride-loop-vote-unroll", cl::init(true), cl::Hidden,
+    cl::desc("Stride loops with SIMD-group operations unrolled by 2 while a "
+             "ballot finds every active lane at least three iterations from "
+             "its end (the copies run with the lanes of the iterations)"));
+
+static cl::opt<unsigned> StrideLoopVoteUnrollMaxBlocks(
+    "agx-stride-loop-vote-unroll-max-blocks", cl::init(1), cl::Hidden,
+    cl::desc("Most blocks of a loop agx-stride-loop-vote-unroll copies"));
+
+static cl::opt<unsigned> StrideLoopVoteUnrollMaxSize(
+    "agx-stride-loop-vote-unroll-max-size", cl::init(400), cl::Hidden,
+    cl::desc("Largest loop (instructions) agx-stride-loop-vote-unroll copies"));
+
+/// Whether L is a stride loop the ballot-guarded unrolling takes: innermost,
+/// in simplify form with its latch the only exit, a convergent call in it, a
+/// runtime stride, clonable (no token values), not too large.
+static std::optional<StrideExit> voteUnrollable(Loop *L, DominatorTree &DT) {
+  if (!L->isInnermost() || !L->isLoopSimplifyForm() ||
+      findStringMetadataForLoop(L, "llvm.loop.agx.vote.unrolled") ||
+      !L->isSafeToClone() || !L->getUniqueExitBlock() ||
+      L->getNumBlocks() > StrideLoopVoteUnrollMaxBlocks)
+    return std::nullopt;
+  unsigned Size = 0;
+  bool Convergent = false;
+  for (BasicBlock *BB : L->blocks())
+    for (Instruction &I : *BB) {
+      ++Size;
+      if (I.getType()->isTokenLikeTy())
+        return std::nullopt;
+      if (auto *CB = dyn_cast<CallBase>(&I); CB && CB->isConvergent())
+        Convergent = true;
+      if (isa<FPMathOperator>(I) && I.getType()->isDoubleTy())
+        return std::nullopt;
+    }
+  if (!Convergent || Size > StrideLoopVoteUnrollMaxSize)
+    return std::nullopt;
+  std::optional<StrideExit> E = matchStrideExit(L);
+  if (!E || isa<Constant>(E->S))
+    return std::nullopt;
+  BasicBlock *PHB = L->getLoopPreheader();
+  for (Value *V : {E->Start, E->S, E->N})
+    if (auto *VI = dyn_cast<Instruction>(V);
+        VI && !DT.dominates(VI, PHB->getTerminator()))
+      return std::nullopt;
+  return E;
+}
+
+/// L (voteUnrollable) as an unrolled loop of two copies of its body in front
+/// of it, entered and continued while a ballot finds no active lane within
+/// two strides of n.
+static void voteUnroll(Loop *L, const StrideExit &E) {
+  BasicBlock *PH = L->getLoopPreheader(), *H = L->getHeader();
+  BasicBlock *Latch = L->getLoopLatch();
+  Function &F = *H->getParent();
+  LLVMContext &Ctx = F.getContext();
+  auto *IV = cast<PHINode>(isa<PHINode>(E.Inc->getOperand(0)) &&
+                                   cast<Instruction>(E.Inc->getOperand(0))
+                                           ->getParent() == H
+                               ? E.Inc->getOperand(0)
+                               : E.Inc->getOperand(1));
+  SmallVector<PHINode *, 8> Phis;
+  for (PHINode &P : H->phis())
+    Phis.push_back(&P);
+
+  // no add of the unrolled loop wraps where ok
+  IRBuilder<> B(PH->getTerminator());
+  Value *S2 = B.CreateMul(E.S, B.getInt32(2));
+  Value *Ok;
+  if (E.Signed) {
+    Value *Pos = B.CreateAnd(B.CreateICmpSGT(E.S, B.getInt32(0)),
+                             B.CreateICmpSLE(E.S, B.getInt32(INT32_MAX / 2)));
+    Value *Max = B.CreateBinaryIntrinsic(Intrinsic::smax, E.Start, E.N);
+    Ok = B.CreateAnd(Pos, B.CreateICmpSLE(Max, B.CreateSub(B.getInt32(INT32_MAX), S2)));
+  } else {
+    Value *Pos = B.CreateAnd(B.CreateICmpNE(E.S, B.getInt32(0)),
+                             B.CreateICmpULE(E.S, B.getInt32(UINT32_MAX / 2)));
+    Value *Max = B.CreateBinaryIntrinsic(Intrinsic::umax, E.Start, E.N);
+    Ok = B.CreateAnd(Pos, B.CreateICmpULE(Max, B.CreateSub(B.getInt32(UINT32_MAX), S2)));
+  }
+
+  // the unrolled loop's header and its exit to the loop
+  BasicBlock *UH = BasicBlock::Create(Ctx, H->getName() + ".vu", &F, H);
+  BasicBlock *UX = BasicBlock::Create(Ctx, H->getName() + ".vu.exit", &F, H);
+  PH->getTerminator()->replaceSuccessorWith(H, UH);
+  DenseMap<PHINode *, PHINode *> UPhi;
+  for (PHINode *P : Phis) {
+    PHINode *N = PHINode::Create(P->getType(), 2, P->getName() + ".vu", UH);
+    N->addIncoming(P->getIncomingValueForBlock(PH), PH);
+    UPhi[P] = N;
+  }
+
+  // two copies of the body: copy 0 at the unrolled index, copy 1 at copy 0's
+  // next index, each header phi the previous copy's latch value
+  SmallVector<BasicBlock *, 16> Blocks(L->blocks());
+  DenseMap<PHINode *, Value *> In;
+  for (PHINode *P : Phis)
+    In[P] = UPhi[P];
+  BasicBlock *FirstHeader = nullptr, *PrevLatch = nullptr;
+  for (unsigned K = 0; K < 2; ++K) {
+    ValueToValueMapTy VM;
+    SmallVector<BasicBlock *, 16> Clones;
+    for (BasicBlock *BB : Blocks) {
+      BasicBlock *C = CloneBasicBlock(BB, VM, ".vu" + Twine(K), &F);
+      C->moveBefore(UX);
+      VM[BB] = C;
+      Clones.push_back(C);
+    }
+    remapInstructionsInBlocks(Clones, VM);
+    auto *CH = cast<BasicBlock>(VM[H]);
+    auto *CL = cast<BasicBlock>(VM[Latch]);
+    // the next copy's inputs: this copy's latch values (a header phi's
+    // latch value that is a header phi: that phi's input)
+    DenseMap<PHINode *, Value *> Next;
+    for (PHINode *P : Phis) {
+      Value *V = P->getIncomingValueForBlock(Latch);
+      if (auto *VP = dyn_cast<PHINode>(V); VP && VP->getParent() == H)
+        Next[P] = In[VP];
+      else if (Value *M = VM.lookup(V))
+        Next[P] = M;
+      else
+        Next[P] = V;
+    }
+    for (PHINode *P : Phis) {
+      auto *CP = cast<PHINode>(VM[P]);
+      CP->replaceAllUsesWith(In[P]);
+      CP->eraseFromParent();
+    }
+    // (every lane continues: the latch's test is true for them)
+    Instruction *T = CL->getTerminator();
+    UncondBrInst::Create(K == 0 ? UX : UH, T->getIterator());
+    T->eraseFromParent();
+    if (K == 0)
+      FirstHeader = CH;
+    else
+      cast<UncondBrInst>(PrevLatch->getTerminator())->setSuccessor(CH);
+    PrevLatch = CL;
+    In = Next;
+  }
+  for (PHINode *P : Phis)
+    UPhi[P]->addIncoming(In[P], PrevLatch);
+
+  // enter the copies while no active lane is within two strides of n
+  B.SetInsertPoint(UH);
+  PHINode *I = UPhi[IV];
+  Value *I2 = B.CreateAdd(I, S2);
+  Value *Room = E.Signed ? B.CreateICmpSLT(I2, E.N) : B.CreateICmpULT(I2, E.N);
+  Value *NotAll = B.CreateNot(B.CreateAnd(Room, Ok));
+  Value *Ballot = B.CreateIntrinsic(Intrinsic::agx_simd_ballot, {}, {NotAll});
+  B.CreateCondBr(B.CreateICmpEQ(Ballot, B.getInt32(0)), FirstHeader, UX);
+
+  // then the loop itself, from the unrolled loop's values
+  UncondBrInst::Create(H, UX);
+  for (PHINode *P : Phis) {
+    int Idx = P->getBasicBlockIndex(PH);
+    P->setIncomingBlock(Idx, UX);
+    P->setIncomingValue(Idx, UPhi[P]);
+  }
+  addStringMetadataToLoop(L, "llvm.loop.agx.vote.unrolled");
+  // (the unrolled loop marked too, on its back edge)
+  MDNode *Id = MDNode::getDistinct(Ctx, {nullptr, MDNode::get(Ctx, {MDString::get(Ctx, "llvm.loop.agx.vote.unrolled")})});
+  Id->replaceOperandWith(0, Id);
+  PrevLatch->getTerminator()->setMetadata(LLVMContext::MD_loop, Id);
+}
+
 static bool versionStrideLoops(Function &F, LoopInfo &LI, DominatorTree &DT,
                                ScalarEvolution &SE, AssumptionCache &AC,
-                               const TargetTransformInfo &TTI) {
+                               const TargetTransformInfo &TTI,
+                               bool &Restructured) {
   if (!EnableStrideLoopVersioning ||
       F.getCallingConv() != CallingConv::AGX_KERNEL)
     return false;
@@ -437,6 +620,31 @@ static bool versionStrideLoops(Function &F, LoopInfo &LI, DominatorTree &DT,
                       << L->getHeader()->getName() << "\n");
     Changed = true;
   }
+  // the stride loops with SIMD-group operations (each changes the CFG: the
+  // dominator tree and loops computed again after it)
+  if (StrideLoopVoteUnroll) {
+    SmallVector<BasicBlock *, 4> Headers;
+    for (Loop *L : LI.getLoopsInPreorder())
+      if (L->isInnermost())
+        Headers.push_back(L->getHeader());
+    for (BasicBlock *HB : Headers) {
+      Loop *L = LI.getLoopFor(HB);
+      if (!L || L->getHeader() != HB)
+        continue;
+      if (!L->isLoopSimplifyForm())
+        Changed |= simplifyLoop(L, &DT, &LI, &SE, &AC, nullptr, false);
+      std::optional<StrideExit> E = voteUnrollable(L, DT);
+      if (!E)
+        continue;
+      voteUnroll(L, *E);
+      LLVM_DEBUG(dbgs() << "agx-stride-loop-versioning: " << F.getName() << " "
+                        << HB->getName() << " unrolled behind a ballot\n");
+      Changed = Restructured = true;
+      DT.recalculate(F);
+      LI.releaseMemory();
+      LI.analyze(DT);
+    }
+  }
   if (Changed)
     SE.forgetAllLoops();
   return Changed;
@@ -449,8 +657,11 @@ PreservedAnalyses AGXStrideLoopVersioningPass::run(Function &F,
   auto &SE = AM.getResult<ScalarEvolutionAnalysis>(F);
   auto &AC = AM.getResult<AssumptionAnalysis>(F);
   auto &TTI = AM.getResult<TargetIRAnalysis>(F);
-  if (!versionStrideLoops(F, LI, DT, SE, AC, TTI))
+  bool Restructured = false;
+  if (!versionStrideLoops(F, LI, DT, SE, AC, TTI, Restructured))
     return PreservedAnalyses::all();
+  if (Restructured)
+    return PreservedAnalyses::none();
   PreservedAnalyses PA;
   PA.preserve<DominatorTreeAnalysis>();
   PA.preserve<LoopAnalysis>();
