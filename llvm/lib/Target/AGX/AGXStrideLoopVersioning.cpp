@@ -322,6 +322,10 @@ static cl::opt<bool> StrideLoopVoteUnroll(
              "ballot finds every active lane at least three iterations from "
              "its end (the copies run with the lanes of the iterations)"));
 
+static cl::opt<unsigned> StrideLoopVoteUnrollCount(
+    "agx-stride-loop-vote-unroll-count", cl::init(2), cl::Hidden,
+    cl::desc("Copies of the body agx-stride-loop-vote-unroll runs together"));
+
 static cl::opt<unsigned> StrideLoopVoteUnrollMaxBlocks(
     "agx-stride-loop-vote-unroll-max-blocks", cl::init(1), cl::Hidden,
     cl::desc("Most blocks of a loop agx-stride-loop-vote-unroll copies"));
@@ -383,16 +387,17 @@ static void voteUnroll(Loop *L, const StrideExit &E) {
 
   // no add of the unrolled loop wraps where ok
   IRBuilder<> B(PH->getTerminator());
-  Value *S2 = B.CreateMul(E.S, B.getInt32(2));
+  unsigned Count = std::max(2u, std::min(8u, (unsigned)StrideLoopVoteUnrollCount));
+  Value *S2 = B.CreateMul(E.S, B.getInt32(Count));
   Value *Ok;
   if (E.Signed) {
     Value *Pos = B.CreateAnd(B.CreateICmpSGT(E.S, B.getInt32(0)),
-                             B.CreateICmpSLE(E.S, B.getInt32(INT32_MAX / 2)));
+                             B.CreateICmpSLE(E.S, B.getInt32(INT32_MAX / Count)));
     Value *Max = B.CreateBinaryIntrinsic(Intrinsic::smax, E.Start, E.N);
     Ok = B.CreateAnd(Pos, B.CreateICmpSLE(Max, B.CreateSub(B.getInt32(INT32_MAX), S2)));
   } else {
     Value *Pos = B.CreateAnd(B.CreateICmpNE(E.S, B.getInt32(0)),
-                             B.CreateICmpULE(E.S, B.getInt32(UINT32_MAX / 2)));
+                             B.CreateICmpULE(E.S, B.getInt32(UINT32_MAX / Count)));
     Value *Max = B.CreateBinaryIntrinsic(Intrinsic::umax, E.Start, E.N);
     Ok = B.CreateAnd(Pos, B.CreateICmpULE(Max, B.CreateSub(B.getInt32(UINT32_MAX), S2)));
   }
@@ -415,7 +420,7 @@ static void voteUnroll(Loop *L, const StrideExit &E) {
   for (PHINode *P : Phis)
     In[P] = UPhi[P];
   BasicBlock *FirstHeader = nullptr, *PrevLatch = nullptr;
-  for (unsigned K = 0; K < 2; ++K) {
+  for (unsigned K = 0; K < Count; ++K) {
     ValueToValueMapTy VM;
     SmallVector<BasicBlock *, 16> Clones;
     for (BasicBlock *BB : Blocks) {
@@ -446,7 +451,7 @@ static void voteUnroll(Loop *L, const StrideExit &E) {
     }
     // (every lane continues: the latch's test is true for them)
     Instruction *T = CL->getTerminator();
-    UncondBrInst::Create(K == 0 ? UX : UH, T->getIterator());
+    UncondBrInst::Create(K + 1 < Count ? UX : UH, T->getIterator());
     T->eraseFromParent();
     if (K == 0)
       FirstHeader = CH;
