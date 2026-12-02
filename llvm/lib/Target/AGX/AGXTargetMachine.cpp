@@ -83,6 +83,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAGXTarget() {
   initializeAGXAliasVersioningPass(PR);
   initializeAGXWideIndexVersioningPass(PR);
   initializeAGXClusterLoopLoadsPass(PR);
+  initializeAGXAtomicLoadVersioningPass(PR);
   initializeAGXBatchGuardedLoadsPass(PR);
   initializeAGXAlignmentVersioningPass(PR);
   initializeAGXNarrowInductionsPass(PR);
@@ -1168,6 +1169,7 @@ void AGXPassConfig::addIRPasses() {
   // paths divide the loop into blocks.
   if (getOptLevel() != CodeGenOptLevel::None) {
     addPass(createAGXBatchGuardedLoadsPass());
+    addPass(createAGXAtomicLoadVersioningPass());
     addPass(createAGXClusterLoopLoadsPass());
   }
   // Software IEEE binary32 arithmetic and canonical NaNs, when enabled.
