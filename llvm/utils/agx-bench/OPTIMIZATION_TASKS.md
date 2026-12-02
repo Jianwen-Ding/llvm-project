@@ -352,9 +352,14 @@ Owns:
   flag. tex, tex-forms and tex-mip exceed alive2's function size limit
   (tex-mip has 57,041 instructions and 13,401 blocks), so check them per
   helper instead.
-- [~ part 1's session 2026-12-02] 3.1.2 Check the AGX-specific IR passes (AGXStrideLoopVersioning,
+- [x part 1's session 2026-12-02] 3.1.2 Check the AGX-specific IR passes (AGXStrideLoopVersioning,
   AGXBatchGuardedLoads, AGXClusterLoopLoads) with alive2 by running
   `opt -passes=...` on the bench kernels' IR, before and after.
+  Done (EXPERIMENTS L16-E38): all 30 bench kernels, both modes, the module before and after
+  AGXClusterLoopLoads and AGXBatchGuardedLoads (`-print-before/-after`, `-j 1`), alive2 at unroll 0
+  and 2; AGXStrideLoopVersioning (a new-PM pass) through `opt_check.py --per-pass --pass StrideLoop`.
+  No INCORRECT anywhere. Open: alive2 cannot read `!invariant.load` (index_add_nc's E32 move rests
+  on the PTX ld.global.nc contract, not a proof), and the stride pass's checks need > 120 s of SMT.
 - [ ] 3.1.3 Model the remaining GPU intrinsics in `llvm_util/gpu.cpp`
   (simd shuffles, ballot, quad ops), so kernels that use them stop giving
   "unsupported" results.
