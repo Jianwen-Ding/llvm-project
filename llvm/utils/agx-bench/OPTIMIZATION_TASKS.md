@@ -188,9 +188,9 @@ rope 114%.
   independent loads.
 
 ### 1.3 Registers and occupancy
-- [ ] 1.3.1 conv3x3 uses 94 GPRs. Rematerialize address arithmetic so it fits
+- [- 2026-12-02: no gain: fewer GPRs do not speed it up (fast, merged simulator: -agx-default-max-gprs 88 / 80 give 50.04 / 50.11 us against 50.06 at 94; 64 spills to 68.04); -agx-sched-target-gprs does not move it] 1.3.1 conv3x3 uses 94 GPRs. Rematerialize address arithmetic so it fits
   under 80 without spills.
-- [ ] 1.3.2 q4_matvec uses 78 GPRs, up from 67 before L16-E10. Find where
+- [- 2026-12-02: no gain: capping registers is slower (fast, merged simulator: 72 / 64 / 56 GPRs give 18.75 / 18.78 / 18.91 us against 18.57 at 78)] 1.3.2 q4_matvec uses 78 GPRs, up from 67 before L16-E10. Find where
   stride versioning adds registers.
 - [ ] 1.3.3 Make the scheduler's occupancy targets aware of uniform registers:
   a constant in a uniform does not cost a GPR.
