@@ -160,14 +160,14 @@ rope 114%.
 ### 1.2 Memory and loads
 - [x f678ffbff, gates pass; L16-E24, L16-E25] 1.2.1 Find out what argmax is waiting on: use agx_cost per-PC stall
   attribution, then try wider (vector) loads in stride loops.
-- [ ] 1.2.2 Vectorize device loads in versioned stride loops when the stride
+- [- 2026-12-02: not applicable to the bench: every versioned stride loop strides by blockDim (x gridDim), so a thread's masked copies load i, i + s, i + 2s, never adjacent words] 1.2.2 Vectorize device loads in versioned stride loops when the stride
   is 1 and the alignment is proven (masked copies, L16-E18).
 - [- 2026-12-02: hardware-gated: q8_matvec's 16 2-byte loads at 2-byte steps (34-byte q8_0 blocks: 2-byte aligned) merge only under -agx-element-aligned-vectors (EXPERIMENTS R23, L15-E360: page-straddling element-aligned vectors unrecorded on hardware)] 1.2.3 Coalesce adjacent 8- and 16-bit loads in q4/q8_matvec into one
   32-bit load plus extracts.
 - [ ] 1.2.4 Issue conv3x3's weight load before the pixel load only where the
   ordering is generally sound (uniform address first). The gain may only exist
   in the model, so treat it with caution.
-- [ ] 1.2.5 Check whether gather/scatter in spmv_csr, embedding and permute4d
+- [- 2026-12-02: checked: spmv_csr's loops issue the col and val loads together (4-wide in the unrolled loop), wait once, then the 4 x[col] gathers together; the only wait between them is the data dependence. embedding is 6 loads in 43 instructions; permute4d's index arithmetic is the (bypassed, L15) division] 1.2.5 Check whether gather/scatter in spmv_csr, embedding and permute4d
   issues address arithmetic ahead of the loads.
 - [- no change: the loops of bitonic_smem, scan_blelloch, sgemm, softmax and layernorm keep their loads behind barriers, or already issue them together] 1.2.6 Cluster threadgroup-memory loads like device loads in
   bitonic_smem and scan_blelloch (AGXClusterLoopLoads for addrspace 3).
@@ -194,14 +194,14 @@ rope 114%.
   stride versioning adds registers.
 - [ ] 1.3.3 Make the scheduler's occupancy targets aware of uniform registers:
   a constant in a uniform does not cost a GPR.
-- [ ] 1.3.4 Lower register pressure from 64-bit address pairs: use 32-bit
+- [- 2026-12-02: no gain expected: no bench kernel is GPR-bound (1.3.1 / 1.3.2: fewer GPRs do not speed up conv3x3 or q4_matvec)] 1.3.4 Lower register pressure from 64-bit address pairs: use 32-bit
   offsets from a uniform 64-bit base where the offset cannot overflow.
 
 ### 1.4 Integer, control flow and SIMD
 - [- 2026-12-02: already modelled: AGXSchedule.td WriteShuffle latency 5, 2 issue cycles; the simulator's measured simd_shuffle is 4.85 cycles, 1.99 issue (cost.rs). reduce_shfl's +3.8% was recovered by L16-E23] 1.4.1 Recover reduce_shfl's +3.8%: let the scheduler see shuffle latency.
 - [- L16-E31: mandelbrot no longer loses with the combine (4.58 with it, 4.59 without); the combine pays elsewhere] 1.4.2 Remove more of mandelbrot's compare-select chains (+1.3% since
   L16-E15).
-- [ ] 1.4.3 Atomics (index_add 24 us, radix_hist 8.4 us): aggregate
+- [- 2026-12-02: already implemented: -agx-aggregate-atomics (default 32, neighbour test) aggregates same-address device atomics; radix_hist has 16384 keys over 262144 threads (at most one iteration a thread); index_add's cost is its loads waiting behind possibly aliasing atomics (index_add_nc: -56%, L16-E32)] 1.4.3 Atomics (index_add 24 us, radix_hist 8.4 us): aggregate
   same-address atomics within a SIMD group without the regressions that
   `-agx-atomic-optimizer` showed (compact).
 - [- 2026-12-02: measured: the 30 kernels' ifs are already the cold layout (if_icmp, one jmp_exec_any to the out-of-line body, a pop_exec at the flow block; mostly the IEEE checks' rare exact paths), nothing generic to remove] 1.4.4 Remove more divergent branch overhead (push_exec/pop_exec) by
