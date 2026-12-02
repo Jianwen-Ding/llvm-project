@@ -339,7 +339,7 @@ Owns:
 - [ ] 3.1.1 Run per-pass alive2 (`zluda_metal/tests/alive/opt_check.py
   --per-pass`) on every ptxconf program, and on stress files that previously
   hit the time cap, using longer SMT timeouts. Fix the gaps in the model.
-- [~ part 1's session 2026-12-02] 3.1.1a Fix `opt_check.py --per-pass`. It runs llvm-air2agx without
+- [x ZLUDA 'tests/alive: per-pass checks compile one module at a time' (-j 1); streaming the dump is still open] 3.1.1a Fix `opt_check.py --per-pass`. It runs llvm-air2agx without
   `-j 1`, so the IR dumps of a multi-kernel program interleave and the wrong
   module pairs are compared. That caused about 2,231 of 3,259 earlier
   "error" results, over 59 files, and may have checked some "correct" ones
