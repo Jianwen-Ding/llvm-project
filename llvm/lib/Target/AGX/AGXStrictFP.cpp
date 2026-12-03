@@ -1869,6 +1869,12 @@ static constexpr const char *IEEETag = "agx.ieee";
 /// front end needs in otherwise flushing code.
 static constexpr const char *KeepDenormalsTag = "agx.keep-denormals";
 
+static cl::opt<bool> Exp2Absorbs(
+    "agx-ieee-exp2-absorbs", cl::init(true), cl::Hidden,
+    cl::desc("IEEE binary32: exp2((a - b) * c) with |c| <= 2 keeps no "
+             "denormals in the subtraction and the product, whose flush "
+             "cannot change the exp2 (1.0 for every tiny argument)"));
+
 /// Division and square root, which the hardware only approximates.
 // With ieee-fp32, only the correctly rounded division and square root, every
 // function's float denormals flushed: the part of the IEEE binary32 cost that
@@ -2514,6 +2520,50 @@ bool AGXStrictFP::runOnFunction(Function &F) {
       BFloat.push_back(&I);
     for (Instruction *I : BFloat)
       Changed |= promoteBFloat(*I, CanonicalNaN);
+  }
+
+  // exp2((a - b) * c), |c| <= 2, the subtraction and the product used once:
+  // flushing a or b leaves a - b as it is or both versions below 2^-100 (one
+  // denormal operand d: |d| < 2^-126 is below half an ulp of any |a| >=
+  // 2^-102; two: |a - b| < 2^-125), the product keeps that (or gives a
+  // denormal, 0 flushed: both below 2^-99), and 2^x of |x| <= 2^-99 is 1.0.
+  // So the two are the hardware's (flush harmless, as a front end marks
+  // them): a softmax's exp(x - max) checks nothing before its exp2.
+  if (Exp2Absorbs) {
+    MDNode *Harmless = MDNode::get(F.getContext(), {});
+    auto Tagged = [](Value *V) {
+      auto *I = dyn_cast<Instruction>(V);
+      return I && I->hasMetadata(KeepDenormalsTag) && I->hasOneUse() &&
+             isF32(I) && !I->hasMetadata("air.flush.harmless");
+    };
+    SmallVector<Instruction *, 8> Mark;
+    for (Instruction &I : instructions(F)) {
+      Intrinsic::ID ID = getIntrinsicID(I);
+      if ((ID != Intrinsic::exp2 && ID != Intrinsic::agx_exp2) || !isF32(&I))
+        continue;
+      Value *X = cast<CallBase>(I).getArgOperand(0);
+      if (auto *M = dyn_cast<BinaryOperator>(X);
+          M && M->getOpcode() == Instruction::FMul && Tagged(M)) {
+        const APFloat *C;
+        unsigned K = 1;
+        if (!PatternMatch::match(M->getOperand(1), PatternMatch::m_APFloat(C)))
+          K = 0;
+        if (!PatternMatch::match(M->getOperand(K), PatternMatch::m_APFloat(C)) ||
+            !C->isFiniteNonZero() || C->isDenormal() ||
+            abs(*C) > APFloat(2.0f))
+          continue;
+        Mark.push_back(M);
+        X = M->getOperand(1 - K);
+      }
+      if (auto *S = dyn_cast<BinaryOperator>(X);
+          S && (S->getOpcode() == Instruction::FSub ||
+                S->getOpcode() == Instruction::FAdd) && Tagged(S))
+        Mark.push_back(S);
+    }
+    for (Instruction *I : Mark) {
+      I->setMetadata("air.flush.harmless", Harmless);
+      Changed = true;
+    }
   }
 
   SmallVector<Instruction *, 32> Worklist;
