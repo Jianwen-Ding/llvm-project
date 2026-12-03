@@ -886,6 +886,11 @@ static cl::opt<bool> FoldConstantChains(
     cl::desc("A device address (b + c1) + c2 takes b with c1 + c2 as its "
              "immediate even where b + c1 has other uses"));
 
+static cl::opt<bool> ExtendedShiftIndices(
+    "agx-extended-shift-indices", cl::init(true), cl::Hidden,
+    cl::desc("A 64-bit device address index zext(x << c) with nuw, or "
+             "sext(x << c) with nsw, of a 32-bit x is x scaled by 2^c"));
+
 static cl::opt<bool> KnownHighZeroIndices(
     "agx-known-high-zero-indices", cl::init(true), cl::Hidden,
     cl::desc("A 64-bit device address index whose high word is known zero "
@@ -935,6 +940,8 @@ bool AGXDAGToDAGISel::SelectDeviceAddr(SDValue Addr, unsigned ElemLog2,
 
       // Scaled, extended 32-bit index.
       unsigned Scale = 0;
+      // (set where the extension is outside the scaling: the 32-bit index)
+      SDValue Inner;
       if (O.getOpcode() == ISD::SHL) {
         auto *C = dyn_cast<ConstantSDNode>(O.getOperand(1));
         if (!C)
@@ -947,13 +954,37 @@ bool AGXDAGToDAGISel::SelectDeviceAddr(SDValue Addr, unsigned ElemLog2,
           continue;
         Scale = Log2_64(C->getZExtValue());
         O = O.getOperand(0);
+      } else if (ExtendedShiftIndices &&
+                 (O.getOpcode() == ISD::ZERO_EXTEND ||
+                  O.getOpcode() == ISD::SIGN_EXTEND) &&
+                 O.getOperand(0).getValueType() == MVT::i32 &&
+                 (O.getOperand(0).getOpcode() == ISD::SHL ||
+                  O.getOperand(0).getOpcode() == ISD::MUL)) {
+        // zext(x << c) is zext(x) << c where the shift wraps no unsigned
+        // value (nuw), sext(x << c) is sext(x) << c where it wraps no signed
+        // one (nsw): the form -O3 leaves of an index scaled in 32 bits
+        // (InstCombine's shl nuw nsw of a bounded thread position).
+        SDValue Sh = O.getOperand(0);
+        bool ZExt = O.getOpcode() == ISD::ZERO_EXTEND;
+        auto *C = dyn_cast<ConstantSDNode>(Sh.getOperand(1));
+        SDNodeFlags F = Sh->getFlags();
+        if (C && (ZExt ? F.hasNoUnsignedWrap() : F.hasNoSignedWrap())) {
+          uint64_t V = C->getZExtValue();
+          bool IsShl = Sh.getOpcode() == ISD::SHL;
+          if ((IsShl && V < 32) || (!IsShl && isPowerOf2_64(V))) {
+            Scale = IsShl ? V : Log2_64(V);
+            Inner = Sh.getOperand(0);
+          }
+        }
       }
       // The shift field is 0 to 2: applegpu notes that 3 may act as 2.
       if (Scale < ElemLog2 || Scale > ElemLog2 + 2)
         continue;
       bool IsSExt = O.getOpcode() == ISD::SIGN_EXTEND;
       SDValue I32;
-      if ((IsSExt || O.getOpcode() == ISD::ZERO_EXTEND) &&
+      if (Inner)
+        I32 = Inner;
+      else if ((IsSExt || O.getOpcode() == ISD::ZERO_EXTEND) &&
           O.getOperand(0).getValueType() == MVT::i32)
         I32 = O.getOperand(0);
       // A 64-bit index whose high word is known zero (a zero-extending load
