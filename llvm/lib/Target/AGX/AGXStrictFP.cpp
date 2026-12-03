@@ -1128,6 +1128,16 @@ static bool knownNotDenormal(Value *V, const BasicBlock *At) {
   return false;
 }
 
+static cl::opt<bool> FlushedResults(
+    "agx-ieee-flushed-results", cl::init(true), cl::Hidden,
+    cl::desc("IEEE binary32: no denormal tests of the results of untagged "
+             "additions, multiplications and fmas in a flushing function "
+             "(the hardware's, which flush their results)"));
+
+/// The function's untagged binary32 arithmetic stays the hardware's, which
+/// flushes denormal results (no ieee-fp32, or a function that flushes).
+static thread_local bool HardwareFlushes = false;
+
 /// Whether a value is never denormal by what computes it (IEEE semantics, the
 /// value the lowering keeps): integer conversions, half extensions, square
 /// roots, reciprocal square roots and rounding to integers give none, and
@@ -1143,6 +1153,18 @@ static bool neverDenormal(const Value *V, SmallPtrSetImpl<const Value *> &Visiti
   auto *I = dyn_cast<Instruction>(V);
   if (!I || Depth > 6 || !I->getType()->isFloatTy())
     return false;
+  // (an untagged addition, multiplication or fma of a flushing function: the
+  // hardware's, which gives zero for a denormal result; a front end leaves
+  // the tag off where the flush cannot change the result, x + 0.001f)
+  if (FlushedResults && HardwareFlushes &&
+      (I->getOpcode() == Instruction::FAdd ||
+       I->getOpcode() == Instruction::FSub ||
+       I->getOpcode() == Instruction::FMul ||
+       getIntrinsicID(*I) == Intrinsic::fma ||
+       getIntrinsicID(*I) == Intrinsic::fmuladd) &&
+      !I->hasMetadata("agx.keep-denormals") && !I->hasMetadata("agx.ieee") &&
+      !I->hasMetadata("agx.exact"))
+    return true;
   switch (I->getOpcode()) {
   case Instruction::SIToFP:
   case Instruction::UIToFP:
@@ -2498,6 +2520,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
   for (Instruction &I : instructions(F))
     if (!I.hasMetadata(ExactTag))
       Worklist.push_back(&I);
+  HardwareFlushes = !(ST.hasIEEEFP32() && FunctionIEEE);
 
   recordOperandRanges(Worklist);
   // NaN canonicalization first: the IEEE lowering then replaces the
