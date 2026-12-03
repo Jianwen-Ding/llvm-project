@@ -219,7 +219,7 @@ rope 114%.
   repacking.
 
 ### 1.6 Compile time and code size
-- [~ measured 2026-12-01] 1.6.1 Measure `-ftime-report` on tex-mip (7.4 MB of IR, 10 s strict) and
+- [x MachineCSE part, L16-E55: 88 -> 2.8 s on tools/compile_stress.py 2000, byte-identical; tex-mip itself needs ZLUDA to re-measure] 1.6.1 Measure `-ftime-report` on tex-mip (7.4 MB of IR, 10 s strict) and
   the tma tests, and fix the slowest passes. Measured with `-j 1 -time-passes`
   on tex-mip strict: 76 s in total. ISel takes 14.3 s and MachineCSE 13.9 s.
   About three quarters of MachineCSE's time, sampled with gdb, is
