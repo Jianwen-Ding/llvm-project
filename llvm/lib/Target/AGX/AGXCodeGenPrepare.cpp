@@ -4732,6 +4732,93 @@ static bool convertedMinMaxNum(Function &F) {
   return Changed;
 }
 
+static cl::opt<bool> AGXSatConvertSelects(
+    "agx-sat-convert-selects", cl::init(true), cl::Hidden,
+    cl::desc("A conversion to an integer with its out-of-range and NaN "
+             "results selected (a saturating conversion expanded for a "
+             "target without one, as the AIR writer does) as the saturating "
+             "conversion"));
+
+/// The AIR writer expands fpto[su]i.sat for Metal (AIRLegalizeUnsupportedIR)
+/// as select(x uno x, 0, select(x > hi, MAX, select(x <u lo, MIN,
+/// fpto[su]i x))), lo and hi the type's limits rounded toward zero; -O3
+/// makes the inner select fpto[su]i (select(x > lo, x, lo)). Either is the
+/// saturating conversion (NaN 0, above hi MAX, below lo MIN), which AGX's
+/// conversions are in hardware: one convert instead of three compare-selects.
+static bool satConvertSelects(Function &F) {
+  if (!AGXSatConvertSelects)
+    return false;
+  using namespace PatternMatch;
+  SmallVector<SelectInst *, 8> Work;
+  for (Instruction &I : instructions(F))
+    if (auto *S = dyn_cast<SelectInst>(&I);
+        S && S->getType()->isIntegerTy() && isa<FCmpInst>(S->getCondition()))
+      Work.push_back(S);
+  bool Changed = false;
+  for (SelectInst *S : Work) {
+    // NaN: select(x uno k, 0, r), k x or a non-NaN constant.
+    Value *X, *K, *R1;
+    CmpPredicate P;
+    if (!match(S, m_Select(m_FCmp(P, m_Value(X), m_Value(K)), m_Zero(),
+                           m_Value(R1))) ||
+        P != FCmpInst::FCMP_UNO ||
+        !(X->getType()->isFloatTy() || X->getType()->isHalfTy()))
+      continue;
+    const APFloat *KC;
+    if (K != X && !(match(K, m_APFloat(KC)) && !KC->isNaN()))
+      continue;
+    // Above hi: select(x > hi, MAX, r0).
+    const APFloat *Hi, *Lo;
+    const APInt *MaxI, *MinI;
+    Value *R0;
+    if (!match(R1, m_Select(m_SpecificFCmp(FCmpInst::FCMP_OGT, m_Specific(X),
+                                           m_APFloat(Hi)),
+                            m_APInt(MaxI), m_Value(R0))))
+      continue;
+    // Below lo: select(x <u lo, MIN, conv x) or conv(select(x > lo, x, lo)).
+    Value *Conv;
+    if (match(R0, m_Select(m_SpecificFCmp(FCmpInst::FCMP_ULT, m_Specific(X),
+                                          m_APFloat(Lo)),
+                           m_APInt(MinI), m_Value(Conv)))) {
+      if (!match(Conv, m_FPToSI(m_Specific(X))) &&
+          !match(Conv, m_FPToUI(m_Specific(X))))
+        continue;
+    } else if (match(R0, m_FPToSI(m_Value())) || match(R0, m_FPToUI(m_Value()))) {
+      Conv = R0;
+      if (!match(cast<Instruction>(R0)->getOperand(0),
+                 m_Select(m_SpecificFCmp(FCmpInst::FCMP_OGT, m_Specific(X),
+                                         m_APFloat(Lo)),
+                          m_Specific(X), m_APFloat(Lo))))
+        continue;
+      MinI = nullptr;
+    } else {
+      continue;
+    }
+    bool Signed = isa<FPToSIInst>(Conv);
+    Type *IT = S->getType();
+    unsigned W = IT->getScalarSizeInBits();
+    APInt Min = Signed ? APInt::getSignedMinValue(W) : APInt::getMinValue(W);
+    APInt Max = Signed ? APInt::getSignedMaxValue(W) : APInt::getMaxValue(W);
+    const fltSemantics &Sem = X->getType()->getFltSemantics();
+    APFloat MinF(Sem), MaxF(Sem);
+    MinF.convertFromAPInt(Min, Signed, APFloat::rmTowardZero);
+    MaxF.convertFromAPInt(Max, Signed, APFloat::rmTowardZero);
+    if (*MaxI != Max || (MinI && *MinI != Min) ||
+        Hi->compare(MaxF) != APFloat::cmpEqual ||
+        Lo->compare(MinF) != APFloat::cmpEqual)
+      continue;
+    IRBuilder<> B(S);
+    Value *Sat = B.CreateIntrinsic(
+        Signed ? Intrinsic::fptosi_sat : Intrinsic::fptoui_sat,
+        {IT, X->getType()}, {X});
+    Sat->takeName(S);
+    S->replaceAllUsesWith(Sat);
+    RecursivelyDeleteTriviallyDeadInstructions(S);
+    Changed = true;
+  }
+  return Changed;
+}
+
 static cl::opt<bool> AGXSatConvertClamps(
     "agx-sat-convert-clamps", cl::init(true), cl::Hidden,
     cl::desc("a float clamped above at an 8- or 16-bit integer's maximum and "
@@ -9239,6 +9326,7 @@ bool AGXCodeGenPrepare::runOnFunction(Function &F) {
   Changed |= quadShifts(F);
   Changed |= convertedMinMaxNum(F);
   Changed |= satConvertClamps(F);
+  Changed |= satConvertSelects(F);
   Changed |= loadBytesApart(F);
   Changed |= storeBytesTogether(F);
   Changed |= sinkMulExtensions(F);
