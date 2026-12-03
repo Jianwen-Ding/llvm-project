@@ -246,6 +246,7 @@ void AGXTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
         if (Level != OptimizationLevel::O0) {
           FPM.addPass(AGXMarkExpsBelowMaxPass());
           FPM.addPass(AGXStrideLoopVersioningPass());
+          FPM.addPass(AGXAliasVersioningLoopsPass());
         }
       });
   PB.registerPipelineParsingCallback(
