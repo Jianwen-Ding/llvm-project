@@ -86,6 +86,8 @@
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include "llvm/Transforms/Utils/BypassSlowDivision.h"
 #include "llvm/Transforms/Utils/CallPromotionUtils.h"
 #include "llvm/Transforms/Utils/IntegerDivision.h"
@@ -611,6 +613,9 @@ namespace {
 
 class AGXCodeGenPrepare : public FunctionPass {
   bool expandDivisions(Function &F);
+  bool pow2DivisorVersions(Function &F);
+  /// The entry test of pow2DivisorVersions, where it copied the function.
+  BasicBlock *Pow2Test = nullptr;
   bool expandMemIntrinsics(Function &F, const TargetTransformInfo &TTI);
   bool unifyExits(Function &F);
   bool lowerConstrainedFP(Function &F);
@@ -703,9 +708,15 @@ struct Divisor {
 class DivisorCache {
   Function &F;
   DominatorTree DT;
+  /// A test at the entry that chooses between two copies of the function
+  /// (pow2DivisorVersions), or null; Home, the copy's first block of the
+  /// division at hand (else the entry), where launch values' divisors go:
+  /// each copy computes only its own.
+  BasicBlock *Test;
+  BasicBlock *Home = nullptr;
   DenseMap<Value *, Value *> Hoisted;
   std::map<SmallVector<uintptr_t, 6>, Value *> Exprs;
-  DenseMap<std::pair<Value *, unsigned>, Divisor> Divisors;
+  DenseMap<std::tuple<Value *, unsigned, BasicBlock *>, Divisor> Divisors;
 
   static bool isCheapPure(const Instruction &I) {
     if (isa<CastInst, BinaryOperator, ICmpInst, SelectInst>(I))
@@ -726,12 +737,13 @@ class DivisorCache {
 
   /// Where a value defined by V can first be used.
   BasicBlock::iterator after(Value *V) {
-    if (auto *I = dyn_cast_or_null<Instruction>(V)) {
+    if (auto *I = dyn_cast_or_null<Instruction>(V);
+        I && !(Home && I->getParent() == Test)) {
       if (isa<PHINode>(I))
         return I->getParent()->getFirstInsertionPt();
       return std::next(I->getIterator());
     }
-    return F.getEntryBlock().getFirstInsertionPt();
+    return (Home ? Home : &F.getEntryBlock())->getFirstInsertionPt();
   }
 
   /// The later of two definition points on one dominator chain.
@@ -762,7 +774,8 @@ class DivisorCache {
     SmallVector<Value *, 3> Ops;
     Value *Latest = nullptr;
     SmallVector<uintptr_t, 6> Key{I->getOpcode(),
-                                  reinterpret_cast<uintptr_t>(I->getType())};
+                                  reinterpret_cast<uintptr_t>(I->getType()),
+                                  reinterpret_cast<uintptr_t>(Home)};
     if (auto *Cmp = dyn_cast<CmpInst>(I))
       Key.push_back(Cmp->getPredicate());
     if (auto *II = dyn_cast<IntrinsicInst>(I))
@@ -796,12 +809,18 @@ class DivisorCache {
   }
 
 public:
-  DivisorCache(Function &F) : F(F), DT(F) {}
+  DivisorCache(Function &F, BasicBlock *Test) : F(F), DT(F), Test(Test) {}
 
   Divisor get(Value *Y, bool IsSigned, BinaryOperator &At) {
+    Home = nullptr;
+    if (Test)
+      for (BasicBlock *S : successors(Test))
+        if (DT.dominates(S, At.getParent()))
+          Home = S;
     Value *Last = nullptr;
     Value *H = ShareDivisors ? hoist(Y, Last) : Y;
-    auto [It, New] = Divisors.try_emplace({H, unsigned(IsSigned)});
+    auto [It, New] = Divisors.try_emplace(
+        {H, unsigned(IsSigned), Home});
     if (!New)
       return It->second;
     IRBuilder<> B(ShareDivisors ? &*after(Last) : &At);
@@ -1335,6 +1354,328 @@ static std::pair<Value *, Value *> expandDivRem64(BinaryOperator &BO) {
           B.CreateSelect(Zero, BO.getOperand(0), R)};
 }
 
+static cl::opt<bool> AGXPow2DivisorVersions(
+    "agx-pow2-divisor-versions", cl::init(true), cl::Hidden,
+    cl::desc("Copy a kernel that divides by its arguments for launches where "
+             "every such divisor is a power of two, its divisions shifts"));
+
+static cl::opt<unsigned> AGXPow2DivisorVersionsMaxSize(
+    "agx-pow2-divisor-versions-max-size", cl::init(4000), cl::Hidden,
+    cl::desc("The largest kernel (instructions) agx-pow2-divisor-versions "
+             "copies"));
+
+static cl::opt<unsigned> AGXPow2DivisorVersionsMaxRoots(
+    "agx-pow2-divisor-versions-max-roots", cl::init(4), cl::Hidden,
+    cl::desc("The most launch values agx-pow2-divisor-versions tests"));
+
+/// A launch value a divisor can be made of: an integer kernel argument, or a
+/// simple load of one from a byref or dereferenceable constant-space
+/// argument (the same for every thread of the launch).
+static bool isLaunchRoot(Value *V) {
+  if (auto *A = dyn_cast<Argument>(V))
+    return A->getType()->isIntegerTy();
+  auto *L = dyn_cast<LoadInst>(V);
+  if (!L || !L->isSimple() || !L->getType()->isIntegerTy())
+    return false;
+  auto *A = dyn_cast<Argument>(L->getPointerOperand());
+  if (!A || A->getType()->getPointerAddressSpace() != 4)
+    return false;
+  uint64_t Size = L->getDataLayout().getTypeStoreSize(L->getType());
+  return A->getPointeeInMemoryValueType() ||
+         A->getDereferenceableBytes() >= Size;
+}
+
+/// Whether V is a power of two wherever its launch roots are positive powers
+/// of two: a root, a positive power-of-two constant, an extension of such a
+/// value, a select of two, or umax(v, 1) (the forms of a front end's guards
+/// against a zero divisor). Roots are added to Roots.
+static bool isPow2Derived(Value *V, SmallSetVector<Value *, 4> &Roots,
+                          unsigned Depth = 0) {
+  if (Depth > 6)
+    return false;
+  if (auto *C = dyn_cast<ConstantInt>(V))
+    return C->getValue().isPowerOf2() && !C->isNegative();
+  if (isLaunchRoot(V)) {
+    Roots.insert(V);
+    return true;
+  }
+  if (isa<SExtInst>(V) || isa<ZExtInst>(V))
+    return isPow2Derived(cast<Instruction>(V)->getOperand(0), Roots,
+                         Depth + 1);
+  if (auto *Sel = dyn_cast<SelectInst>(V))
+    return isPow2Derived(Sel->getTrueValue(), Roots, Depth + 1) &&
+           isPow2Derived(Sel->getFalseValue(), Roots, Depth + 1);
+  if (auto *II = dyn_cast<IntrinsicInst>(V);
+      II && II->getIntrinsicID() == Intrinsic::umax)
+    if (auto *C = dyn_cast<ConstantInt>(II->getArgOperand(1)); C && C->isOne())
+      return isPow2Derived(II->getArgOperand(0), Roots, Depth + 1);
+  return false;
+}
+
+/// A kernel that divides by launch values (PyTorch-style index arithmetic:
+/// i / W, i % W by runtime sizes) runs each division as a reciprocal and two
+/// corrections, or, for 64 bits, far more. Where every such divisor is made
+/// of launch values only (isPow2Derived), the kernel is copied behind one
+/// test, at its entry, that every one of those values is a positive power of
+/// two (a uniform branch: the values are the launch's). In the copy each
+/// division and remainder by such a divisor d, with k = log2(d), is a shift:
+/// udiv x >> k, urem x & (d - 1), sdiv (x + ((x >>s n-1) & (d - 1))) >>s k,
+/// srem x - ((x + that bias) & -d); a 64-bit multiply by d (a remainder's
+/// x - q * d) is q << k. Exact for every x (sdiv rounds toward zero; d > 0,
+/// so no INT_MIN / -1).
+bool AGXCodeGenPrepare::pow2DivisorVersions(Function &F) {
+  Pow2Test = nullptr;
+  if (!AGXPow2DivisorVersions ||
+      F.getCallingConv() != CallingConv::AGX_KERNEL)
+    return false;
+  SmallSetVector<Value *, 4> Roots;
+  SmallVector<BinaryOperator *, 16> Divs;
+  SmallVector<std::pair<BinaryOperator *, unsigned>, 8> Muls;
+  unsigned Size = 0;
+  for (Instruction &I : instructions(F)) {
+    ++Size;
+    auto *CB = dyn_cast<CallBase>(&I);
+    if ((CB && CB->cannotDuplicate()) || isa<IndirectBrInst>(I) ||
+        isa<CallBrInst>(I) || (isa<AllocaInst>(I) &&
+                               (I.getParent() != &F.getEntryBlock() ||
+                                !cast<AllocaInst>(I).isStaticAlloca())))
+      return false;
+    auto *BO = dyn_cast<BinaryOperator>(&I);
+    if (!BO || !BO->getType()->isIntegerTy())
+      continue;
+    switch (BO->getOpcode()) {
+    case Instruction::UDiv:
+    case Instruction::SDiv:
+    case Instruction::URem:
+    case Instruction::SRem: {
+      // (not a 32-bit unsigned division the launch's multiplier makes
+      // nearly as cheap: -agx-launch-divisors)
+      bool Signed = BO->getOpcode() == Instruction::SDiv ||
+                    BO->getOpcode() == Instruction::SRem;
+      if (BO->getType()->getIntegerBitWidth() < 32)
+        break;
+      if (AGXLaunchDivisors && BO->getType()->isIntegerTy(32) && !Signed &&
+          launchDivisorSource(BO->getOperand(1)))
+        break;
+      SmallSetVector<Value *, 4> R;
+      if (!isa<Constant>(BO->getOperand(1)) &&
+          isPow2Derived(BO->getOperand(1), R) && !R.empty()) {
+        Roots.insert_range(R);
+        Divs.push_back(BO);
+      }
+      break;
+    }
+    default:
+      break;
+    }
+  }
+  if (Divs.empty() || Size > AGXPow2DivisorVersionsMaxSize ||
+      Roots.size() > AGXPow2DivisorVersionsMaxRoots)
+    return false;
+  // 64-bit multiplies by such a divisor (the remainders' q * d).
+  for (Instruction &I : instructions(F))
+    if (auto *BO = dyn_cast<BinaryOperator>(&I);
+        BO && BO->getOpcode() == Instruction::Mul &&
+        BO->getType()->isIntegerTy(64))
+      for (unsigned K = 0; K < 2; ++K) {
+        SmallSetVector<Value *, 4> R;
+        if (!isa<Constant>(BO->getOperand(K)) &&
+            isPow2Derived(BO->getOperand(K), R) && !R.empty() &&
+            all_of(R, [&](Value *V) { return Roots.contains(V); })) {
+          Muls.push_back({BO, K});
+          break;
+        }
+      }
+
+  // The new entry: the static allocas, the roots' loads, the test.
+  BasicBlock *OldEntry = &F.getEntryBlock();
+  BasicBlock *Entry =
+      BasicBlock::Create(F.getContext(), "pow2.test", &F, OldEntry);
+  IRBuilder<> B(Entry);
+  for (Instruction &I : make_early_inc_range(*OldEntry))
+    if (isa<AllocaInst>(I))
+      I.moveBefore(Entry->end());
+  SmallPtrSet<Value *, 4> RootValues;
+  // every root positive and a power of two: the OR of the roots' d & (d - 1)
+  // zero and their signed minimum positive (per width)
+  MapVector<Type *, std::pair<Value *, Value *>> Tests;
+  for (Value *R : Roots) {
+    Value *V = R;
+    if (auto *L = dyn_cast<LoadInst>(R)) {
+      auto *NL = cast<LoadInst>(L->clone());
+      B.Insert(NL, L->getName() + ".launch");
+      L->replaceAllUsesWith(NL);
+      L->eraseFromParent();
+      V = NL;
+    }
+    RootValues.insert(V);
+    Value *Bits = B.CreateAnd(V, B.CreateSub(V, ConstantInt::get(V->getType(), 1)));
+    auto [It, New] = Tests.try_emplace(V->getType(), Bits, V);
+    if (!New) {
+      It->second.first = B.CreateOr(It->second.first, Bits);
+      It->second.second =
+          B.CreateBinaryIntrinsic(Intrinsic::smin, It->second.second, V);
+    }
+  }
+  Value *All = nullptr;
+  for (auto &[T, Test] : Tests) {
+    Value *Zero = ConstantInt::get(T, 0);
+    Value *One = B.CreateAnd(B.CreateICmpEQ(Test.first, Zero),
+                             B.CreateICmpSGT(Test.second, Zero));
+    All = All ? B.CreateAnd(All, One) : One;
+  }
+  // (the roots' loads are gone: the divisions and multiplies keep their
+  // operands, whose chains now start at the entry's loads)
+
+  // The copy.
+  SmallVector<BasicBlock *, 32> Blocks;
+  for (BasicBlock &BB : F)
+    if (&BB != Entry)
+      Blocks.push_back(&BB);
+  ValueToValueMapTy VMap;
+  SmallVector<BasicBlock *, 32> Copies;
+  for (BasicBlock *BB : Blocks) {
+    BasicBlock *C = CloneBasicBlock(BB, VMap, ".pow2", &F);
+    VMap[BB] = C;
+    Copies.push_back(C);
+  }
+  remapInstructionsInBlocks(Copies, VMap);
+  B.CreateCondBr(All, cast<BasicBlock>(VMap[OldEntry]), OldEntry);
+  Pow2Test = Entry;
+
+  // log2 of a power-of-two-derived value in the copy, before At.
+  DenseMap<Value *, Value *> Log2Of;
+  std::function<Value *(Value *, IRBuilder<> &)> Log2 =
+      [&](Value *V, IRBuilder<> &IB) -> Value * {
+    if (auto *C = dyn_cast<ConstantInt>(V))
+      return ConstantInt::get(V->getType(), C->getValue().logBase2());
+    if (RootValues.contains(V)) {
+      Value *&K = Log2Of[V];
+      if (!K) {
+        IRBuilder<> EB(&*cast<BasicBlock>(VMap[OldEntry])->getFirstInsertionPt());
+        K = EB.CreateBinaryIntrinsic(Intrinsic::cttz, V,
+                                     EB.getTrue());
+      }
+      return K;
+    }
+    Value *Mapped = VMap.lookup(V);
+    if (auto *Ext = dyn_cast<CastInst>(V))
+      return IB.CreateZExt(Log2(Ext->getOperand(0), IB), V->getType());
+    if (auto *Sel = dyn_cast<SelectInst>(V))
+      return IB.CreateSelect(cast<SelectInst>(Mapped)->getCondition(),
+                             Log2(Sel->getTrueValue(), IB),
+                             Log2(Sel->getFalseValue(), IB));
+    // umax(v, 1)
+    return Log2(cast<IntrinsicInst>(V)->getArgOperand(0), IB);
+  };
+  auto Rewrite = [&](BinaryOperator *Orig, unsigned DivisorOp) {
+    auto *I = cast<BinaryOperator>(VMap[Orig]);
+    IRBuilder<> IB(I);
+    Value *X = I->getOperand(1 - DivisorOp);
+    Value *D = I->getOperand(DivisorOp);
+    Value *K = Log2(Orig->getOperand(DivisorOp), IB);
+    Type *T = I->getType();
+    unsigned N = T->getIntegerBitWidth();
+    Value *Mask = IB.CreateSub(D, ConstantInt::get(T, 1));
+    Value *R;
+    switch (I->getOpcode()) {
+    case Instruction::UDiv:
+      R = IB.CreateLShr(X, K);
+      break;
+    case Instruction::URem:
+      R = IB.CreateAnd(X, Mask);
+      break;
+    case Instruction::SDiv:
+    case Instruction::SRem: {
+      Value *Bias = IB.CreateAnd(
+          IB.CreateAShr(X, ConstantInt::get(T, N - 1)), Mask);
+      Value *Biased = IB.CreateAdd(X, Bias);
+      R = I->getOpcode() == Instruction::SDiv
+              ? IB.CreateAShr(Biased, K)
+              : IB.CreateSub(X, IB.CreateAnd(Biased, IB.CreateNeg(D)));
+      break;
+    }
+    default: // Mul
+      R = IB.CreateShl(X, K);
+      break;
+    }
+    R->takeName(I);
+    I->replaceAllUsesWith(R);
+    I->eraseFromParent();
+  };
+  for (BinaryOperator *Div : Divs)
+    Rewrite(Div, 1);
+  for (auto [Mul, K] : Muls)
+    Rewrite(Mul, K);
+
+  // The copy's tests of the launch values that their range, [1, 2^(n-1)),
+  // decides: a front end's guards of its divisions (d == 0, d == -1,
+  // d + 1 <u 2), whose selects then fold.
+  std::function<std::optional<ConstantRange>(Value *, unsigned)> RangeOf =
+      [&](Value *V, unsigned Depth) -> std::optional<ConstantRange> {
+    unsigned N = V->getType()->getScalarSizeInBits();
+    if (auto *C = dyn_cast<ConstantInt>(V))
+      return ConstantRange(C->getValue());
+    if (RootValues.contains(V))
+      return ConstantRange(APInt(N, 1), APInt::getSignedMinValue(N));
+    auto *I = dyn_cast<Instruction>(V);
+    if (!I || Depth > 4 || !V->getType()->isIntegerTy())
+      return std::nullopt;
+    switch (I->getOpcode()) {
+    case Instruction::SExt:
+    case Instruction::ZExt:
+      if (auto R = RangeOf(I->getOperand(0), Depth + 1))
+        return I->getOpcode() == Instruction::SExt ? R->signExtend(N)
+                                                   : R->zeroExtend(N);
+      return std::nullopt;
+    case Instruction::Add:
+    case Instruction::Sub:
+      if (auto A = RangeOf(I->getOperand(0), Depth + 1))
+        if (auto B = RangeOf(I->getOperand(1), Depth + 1))
+          return I->getOpcode() == Instruction::Add ? A->add(*B)
+                                                    : A->sub(*B);
+      return std::nullopt;
+    default:
+      return std::nullopt;
+    }
+  };
+  SmallVector<Instruction *, 32> Worklist;
+  for (BasicBlock *C : Copies)
+    for (Instruction &I : *C)
+      if (auto *Cmp = dyn_cast<ICmpInst>(&I))
+        if (auto A = RangeOf(Cmp->getOperand(0), 0))
+          if (auto B = RangeOf(Cmp->getOperand(1), 0)) {
+            if (A->isSingleElement() && B->isSingleElement())
+              continue;
+            Value *K = nullptr;
+            if (A->icmp(Cmp->getPredicate(), *B))
+              K = ConstantInt::getTrue(Cmp->getType());
+            else if (A->icmp(Cmp->getInversePredicate(), *B))
+              K = ConstantInt::getFalse(Cmp->getType());
+            if (K) {
+              for (User *U : Cmp->users())
+                Worklist.push_back(cast<Instruction>(U));
+              Cmp->replaceAllUsesWith(K);
+            }
+          }
+  const DataLayout &DL = F.getDataLayout();
+  while (!Worklist.empty()) {
+    Instruction *I = Worklist.pop_back_val();
+    if (!I->getParent() || isa<PHINode>(I))
+      continue;
+    if (Value *V = simplifyInstruction(I, DL)) {
+      for (User *U : I->users())
+        Worklist.push_back(cast<Instruction>(U));
+      I->replaceAllUsesWith(V);
+    }
+  }
+  for (BasicBlock *C : Copies)
+    for (Instruction &I : make_early_inc_range(*C))
+      if (isInstructionTriviallyDead(&I))
+        I.eraseFromParent();
+  return true;
+}
+
 bool AGXCodeGenPrepare::expandDivisions(Function &F) {
   // 64-bit divisions whose operands fit in 32 bits (checked at run time, or
   // known) take the 32-bit expansion. Division and remainder of the same
@@ -1431,7 +1772,7 @@ bool AGXCodeGenPrepare::expandDivisions(Function &F) {
       }
     }
     if (!Divisors)
-      Divisors.emplace(F);
+      Divisors.emplace(F, Pow2Test);
     Value *R = expandDivRem32(*BO, *Divisors);
     R->takeName(BO);
     BO->replaceAllUsesWith(R);
@@ -9257,6 +9598,8 @@ bool AGXCodeGenPrepare::runOnFunction(Function &F) {
       getAnalysis<TargetPassConfig>().getTM<TargetMachine>();
   const auto &ST = TM.getSubtarget<AGXSubtarget>(F);
   bool Changed = diagnoseDoubles(F);
+  // (first: a whole-kernel copy, before any expansion of the divisions)
+  Changed |= pow2DivisorVersions(F);
   // (first: the loops' maxima as the front end wrote them)
   markExpsBelowLoopMax(F);
   Changed |= threadDecidedBranches(F);

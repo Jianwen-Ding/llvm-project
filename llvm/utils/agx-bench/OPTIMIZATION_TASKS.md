@@ -206,7 +206,7 @@ rope 114%.
   `-agx-atomic-optimizer` showed (compact).
 - [- 2026-12-02: measured: the 30 kernels' ifs are already the cold layout (if_icmp, one jmp_exec_any to the out-of-line body, a pop_exec at the flow block; mostly the IEEE checks' rare exact paths), nothing generic to remove] 1.4.4 Remove more divergent branch overhead (push_exec/pop_exec) by
   if-converting small diamonds into selects.
-- [ ] 1.4.5 Turn an urem/udiv by a power of two from a runtime argument into
+- [x 2026-12-03: L16-E62, AGXCodeGenPrepare pow2DivisorVersions] 1.4.5 Turn an urem/udiv by a power of two from a runtime argument into
   a shift and mask behind a uniform check. Benchmarks do not use
   `-agx-launch-divisors`.
 - [ ] 1.4.6 Combine the 64-bit index arithmetic of grid-stride loops into
