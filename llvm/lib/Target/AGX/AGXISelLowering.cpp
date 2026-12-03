@@ -230,7 +230,7 @@ AGXTargetLowering::AGXTargetLowering(const TargetMachine &TM,
   setTargetDAGCombine({ISD::SHL, ISD::SUB, ISD::FP_TO_SINT, ISD::FP_TO_UINT, ISD::FP_TO_SINT_SAT,
                        ISD::FP_TO_UINT_SAT, ISD::SETCC, ISD::SELECT, ISD::BRCOND, ISD::TRUNCATE, ISD::BUILD_PAIR, ISD::SRL,
                        ISD::ZERO_EXTEND, ISD::FMINIMUMNUM, ISD::SRA,
-                       ISD::SIGN_EXTEND_INREG, ISD::OR, ISD::AND, ISD::MULHU,
+                       ISD::SIGN_EXTEND_INREG, ISD::OR, ISD::AND, ISD::MUL, ISD::MULHU,
                        ISD::MULHS, ISD::ADD, ISD::FREEZE, ISD::SINT_TO_FP,
                        ISD::UINT_TO_FP, ISD::BITCAST});
   // Vectors are not legal types; 4-byte aligned loads and stores of 2 to 4
@@ -2556,6 +2556,11 @@ static SDValue narrowTruncatedOp(SDNode *N,
   return DAG.getNode(Op.getOpcode(), DL, VT, L, R);
 }
 
+static cl::opt<bool> AGXSignMaskMuls(
+    "agx-sign-mask-muls", cl::init(true), cl::Hidden,
+    cl::desc("A 64-bit multiply by a value of all sign bits (0 or -1) as the "
+             "negated and of the factors"));
+
 SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
                                              DAGCombinerInfo &DCI) const {
   switch (N->getOpcode()) {
@@ -3098,6 +3103,25 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     if (!Changed)
       return SDValue();
     return SDValue(DCI.DAG.UpdateNodeOperands(N, Ops), 0);
+  }
+  case ISD::MUL: {
+    // A 64-bit product with a factor that is 0 or -1 (every bit a sign bit:
+    // ashr x, 63, the sign corrections of a signed 64-bit multiply-high made
+    // of an unsigned one, PTX's mul.hi.s64) is the negated and of the
+    // factors: two 64-bit ALU operations instead of a 64 x 64-bit multiply.
+    if (!AGXSignMaskMuls || N->getValueType(0) != MVT::i64)
+      return SDValue();
+    SelectionDAG &DAG = DCI.DAG;
+    for (unsigned K = 0; K < 2; ++K) {
+      SDValue M = N->getOperand(K), X = N->getOperand(1 - K);
+      if (isa<ConstantSDNode>(M) || DAG.ComputeNumSignBits(M) != 64)
+        continue;
+      SDLoc DL(N);
+      return DAG.getNode(ISD::SUB, DL, MVT::i64,
+                         DAG.getConstant(0, DL, MVT::i64),
+                         DAG.getNode(ISD::AND, DL, MVT::i64, M, X));
+    }
+    return SDValue();
   }
   case ISD::MULHU:
   case ISD::MULHS: {
