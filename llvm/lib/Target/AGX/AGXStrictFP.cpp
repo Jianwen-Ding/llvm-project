@@ -1252,6 +1252,22 @@ static bool operandNotDenormal(const Instruction &I, unsigned K) {
   return knownNotDenormal(I.getOperand(K), I.getParent());
 }
 
+/// Loaded values tested for denormals together where they are loaded
+/// (groupLoadTests): each one's group's flag, which an operation's condition
+/// includes in place of the value's own denormal test (once per run).
+static thread_local DenseMap<const Value *, Value *> GroupFlagOf;
+static thread_local SmallPtrSet<Value *, 8> GroupFlagsInRun;
+
+static Value *groupFlag(const Instruction &I, unsigned K) {
+  if (GroupFlagOf.empty())
+    return nullptr;
+  auto It = GroupFlagOf.find(I.getOperand(K));
+  return It == GroupFlagOf.end() ? nullptr : It->second;
+}
+
+/// Flag F in the condition being built: nullptr where the run has it.
+static Value *useGroupFlag(Value *F);
+
 static cl::opt<bool> GroupChain(
     "agx-ieee-group-chain", cl::init(true), cl::Hidden,
     cl::desc("IEEE runs checked together: each multiplication's and fma's "
@@ -1262,6 +1278,12 @@ static cl::opt<bool> GroupChain(
 /// which a chained condition includes.
 static thread_local Value *SPPrev = nullptr;
 static thread_local bool SPChained = false;
+static Value *useGroupFlag(Value *F) {
+  if (SPMode == SlowPathMode::Collect && !GroupFlagsInRun.insert(F).second)
+    return nullptr;
+  return F;
+}
+
 static Value *chainPrev() {
   if (SPMode != SlowPathMode::Collect || !GroupChain || !SPPrev)
     return nullptr;
@@ -1284,7 +1306,9 @@ static Value *chainTiny(IRBuilderBase &B, Value *Tiny, Value *ZX, Value *ZY,
 static Value *zeroTest(const Instruction &I, unsigned K, SoftFloat &SF,
                        IRBuilderBase &B) {
   Value *V = I.getOperand(K);
-  if (operandNotDenormal(I, K))
+  // (a value of a tested group: its flag is in the condition, so where it is
+  // denormal, the comparison's zero does not matter)
+  if (operandNotDenormal(I, K) || groupFlag(I, K))
     return B.CreateFCmpOEQ(V, ConstantFP::get(V->getType(), 0.0));
   return SF.isZero(SF.bits(V));
 }
@@ -1323,7 +1347,8 @@ static bool factorTests(Instruction &I, SoftFloat &SF, IRBuilderBase &B,
   // (not where both factors are in other products too, an outer product's:
   // a minimum per pair keeps more values live than a test per operand)
   if (SharedFactorKey && ClassKey && X != Y && !operandNotDenormal(I, 0) &&
-      !operandNotDenormal(I, 1) && (inOneProduct(X) || inOneProduct(Y))) {
+      !operandNotDenormal(I, 1) && !groupFlag(I, 0) && !groupFlag(I, 1) &&
+      (inOneProduct(X) || inOneProduct(Y))) {
     Value *M = SF.umin(SF.classKey(SF.bits(X)), SF.classKey(SF.bits(Y)));
     ZX = ZY = B.CreateICmpEQ(M, SF.c32(0xfffffe));
     if (Den)
@@ -1561,9 +1586,19 @@ static bool lowerIEEE(Instruction &I) {
               SF.fconst(0x1p-125f));
           Value *ZX, *ZY;
           factorTests(I, SF, B, ZX, ZY, nullptr);
-          if (Value *P = chainPrev())
-            return chainTiny(B, Tiny, ZX, ZY, P);
-          return B.CreateAnd(Tiny, B.CreateNot(ZX == ZY ? ZX : B.CreateOr(ZX, ZY)));
+          // (a tested group's value: its zero test is a comparison, which
+          // says zero for a denormal one, so the group's flag decides)
+          Value *Den = nullptr;
+          for (unsigned K : {0u, 1u})
+            if (Value *F = groupFlag(I, K))
+              if (Value *D = useGroupFlag(F); D && D != Den)
+                Den = Den ? B.CreateOr(Den, D) : D;
+          if (Value *P = chainPrev()) {
+            Value *C = chainTiny(B, Tiny, ZX, ZY, P);
+            return Den ? B.CreateSelect(Den, B.getTrue(), C) : C;
+          }
+          Value *C = B.CreateAnd(Tiny, B.CreateNot(ZX == ZY ? ZX : B.CreateOr(ZX, ZY)));
+          return Den ? B.CreateOr(Den, C) : C;
         },
         [&](SoftFloat &SF, IRBuilderBase &B) {
           Value *XB = SF.bits(X), *YB = SF.bits(Y);
@@ -1634,7 +1669,9 @@ static bool lowerIEEE(Instruction &I) {
             // (the factors' tests are Den already where they are shared)
             if (operandNotDenormal(I, K++) || (Shared && K <= 2))
               continue;
-            Value *D = operandDenormal(I.getOperand(K - 1), VB, SF);
+            Value *F = groupFlag(I, K - 1);
+            Value *D = F ? useGroupFlag(F)
+                         : operandDenormal(I.getOperand(K - 1), VB, SF);
             if (!D)
               continue;
             Den = Den ? B.CreateOr(Den, D) : D;
@@ -2203,6 +2240,7 @@ static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
   SPInvalid.clear();
   FlagsInRun.clear();
   FlagRuns.clear();
+  GroupFlagsInRun.clear();
   {
     DenseMap<RunJoin *, unsigned> Count;
     SmallPtrSet<Value *, 16> Seen;
@@ -2463,6 +2501,129 @@ static bool lowerIEEEGroups(Function &F, SmallVectorImpl<Instruction *> &Ops,
 }
 
 
+static cl::opt<bool> LoadGroupTests(
+    "agx-ieee-load-group-tests", cl::init(true), cl::Hidden,
+    cl::desc("IEEE binary32: test a few loaded values for denormals once, "
+             "where they are loaded, for the keep-denormals operations that "
+             "use them (their conditions include the one flag)"));
+static cl::opt<unsigned> LoadGroupLanes(
+    "agx-ieee-load-group-lanes", cl::init(8), cl::Hidden,
+    cl::desc("Loaded values tested together at most"));
+
+/// The float values a load gives: the load itself, or the lanes extracted
+/// from a vector load (constant indices, its only users, in its block).
+static bool loadedScalars(LoadInst &L, SmallVectorImpl<Instruction *> &Out) {
+  if (!L.isSimple())
+    return false;
+  if (L.getType()->isFloatTy()) {
+    Out.push_back(&L);
+    return true;
+  }
+  auto *VT = dyn_cast<FixedVectorType>(L.getType());
+  if (!VT || !VT->getElementType()->isFloatTy())
+    return false;
+  for (User *U : L.users()) {
+    auto *E = dyn_cast<ExtractElementInst>(U);
+    if (!E || E->getParent() != L.getParent() ||
+        !isa<ConstantInt>(E->getIndexOperand()))
+      return false;
+    Out.push_back(E);
+  }
+  return true;
+}
+
+/// Keep-denormals products and fmas test their factors for denormals each
+/// time (a class key each); where several use a few loaded values (sgemm's
+/// register tile: 8 loaded values, 16 fmas using them twice each), one test
+/// of those values where they are loaded serves them all: their zero tests
+/// become comparisons and the flag goes in the condition once per run.
+/// Loads of a group are brought together first (nothing writes memory
+/// between them, and their addresses are there before the first).
+static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
+  GroupFlagOf.clear();
+  SmallPtrSet<const Instruction *, 32> Ops;
+  for (Instruction *I : Worklist)
+    if (I->hasMetadata(KeepDenormalsTag) && isF32(I) &&
+        (I->getOpcode() == Instruction::FMul ||
+         getIntrinsicID(*I) == Intrinsic::fma ||
+         getIntrinsicID(*I) == Intrinsic::fmuladd))
+      Ops.insert(I);
+  if (Ops.empty())
+    return false;
+  // Uses of V as a factor (not already known not denormal).
+  auto FactorUses = [&](Instruction *V) {
+    unsigned N = 0;
+    for (Use &U : V->uses())
+      if (auto *UI = dyn_cast<Instruction>(U.getUser());
+          UI && Ops.contains(UI) && U.getOperandNo() <= 2) {
+        SmallPtrSet<const Value *, 8> Visiting;
+        if (!neverDenormal(V, Visiting))
+          ++N;
+      }
+    return N;
+  };
+  bool Changed = false;
+  for (BasicBlock &BB : F) {
+    SmallVector<LoadInst *, 4> Group;
+    SmallVector<Instruction *, 16> Lanes;
+    unsigned Uses = 0;
+    auto Flush = [&]() {
+      if (Group.size() && Uses >= 2 * Lanes.size() + 2) {
+        Instruction *IP = Group.front();
+        for (LoadInst *L : drop_begin(Group)) {
+          L->moveAfter(IP);
+          IP = L;
+        }
+        for (Instruction *V : Lanes)
+          if (!isa<LoadInst>(V)) {
+            V->moveAfter(IP);
+            IP = V;
+          }
+        // Some value denormal: (bits << 1) - 2 below 0xFFFFFE (a zero's is
+        // 0xFFFFFFFE, a normal number's at least 0xFFFFFE).
+        IRBuilder<> B(IP->getNextNode());
+        Value *Min = nullptr;
+        for (Instruction *V : Lanes) {
+          Value *X = B.CreateSub(
+              B.CreateShl(B.CreateBitCast(V, B.getInt32Ty()), 1), B.getInt32(2));
+          Min = Min ? B.CreateBinaryIntrinsic(Intrinsic::umin, Min, X) : X;
+        }
+        Value *Flag = B.CreateICmpULT(Min, B.getInt32(0xFFFFFE));
+        for (Instruction *V : Lanes)
+          GroupFlagOf[V] = Flag;
+        Changed = true;
+      }
+      Group.clear();
+      Lanes.clear();
+      Uses = 0;
+    };
+    for (Instruction &I : make_early_inc_range(BB)) {
+      auto *L = dyn_cast<LoadInst>(&I);
+      SmallVector<Instruction *, 4> S;
+      unsigned N = 0;
+      if (L && loadedScalars(*L, S))
+        for (Instruction *V : S)
+          N += FactorUses(V);
+      if (!L || !N) {
+        if (!Group.empty() && (I.mayWriteToMemory() || I.mayHaveSideEffects()))
+          Flush();
+        continue;
+      }
+      if (!Group.empty()) {
+        auto *P = dyn_cast<Instruction>(L->getPointerOperand());
+        if (Lanes.size() + S.size() > LoadGroupLanes ||
+            (P && P->getParent() == &BB && !P->comesBefore(Group.front())))
+          Flush();
+      }
+      Group.push_back(L);
+      append_range(Lanes, S);
+      Uses += N;
+    }
+    Flush();
+  }
+  return Changed;
+}
+
 bool AGXStrictFP::runOnFunction(Function &F) {
   if (skipFunction(F))
     return false;
@@ -2603,6 +2764,9 @@ bool AGXStrictFP::runOnFunction(Function &F) {
     if (!I.hasMetadata(ExactTag))
       Worklist.push_back(&I);
   HardwareFlushes = !(ST.hasIEEEFP32() && FunctionIEEE);
+  GroupFlagOf.clear();
+  if (LoadGroupTests && KeepDenormals)
+    Changed |= groupLoadTests(F, Worklist);
 
   recordOperandRanges(Worklist);
   // NaN canonicalization first: the IEEE lowering then replaces the
@@ -2661,6 +2825,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
   }
   GroupFast.clear();
   OperandNotDenormal.clear();
+  GroupFlagOf.clear();
   JoinOf.clear();
   RunJoins.clear();
   return Changed;
