@@ -628,6 +628,7 @@ class AGXCodeGenPrepare : public FunctionPass {
   bool flushFloatMinMax(Function &F);
   bool diagnoseDoubles(Function &F);
   bool fenceHostCoherentAccesses(Function &F);
+  bool sinkBarrierFences(Function &F);
   bool useBlockBarriers(Function &F, const AGXSubtarget &ST);
   bool expandMath(Function &F, const AGXSubtarget &ST);
   bool combineUniformAtomics(Function &F, const TargetTransformInfo &TTI);
@@ -9245,6 +9246,8 @@ bool AGXCodeGenPrepare::runOnFunction(Function &F) {
   Changed |= narrowMaskedIndices(F);
   Changed |= expandMemIntrinsics(F, TTI);
   Changed |= fenceHostCoherentAccesses(F);
+  // (before the block barriers, which take the fences right around one)
+  Changed |= sinkBarrierFences(F);
   Changed |= useBlockBarriers(F, ST);
   // (late: the folds above see the phis of the guarded loads)
   Changed |= speculateThreadgroupLoads(F);
@@ -10703,6 +10706,77 @@ bool AGXCodeGenPrepare::expandMath(Function &F, const AGXSubtarget &ST) {
     }
     Changed = true;
   }
+}
+
+static cl::opt<bool> AGXSinkBarrierFences(
+    "agx-sink-barrier-fences", cl::init(true), cl::Hidden,
+    cl::desc("Move a workgroup fence that ends a block into its successors "
+             "when each begins with a threadgroup barrier and a workgroup "
+             "fence, so that the fence right before the barrier orders for "
+             "the one after it"));
+
+/// The first instruction of BB from I on that may touch memory (or a
+/// terminator), past instructions that only compute.
+static Instruction *nextMemoryInstruction(Instruction *I) {
+  while (I && !I->isTerminator() && !I->mayReadOrWriteMemory())
+    I = I->getNextNode();
+  return I;
+}
+
+/// A barrier's release fence hoisted above a branch whose successors each
+/// run the barrier (SimplifyCFG's common code of an AIR air.wg.barrier in
+/// both arms of an if: fence, barrier, fence in each) is no longer right
+/// before the barriers, so AGXLowerControlFlow's merge (the fence before a
+/// barrier orders for the one after it, -agx-merge-barrier-fences) and the
+/// block barriers miss it, and every path runs two fences. Where the fence is
+/// followed in its block only by instructions that touch no memory, and every
+/// successor has this block as its only predecessor and begins (past such
+/// instructions) with a threadgroup barrier and then a workgroup fence, the
+/// fence moves to the start of each successor: every path still runs it once,
+/// with no memory access crossing it.
+bool AGXCodeGenPrepare::sinkBarrierFences(Function &F) {
+  if (!AGXSinkBarrierFences)
+    return false;
+  SyncScope::ID Workgroup = F.getContext().getOrInsertSyncScopeID("workgroup");
+  auto IsWorkgroupFence = [&](const Instruction *I) {
+    auto *Fence = dyn_cast_or_null<FenceInst>(I);
+    return Fence && Fence->getSyncScopeID() == Workgroup;
+  };
+  bool Changed = false;
+  for (BasicBlock &BB : F) {
+    Instruction *Term = BB.getTerminator();
+    if (!Term || (!isa<CondBrInst, UncondBrInst, SwitchInst>(Term)) ||
+        Term->getNumSuccessors() == 0)
+      continue;
+    // The last instruction before the terminator that may touch memory.
+    Instruction *Fence = Term->getPrevNode();
+    while (Fence && !Fence->mayReadOrWriteMemory())
+      Fence = Fence->getPrevNode();
+    if (!IsWorkgroupFence(Fence))
+      continue;
+    bool AllBarriers = true;
+    for (BasicBlock *Succ : successors(&BB)) {
+      if (Succ == &BB || Succ->getSinglePredecessor() != &BB) {
+        AllBarriers = false;
+        break;
+      }
+      auto *Barrier = dyn_cast<IntrinsicInst>(
+          nextMemoryInstruction(&*Succ->getFirstNonPHIIt()));
+      if (!Barrier ||
+          Barrier->getIntrinsicID() != Intrinsic::agx_threadgroup_barrier ||
+          !IsWorkgroupFence(nextMemoryInstruction(Barrier->getNextNode()))) {
+        AllBarriers = false;
+        break;
+      }
+    }
+    if (!AllBarriers)
+      continue;
+    for (BasicBlock *Succ : successors(&BB))
+      Fence->clone()->insertBefore(Succ->getFirstInsertionPt());
+    Fence->eraseFromParent();
+    Changed = true;
+  }
+  return Changed;
 }
 
 /// With "agx-max-threads-per-threadgroup" at most 128, the threadgroup is one
