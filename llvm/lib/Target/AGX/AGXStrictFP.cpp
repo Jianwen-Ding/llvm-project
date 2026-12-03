@@ -979,6 +979,12 @@ static cl::opt<bool> CanonicalNaNAtUses(
     cl::desc("canonical-nan: no canonical NaN for a result whose every use "
              "canonicalizes its own NaN results or only tests for NaN"));
 
+static cl::opt<bool> NaNUnobservedThroughSign(
+    "agx-canonical-nan-unobserved-conversions", cl::init(true), cl::Hidden,
+    cl::desc("canonical-nan: conversions to integers do not see a NaN's "
+             "bits, and a negation or absolute value passes the question to "
+             "its own uses"));
+
 /// No use of V (directly or through selects and phis) sees the bits of a NaN
 /// V: each is an operation of Canon, whose NaN results are canonicalized
 /// whatever the NaN operands' bits (and which gives a NaN for a NaN operand,
@@ -1001,6 +1007,23 @@ static bool nanPayloadUnobserved(const Instruction &V,
       return true;
     if (Canon.contains(UI) && UI->getType()->isFloatingPointTy())
       return true;
+    if (NaNUnobservedThroughSign) {
+      // (a conversion to an integer: poison for a NaN, or 0 for any NaN
+      // when saturating; a sign change: its uses see the payload)
+      if (isa<FPToSIInst>(UI) || isa<FPToUIInst>(UI))
+        return true;
+      // (nnan: poison for a NaN operand)
+      if (isa<FPMathOperator>(UI) && UI->hasNoNaNs())
+        return true;
+      Intrinsic::ID ID = getIntrinsicID(*UI);
+      if (ID == Intrinsic::fptosi_sat || ID == Intrinsic::fptoui_sat)
+        return true;
+      if ((isa<UnaryOperator>(UI) &&
+           cast<UnaryOperator>(UI)->getOpcode() == Instruction::FNeg) ||
+          ID == Intrinsic::fabs)
+        return UI->getType() == V.getType() &&
+               nanPayloadUnobserved(*UI, Canon, Memo, Depth + 1);
+    }
     if ((isa<PHINode>(UI) ||
          (isa<SelectInst>(UI) && U.getOperandNo() != 0)) &&
         UI->getType() == V.getType())
