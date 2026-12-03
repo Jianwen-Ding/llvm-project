@@ -2507,7 +2507,7 @@ static cl::opt<bool> LoadGroupTests(
              "where they are loaded, for the keep-denormals operations that "
              "use them (their conditions include the one flag)"));
 static cl::opt<unsigned> LoadGroupLanes(
-    "agx-ieee-load-group-lanes", cl::init(8), cl::Hidden,
+    "agx-ieee-load-group-lanes", cl::init(16), cl::Hidden,
     cl::desc("Loaded values tested together at most"));
 
 /// The float values a load gives: the load itself, or the lanes extracted
