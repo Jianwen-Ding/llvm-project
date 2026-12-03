@@ -23,7 +23,7 @@
 ; CHECK-NEXT:    %alv.disjoint = icmp uge i32 %[[D]], 7
 ; CHECK-COUNT-5: %alv.disjoint{{[0-9]+}} = icmp uge i32
 ; CHECK-NOT:     icmp uge
-; CHECK:         br i1 %{{.*}}, label %loop.alv.fast, label %loop.alv.slow
+; CHECK:         br i1 %{{.*}}, label %loop.alv.fast, label %loop.alv.slow, !prof ![[W:[0-9]+]]
 ; CHECK:       loop.alv.fast:
 ; CHECK-NEXT:    atomicrmw volatile fadd ptr addrspace(1) %po0, float %v0
 ; CHECK-NOT:     load
@@ -215,3 +215,4 @@ define agx_kernel void @end() {
 }
 
 !1 = !{}
+; CHECK: ![[W]] = !{!"branch_weights", i32 1000, i32 1}

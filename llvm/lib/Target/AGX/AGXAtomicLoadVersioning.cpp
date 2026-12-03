@@ -42,6 +42,7 @@
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
@@ -100,6 +101,10 @@ static cl::opt<bool> AtomicLoadVersioningChecks32(
     cl::desc("Make the overlap checks on the low 32 bits of the addresses "
              "(an overlap is one there too; a distance of a multiple of 4 GiB "
              "only takes the original path)"));
+static cl::opt<unsigned> AtomicLoadVersioningSlowWeight(
+    "agx-atomic-load-versioning-slow-weight", cl::Hidden, cl::init(1),
+    cl::desc("Branch weight of the original path against 1000 for the "
+             "checked one (0: no weights)"));
 static bool isDeviceLoad(const Instruction &I) {
   auto *LI = dyn_cast<LoadInst>(&I);
   return LI && LI->isSimple() &&
@@ -314,7 +319,11 @@ static bool versionBlock(BasicBlock &BB) {
   for (Instruction *I : Dead)
     I->eraseFromParent();
   IP->eraseFromParent();
-  CondBrInst::Create(Ok, Fast, Slow, &BB);
+  auto *Br = CondBrInst::Create(Ok, Fast, Slow, &BB);
+  if (AtomicLoadVersioningSlowWeight)
+    Br->setMetadata(LLVMContext::MD_prof,
+                    MDBuilder(Ctx).createBranchWeights(
+                        1000, AtomicLoadVersioningSlowWeight));
   // join: the region's values its two copies define
   for (Instruction &I : *Slow) {
     if (I.isTerminator())
