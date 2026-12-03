@@ -25,6 +25,7 @@
 namespace llvm {
 class BasicBlock;
 class Function;
+class MachineInstr;
 class SCEV;
 class ScalarEvolution;
 /// The most 32-bit registers that F's IR values hold at once (SSA liveness,
