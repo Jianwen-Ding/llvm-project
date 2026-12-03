@@ -21,6 +21,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "MetalLib.h"
+#include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSet.h"
