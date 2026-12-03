@@ -1271,10 +1271,11 @@ void expandIntrinsicsMetalMishandles(Module &M) {
       Type *ITy = X->getType();
       bool Signed = CI->getIntrinsicID() == Intrinsic::smul_with_overflow;
       Value *R = B.CreateMul(X, Y);
-      // Unsigned 64 bits: the high word of the product, from 32-bit pieces. Metal's
+      // 64 bits: the high word of the product, from 32-bit pieces. Metal's
       // compiler crashes on some 64-bit divisions this would otherwise make (by a
-      // zero-extended value known not to be zero), and a division is far slower.
-      if (!Signed && ITy->isIntegerTy(64)) {
+      // zero-extended value known not to be zero), and a division is far slower
+      // (AGX: 139 instructions for the signed check, 30 this way).
+      if (ITy->isIntegerTy(64)) {
         Value *M32 = ConstantInt::get(ITy, 0xffffffffu);
         Value *S32 = ConstantInt::get(ITy, 32);
         Value *XL = B.CreateAnd(X, M32), *XH = B.CreateLShr(X, S32);
@@ -1288,7 +1289,19 @@ void expandIntrinsicsMetalMishandles(Module &M) {
             HH, B.CreateAdd(B.CreateLShr(LH, S32),
                             B.CreateAdd(B.CreateLShr(HL, S32),
                                         B.CreateLShr(Mid, S32))));
-        replaceStructResult(CI, R, B.CreateICmpNE(Hi, Constant::getNullValue(ITy)));
+        if (!Signed) {
+          replaceStructResult(CI, R,
+                              B.CreateICmpNE(Hi, Constant::getNullValue(ITy)));
+          break;
+        }
+        // The signed high word: the unsigned one less y where x < 0 and x
+        // where y < 0 (mod 2^64). The product fits iff it is the low word's
+        // sign extension.
+        Value *S63 = ConstantInt::get(ITy, 63);
+        Value *SHi = B.CreateSub(
+            B.CreateSub(Hi, B.CreateAnd(B.CreateAShr(X, S63), Y)),
+            B.CreateAnd(B.CreateAShr(Y, S63), X));
+        replaceStructResult(CI, R, B.CreateICmpNE(SHi, B.CreateAShr(R, S63)));
         break;
       }
       Value *XNZ = B.CreateICmpNE(X, Constant::getNullValue(ITy));
