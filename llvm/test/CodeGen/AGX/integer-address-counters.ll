@@ -1,5 +1,7 @@
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-integer-address-counters=0 < %s | FileCheck %s --check-prefix=OFF
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-loop-loads-ahead=0 -O3 -verify-machineinstrs < %s | FileCheck %s
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-loop-loads-ahead=0 -O3 -agx-integer-address-counters=0 < %s | FileCheck %s --check-prefix=OFF
+; (-agx-loop-loads-ahead=0: the order the scheduler chooses itself, which
+; AGXClusterLoopLoads's loads ahead of the loop's work would otherwise set.)
 
 ; CSR y = A x (agx-bench spmv_csr, the PTX front end's integer addresses).
 ; The loop unrolled by 4 stepped two i64 addresses by 16 beside a counter

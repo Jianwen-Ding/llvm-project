@@ -30,6 +30,7 @@
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
@@ -38,6 +39,7 @@
 #include "llvm/Object/ELFObjectFile.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Passes/StandardInstrumentations.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Format.h"
@@ -163,6 +165,9 @@ struct Job {
   std::string OutPath;
   // Results.
   std::string Log;
+  /// With -o and several jobs of text: the output, written in job order.
+  bool Concat = false;
+  SmallString<0> Text;
   bool Failed = false;
   double ReadMs = 0, OptMs = 0, CodegenMs = 0;
   unsigned Kernels = 0;
@@ -192,6 +197,39 @@ struct CollectingHandler : DiagnosticHandler {
 };
 
 } // namespace
+
+static cl::opt<cl::boolOrDefault> EmulateF64(
+    "emulate-f64",
+    cl::desc("Run the AIR target's air-emulate-f64 on each AIR module first "
+             "(default: when it has doubles or constrained floating point "
+             "intrinsics)"));
+
+// Whether M has what portable AIR lacks: doubles or constrained intrinsics.
+static bool needsF64Emulation(Module &M) {
+  auto IsF64 = [](Type *T) {
+    while (T->isArrayTy() || T->isVectorTy())
+      T = T->isArrayTy() ? T->getArrayElementType()
+                         : cast<VectorType>(T)->getElementType();
+    return T->isDoubleTy();
+  };
+  for (GlobalVariable &G : M.globals())
+    if (IsF64(G.getValueType()))
+      return true;
+  for (Function &F : M) {
+    if (F.getIntrinsicID() != Intrinsic::not_intrinsic &&
+        F.getName().starts_with("llvm.experimental.constrained."))
+      return true;
+    if (IsF64(F.getReturnType()) ||
+        any_of(F.args(), [&](Argument &A) { return IsF64(A.getType()); }))
+      return true;
+    for (Instruction &I : instructions(F))
+      if (IsF64(I.getType()) || any_of(I.operands(), [&](Use &U) {
+            return IsF64(U->getType());
+          }))
+        return true;
+  }
+  return false;
+}
 
 static double msSince(std::chrono::steady_clock::time_point T) {
   return std::chrono::duration<double, std::milli>(
@@ -424,6 +462,40 @@ static void runJob(Job &J) {
   }
 
   bool IsAIR = M->getNamedMetadata("air.kernel") != nullptr;
+  // AIR from a front end that writes it directly (a PTX front end's) may have
+  // doubles and constrained floating point intrinsics (directed rounding):
+  // the AIR target's air-emulate-f64 makes it portable AIR (soft-f64 calls,
+  // which agx-lower-air turns back into AGX's double operations).
+  if (IsAIR && EmulateF64 != cl::boolOrDefault::BOU_FALSE &&
+      (EmulateF64 == cl::boolOrDefault::BOU_TRUE || needsF64Emulation(*M))) {
+    Triple AIRTriple(Triple::normalize("air64-apple-macosx"));
+    std::string AIRErr;
+    const Target *AT = TargetRegistry::lookupTarget(AIRTriple, AIRErr);
+    std::unique_ptr<TargetMachine> ATM(
+        AT ? AT->createTargetMachine(AIRTriple, "", "", TargetOptions(),
+                                     std::nullopt)
+           : nullptr);
+    if (!ATM) {
+      Fail("the AIR target is needed to emulate double precision: " + AIRErr);
+      return;
+    }
+    LoopAnalysisManager LAM;
+    FunctionAnalysisManager FAM;
+    CGSCCAnalysisManager CGAM;
+    ModuleAnalysisManager MAM;
+    PassBuilder PB(Ctx, ATM.get());
+    PB.registerModuleAnalyses(MAM);
+    PB.registerCGSCCAnalyses(CGAM);
+    PB.registerFunctionAnalyses(FAM);
+    PB.registerLoopAnalyses(LAM);
+    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+    ModulePassManager MPM;
+    if (auto E = PB.parsePassPipeline(MPM, "air-emulate-f64")) {
+      Fail("air-emulate-f64: " + toString(std::move(E)));
+      return;
+    }
+    MPM.run(*M, MAM);
+  }
   M->setTargetTriple(TT);
   if (!IsAIR)
     M->setDataLayout(TM->createDataLayout());
@@ -449,7 +521,12 @@ static void runJob(Job &J) {
     CGSCCAnalysisManager CGAM;
     ModuleAnalysisManager MAM;
     PipelineTuningOptions PTO;
-    PassBuilder PB(Ctx, TM.get(), PTO);
+    // -print-after-all, -print-changed, ... (as in opt): per-pass translation
+    // validation (zluda_metal/tests/alive/opt_check.py --per-pass) reads them
+    PassInstrumentationCallbacks PIC;
+    StandardInstrumentations SI(Ctx, /*DebugLogging=*/false);
+    SI.registerCallbacks(PIC, &MAM);
+    PassBuilder PB(Ctx, TM.get(), PTO, std::nullopt, &PIC);
     TargetLibraryInfoImpl TLII(TT);
     FAM.registerPass([&] { return TargetLibraryAnalysis(TLII); });
     FAM.registerPass([&] { return PB.buildDefaultAAPipeline(); });
@@ -506,6 +583,10 @@ static void runJob(Job &J) {
   for (Function &F : *M)
     if (F.getCallingConv() == CallingConv::AGX_KERNEL && !F.isDeclaration())
       ++J.Kernels;
+  if (J.Concat) {
+    J.Text = std::move(Buf);
+    return;
+  }
   std::error_code EC;
   ToolOutputFile Out(J.OutPath, EC,
                      EmitKind == Emit::Asm || EmitKind == Emit::LLVM
@@ -631,7 +712,10 @@ int main(int argc, char **argv) {
     CPUList.push_back("");
   std::vector<Job> Jobs;
   bool OneJob = Units.size() * CPUList.size() == 1;
-  if (!Output.empty() && !OneJob && EmitKind != Emit::Code) {
+  // Text (assembly, IR) of several jobs goes to -o one after another.
+  bool Concat = !Output.empty() && !OneJob &&
+                (EmitKind == Emit::Asm || EmitKind == Emit::LLVM);
+  if (!Output.empty() && !OneJob && EmitKind != Emit::Code && !Concat) {
     WithColor::error(errs(), "llvm-air2agx")
         << "-o names one output, but there are "
         << Units.size() * CPUList.size()
@@ -657,7 +741,8 @@ int main(int argc, char **argv) {
       Job J;
       J.U = &U;
       J.CPU = CPU;
-      if (!Output.empty() && OneJob) {
+      J.Concat = Concat;
+      if (!Output.empty() && (OneJob || Concat)) {
         J.OutPath = Output;
       } else {
         std::string Name = Output.empty() ? StemOf[U.Input] : Output;
@@ -692,6 +777,18 @@ int main(int argc, char **argv) {
     Pool.wait();
   }
   double TotalMs = msSince(Start);
+  if (Concat) {
+    std::error_code EC;
+    ToolOutputFile Out(Output, EC, sys::fs::OF_Text);
+    if (EC) {
+      WithColor::error(errs(), "llvm-air2agx")
+          << Output << ": " << EC.message() << "\n";
+      return 1;
+    }
+    for (const Job &J : Jobs)
+      Out.os() << J.Text;
+    Out.keep();
+  }
 
   for (const Job &J : Jobs) {
     errs() << J.Log;

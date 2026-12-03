@@ -205,6 +205,16 @@ static cl::opt<bool> AGXDeviceUnrollRuntimeStoresNarrow(
     cl::desc("-agx-device-unroll-runtime-stores also for 1- and 2-byte "
              "accesses (and roundeven)"));
 
+static cl::opt<bool> AGXDeviceUnrollRuntimeThreadgroupAtomics(
+    "agx-device-unroll-runtime-tg-atomics", cl::init(true), cl::Hidden,
+    cl::desc("A relaxed threadgroup atomic (a histogram's count) keeps a "
+             "far-load loop light: unrolled with a remainder, its device loads "
+             "issue together (they cannot alias threadgroup memory)"));
+
+static cl::opt<unsigned> AGXDeviceUnrollRuntimeThreadgroupAtomicsFactor(
+    "agx-device-unroll-runtime-tg-atomics-factor", cl::init(2), cl::Hidden,
+    cl::desc("The factor of -agx-device-unroll-runtime-tg-atomics' loops"));
+
 static cl::opt<bool> AGXDeviceUnrollRuntimeExp(
     "agx-device-unroll-runtime-exp", cl::init(true), cl::Hidden,
     cl::desc("-agx-device-unroll-runtime-contiguous also for a thread's row "
@@ -339,6 +349,13 @@ static cl::opt<unsigned> AGXDeviceUnroll(
     "agx-device-unroll", cl::init(4), cl::Hidden,
     cl::desc("Iterations a single-block loop that loads device memory, of a "
              "constant trip count this divides, is unrolled by (1: none)"));
+
+static cl::opt<unsigned> AGXTileFullUnrollThreshold(
+    "agx-tile-full-unroll-threshold", cl::init(600), cl::Hidden,
+    cl::desc("Full-unroll threshold of single-block loops of a constant trip "
+             "count of at most 32 that load threadgroup memory, in functions "
+             "whose estimated register pressure is at most half the register "
+             "file (0: the generic threshold)"));
 
 static bool isThreadVaryingIntrinsic(Intrinsic::ID ID) {
   switch (ID) {
@@ -861,7 +878,13 @@ void AGXTTIImpl::getUnrollingPreferences(
           }
         if (isa<CallBase>(I) && !isa<IntrinsicInst>(I))
           Other = true;
-        if (I.getOpcode() == Instruction::FDiv || I.isAtomic())
+        if (I.getOpcode() == Instruction::FDiv ||
+            (I.isAtomic() && !(AGXDeviceUnrollRuntimeThreadgroupAtomics &&
+                               isa<AtomicRMWInst>(I) &&
+                               cast<AtomicRMWInst>(I).getPointerAddressSpace() ==
+                                   AGX::THREADGROUP_ADDRESS &&
+                               cast<AtomicRMWInst>(I).getOrdering() ==
+                                   AtomicOrdering::Monotonic)))
           Light = false;
       }
       // (a column of a runtime length, y[i][c] = f(x[i][c], w[i]): its trip
@@ -1223,6 +1246,10 @@ void AGXTTIImpl::getUnrollingPreferences(
       }
       if (Light && Far && Insts <= 24) {
         UP.Partial = UP.Runtime = true;
+        // (a block- or grid-stride loop that AGXStrideLoopVersioning made
+        // countable: its trip count divides by the stride, once per loop)
+        if (findStringMetadataForLoop(L, "llvm.loop.agx.stride.counted"))
+          UP.AllowExpensiveTripCount = true;
         // (8 where the far loads step by a runtime stride, a column: matmul
         // 141.3 -> 138.3, colsum_dyn 408.8 -> 323.1; a gather's 8 lost,
         // spmv_csr 41.0 -> 45.0, L15-E537)
@@ -1234,6 +1261,12 @@ void AGXTTIImpl::getUnrollingPreferences(
         // 138.0 -> 146.5, L15-E603)
         if (!Gather && AGXDeviceUnrollRuntimeColumnsOnly && Far == RowLoads)
           Count *= 2;
+        // (a histogram's: its counts' atomics, one an element, take
+        // their time; and the copies' loads are all live across them)
+        if (any_of(*L->getHeader(), [](const Instruction &I) {
+              return isa<AtomicRMWInst>(I);
+            }))
+          Count = AGXDeviceUnrollRuntimeThreadgroupAtomicsFactor;
         UP.DefaultUnrollRuntimeCount = UP.MaxCount = Count;
         UP.PartialThreshold = std::max(UP.PartialThreshold, 600u);
       }
@@ -1242,6 +1275,18 @@ void AGXTTIImpl::getUnrollingPreferences(
   }
   if (!ThreadgroupLoads || L->getNumBlocks() != 1)
     return;
+  // A short loop over a threadgroup tile of a constant trip count (a matrix
+  // product's k loop over a 16-wide tile): fully unrolled, its threadgroup
+  // addresses become immediate offsets of one base and its loop control goes
+  // away (metal-cpp/asahi sgemm_reg4x4, 4x4 outputs per thread: 1.90 ->
+  // 2.58 TFLOP/s at 2048^3 on the M2 Max). Only with room in the register
+  // file: the copies' values are live at once.
+  if (unsigned Th = AGXTileFullUnrollThreshold) {
+    unsigned Trips = SE.getSmallConstantTripCount(L);
+    const Function &F = *L->getHeader()->getParent();
+    if (Trips && Trips <= 32 && agxEstimatePressure(F) * 2 <= ST->getMaxGPRs(F))
+      UP.Threshold = std::max(UP.Threshold, Th);
+  }
   if (AGXThreadgroupUnroll == 1)
     return;
   if (AGXThreadgroupUnroll == 0) {

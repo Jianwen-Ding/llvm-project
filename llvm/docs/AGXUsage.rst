@@ -662,6 +662,43 @@ for ``j`` was loaded before the loop (``AGXHoistGuardedLoads``,
 then issues the loads of its unrolled copies together instead of one after
 another.
 
+A block-stride or grid-stride loop as a PTX front end gives it steps a 32-bit
+index by a runtime amount with an ``add`` that may wrap, so its iterations
+cannot be counted and the unroller leaves it alone. An innermost loop of one
+block that loads device memory and that the unrolling preferences would unroll
+with a remainder runs as two copies: where the stride ``s`` is positive and
+neither the start nor the bound exceeds ``INT_MAX - s`` (``UINT_MAX`` for an
+unsigned bound; ``16 s`` for the masked copies below), a copy whose ``add``
+has no wrap, and the loop as it was (``AGXStrideLoopVersioning``,
+``-agx-stride-loop-versioning``; not for a constant stride, double arithmetic
+or convergent operations). Where the loop's block holds only pure
+instructions and loads whose addresses come from the index, the copy is
+unrolled there by the preferences' factor (at most 8,
+``-agx-stride-loop-masked-max``) as masked copies: copy ``k`` reads at ``i +
+k s`` where that is below the bound and at ``i`` otherwise (the first copy's
+index, so its loads stay in bounds), and its new running values are selected
+only where its index is below the bound; there is no remainder loop
+(``-agx-stride-loop-masked``). Otherwise the unroller counts the copy (dividing
+by the stride once) and unrolls it with a remainder loop.
+
+In each block of an innermost loop, the device loads and the arithmetic that
+only computes their addresses move ahead of the block's other work, keeping
+their order with stores, atomics, barriers and calls, where other work sits
+between them (``AGXClusterLoopLoads``, ``-agx-loop-loads-ahead``, at most 16
+loads; before the IEEE checks divide the block, and again before instruction
+selection): the copies of an unrolled loop whose work depends on the previous
+copy's (a running maximum) issue their loads back to back, where the machine
+scheduler kept each next to its reader.
+
+A chain of guarded blocks of loads and work, each joining before the next
+guard (a convolution's taps inside the image), has its work moved after the
+last guard as selects on the guards, the loads reaching it through phis that
+are zero where a guard skips them (``AGXBatchGuardedLoads``,
+``-agx-guarded-loads-ahead``): the guarded blocks keep only their loads and
+their addresses, which then issue before the first wait. The moved work is
+pure (no memory access, nothing convergent, no division); a guard or an
+address that needs it ends the chain.
+
 Memory loads, stack loads and atomics complete asynchronously. A ``wait`` is
 inserted before the first instruction that reads or overwrites a pending
 result, before barriers and at the end of each block.
@@ -921,12 +958,57 @@ Two features, off by default, implement IEEE 754 and PTX behavior in software
 ``canonical-nan``
   NaN results of floating point arithmetic and conversions are ``0x7fffffff``
   (``0x7fff`` for ``half`` and ``bfloat``); minimum and maximum keep the bits
-  of a non-NaN operand. This costs one instruction per operation.
+  of a non-NaN operand. This costs one instruction per operation whose NaN
+  bits can be seen: a result whose every use (directly or through selects and
+  phis) is an operation that canonicalizes its own NaN results, or a
+  comparison, keeps the hardware's NaN (``-agx-canonical-nan-at-uses``).
+
+The checks of the additions, subtractions, multiplications, fused
+multiply-adds and ``exp2`` of a basic block are shared by a *run* of them
+(``-agx-ieee-group-limit``, 64 by default): their hardware results, each
+check's condition folded into one (as compare-selects that fall back to the
+run's condition so far), and one unlikely branch at the end of the run to an
+exact path, which is the run again with each operation's own check and slow
+path (so that it needs no more registers than without runs). Inside a run the
+members' results are never denormal where the run's check passes (the
+hardware flushes its results, and the check fails where the exact result is
+denormal), so they get no denormal tests there: an fma's check tests only its
+other operands, a reciprocal square root, a rounding or a comparison of one is
+the hardware operation (also right after the run's last member: such an
+operation stays in the run), and its zero test is a float comparison. The pure operations
+between the members that depend on them are part of the run (copied into the
+exact path, IEEE ones lowered there too); a call that is convergent (a
+SIMD-group shuffle), a memory access, a division, a square root or a
+``log2`` ends it, and so do the operands that would die inside a run but must
+live to its end for the exact path, beyond ``-agx-ieee-group-live-ins`` (8:
+each costs a register where the run ends). A run's results reach later runs
+through phis of the hardware result and the exact path's; where a later run
+takes three or more of one earlier run's results, that run's condition (it
+took its exact path) stands for their denormal tests, tested once
+(``-agx-ieee-run-denormal-flags``).
+
+Operands that are never denormal by what computes them (conversions from
+integers and from ``half``, square roots, reciprocal square roots, roundings
+to integers, through selects and phis) are not tested for denormals, and are
+compared with zero as floats. Denormal and zero tests read ``0xfffffe -
+2|x|``, one ``isub`` with a shifted operand that both tests share; the factors
+of a product that may both be denormal (one of them in no other product) are
+tested on the unsigned minimum of their two keys: below ``0xfffffd`` one is
+denormal, ``0xfffffe`` one is zero and neither denormal. ``x + 0``
+is ``x`` with ``-0`` made ``+0`` (a select, no hardware addition). Where the
+hardware sees the operands of a comparison equal (both flushed to zero, or
+equal) it compares their bits as signed integers, a negative ``x`` as
+``0x80000000 - x`` (``-0`` is ``0``: an order of all non-NaN values), and keeps
+its own result otherwise (``-agx-ieee-compare-on-equal``); a comparison
+with zero tests the bits alone (equality ``0xfffffe - 2|x| == 0xfffffe``,
+above zero ``x - 1 <u 0x7f800000``, below zero ``x - 0x80000001 <u
+0x7f800000``), without the hardware comparison.
 
 Measured on the functional simulator, per SIMD-group and operation with
-normal operands, ``ieee-fp32`` adds about 8 instructions to an addition, 12
-to a multiplication, 22 to a fused multiply-add, 13 to a comparison, 65 to a
-division and 39 to a square root.
+normal operands in a dependent chain, ``ieee-fp32`` adds about 2.3
+instructions to an addition, 3.5 to a multiplication and 4.9 to a fused
+multiply-add in a run (4.2, 6.3 and 9.4 alone, with canonical NaNs), 13 to a
+comparison, 65 to a division and 39 to a square root.
 
 Double precision
 ----------------
@@ -1138,7 +1220,15 @@ Calls to AIR functions become LLVM intrinsics and instructions:
   ``!agx.atomic.ordering`` (the order AIR's portable passes lowered it from)
   is that ordered atomic, without the fences;
 * ``air.wg.barrier`` is ``llvm.agx.threadgroup_barrier``, between
-  workgroup-scope release and acquire fences when it orders memory, and
+  workgroup-scope release and acquire fences when it orders memory (in a
+  kernel, a barrier of threadgroup memory alone orders nothing when no
+  threadgroup access has happened since the last barrier, or the kernel's
+  entry, on every path to it, or none happens before the next barrier, or
+  the kernel's end, on every path from it, MSL ordering device memory only
+  with ``mem_device``: it goes, ``-agx-air-idle-barriers``, the forward rule
+  first and the backward one on the barriers left; the Metal pipeline's
+  ``air-tg-barrier-insert`` puts barriers around every threadgroup access),
+  and
   ``air.simdgroup.barrier`` a workgroup-scope fence (SIMD-groups run in
   lockstep);
 * the SIMD-group and quad-group functions are AGX's: shuffles (and
@@ -1235,10 +1325,24 @@ Every AIR module, for every processor of ``-mcpu``, is a job with its own
 ``LLVMContext`` and target machine; ``-j`` jobs run at once (one per core by
 default) and their diagnostics are printed in input order. ``--time`` reports
 each job's read, optimization and code generation times. With one job ``-o``
-names the output; otherwise each output is named after its input (plus the
+names the output, and with several the assembly or IR of all of them, one
+after another in input order; otherwise each output is named after its input (plus the
 entry, when a ``.metallib`` holds several modules, and the processor, when
 there are several) in ``--output-dir``. The backend's options (``-agx-*``)
 are accepted too.
+
+MSL's ``thread_scope_device`` is ``syncscope("device")``: coherent among the
+GPU's threads, not with the host (Metal makes no memory of a dispatch
+host-coherent before it ends), so an atomic of that scope is a device atomic
+even when AIR marks it volatile, as it does nearly every one (see
+`Code generation`_ on host-coherent accesses). The 64-bit atomics the AIR
+target's Metal pipeline emulates under a spin lock (``air_atomic_locks``) are
+``atomicrmw`` of ``i64`` again, which the backend compiles inside the loop that
+takes its own lock (or natively); the optimizer would otherwise move the
+emulation's critical section after its loop, and the threads of a SIMD-group
+waiting for a lock one of them holds would never let it run. A spin lock in
+the kernel's own code is open to the same transformation: the optimizer keeps
+each thread's execution, not the progress of the others in its SIMD-group.
 
 Unlike ``llc`` on an AIR module, which runs only the code generator's IR
 passes, ``llvm-air2agx`` optimizes the AGX IR that ``agx-lower-air`` makes, as

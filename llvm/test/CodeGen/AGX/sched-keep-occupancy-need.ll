@@ -1,5 +1,7 @@
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants -agx-sched-keep-occupancy-need=0 < %s | FileCheck %s --check-prefix=OFF
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-loop-loads-ahead=0 -O3 -agx-uniform-constants < %s | FileCheck %s
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-loop-loads-ahead=0 -O3 -agx-uniform-constants -agx-sched-keep-occupancy-need=0 < %s | FileCheck %s --check-prefix=OFF
+; (-agx-loop-loads-ahead=0: the order the scheduler chooses itself, which
+; AGXClusterLoopLoads's loads ahead of the loop's work would otherwise set.)
 ;
 ; MLIR's gemm_reg4 (each thread a 4x4 tile of C over K, A by rows, B by
 ; rows; mlir-opt, opt -O3): its unrolled K loop of 16 device loads, no stores,

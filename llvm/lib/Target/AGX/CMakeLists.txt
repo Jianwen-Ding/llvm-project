@@ -26,6 +26,7 @@ add_public_tablegen_target(AGXCommonTableGen)
 add_llvm_target(AGXCodeGen
   AGXAnnotateControlFlow.cpp
   AGXAsmPrinter.cpp
+  AGXCmpXchgLoops.cpp
   AGXCodeGenPrepare.cpp
   AGXMathExpansion.cpp
   AGXMemCluster.cpp
@@ -42,6 +43,10 @@ add_llvm_target(AGXCodeGen
   AGXFrameLowering.cpp
   AGXHoistGuardedLoads.cpp
   AGXAliasVersioning.cpp
+  AGXStrideLoopVersioning.cpp
+  AGXClusterLoopLoads.cpp
+  AGXAtomicLoadVersioning.cpp
+  AGXBatchGuardedLoads.cpp
   AGXWideIndexVersioning.cpp
   AGXWordCounterVersioning.cpp
   AGXSplitWideAccumulators.cpp

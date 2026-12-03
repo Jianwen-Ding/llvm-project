@@ -63,6 +63,9 @@ FunctionPass *createAGXThreadgroupAddressesPass();
 FunctionPass *createAGXHoistGuardedLoadsPass();
 FunctionPass *createAGXAliasVersioningPass();
 FunctionPass *createAGXWideIndexVersioningPass();
+FunctionPass *createAGXClusterLoopLoadsPass();
+FunctionPass *createAGXAtomicLoadVersioningPass();
+FunctionPass *createAGXBatchGuardedLoadsPass();
 FunctionPass *createAGXAlignmentVersioningPass();
 FunctionPass *createAGXNarrowInductionsPass();
 FunctionPass *createAGXSplitWideAccumulatorsPass();
@@ -173,6 +176,9 @@ void initializeAGXThreadgroupAddressesPass(PassRegistry &);
 void initializeAGXHoistGuardedLoadsPass(PassRegistry &);
 void initializeAGXAliasVersioningPass(PassRegistry &);
 void initializeAGXWideIndexVersioningPass(PassRegistry &);
+void initializeAGXClusterLoopLoadsPass(PassRegistry &);
+void initializeAGXAtomicLoadVersioningPass(PassRegistry &);
+void initializeAGXBatchGuardedLoadsPass(PassRegistry &);
 void initializeAGXAlignmentVersioningPass(PassRegistry &);
 void initializeAGXNarrowInductionsPass(PassRegistry &);
 void initializeAGXSplitWideAccumulatorsPass(PassRegistry &);
@@ -201,6 +207,16 @@ class TargetMachine;
 /// Compiles a module described by !air.kernel (AIR) as AGX kernels.
 /// Straight-line runs of device accesses versioned on their buffers not
 /// overlapping, in opt after unrolling (L15-E528).
+/// Compare-exchange loops that apply an operation the target has natively,
+/// as that atomicrmw (AGXCmpXchgLoops.cpp).
+class AGXCmpXchgLoopsPass : public OptionalPassInfoMixin<AGXCmpXchgLoopsPass> {
+  const TargetMachine &TM;
+
+public:
+  explicit AGXCmpXchgLoopsPass(const TargetMachine &TM) : TM(TM) {}
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+};
+
 class AGXAliasVersioningPass
     : public OptionalPassInfoMixin<AGXAliasVersioningPass> {
 public:
@@ -212,6 +228,15 @@ public:
 /// before the loop unroller, whose copies keep the mark (L15-E731).
 class AGXMarkExpsBelowMaxPass
     : public OptionalPassInfoMixin<AGXMarkExpsBelowMaxPass> {
+public:
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+};
+
+/// Innermost device-load loops stepping a 32-bit index by a runtime stride
+/// versioned on the index not wrapping, in opt before the loop unroller,
+/// which can then count and unroll the copy (AGXStrideLoopVersioning.cpp).
+class AGXStrideLoopVersioningPass
+    : public OptionalPassInfoMixin<AGXStrideLoopVersioningPass> {
 public:
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 };
