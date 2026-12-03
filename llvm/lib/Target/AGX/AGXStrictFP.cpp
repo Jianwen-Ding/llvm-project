@@ -1470,6 +1470,11 @@ static cl::opt<bool> OneLog2Expansion(
     cl::desc("IEEE log2 / rcp / rsqrt: one evaluation of the operand scaled by "
              "2^64 where it is denormal (not of both and a select)"));
 
+static cl::opt<bool> Exp2Absorbed(
+    "agx-ieee-exp2-absorbed", cl::init(true), cl::Hidden,
+    cl::desc("IEEE exp2 whose users all add a constant of magnitude >= "
+             "2^-100: +0 below the normal range, no slow path"));
+
 static cl::opt<bool> Exp2FastScale(
     "agx-ieee-exp2-fast-scale", cl::init(true), cl::Hidden,
     cl::desc("IEEE exp2: the exponent add where the result is normal, the "
@@ -1784,6 +1789,33 @@ static bool lowerIEEE(Instruction &I) {
     Value *P = B.CreateIntrinsic(ID, {B.getFloatTy()}, {Frac});
     Value *NI = B.CreateFPToSI(N, B.getInt32Ty());
     Value *R;
+    // (every user adds a constant of magnitude >= 2^-100, 1 + exp(-x) say: a
+    // denormal result and +0 give the same sum, so +0 below the normal range)
+    if (Exp2Absorbed && Exp2FastScale && !I.use_empty() &&
+        all_of(I.users(), [](const User *U) {
+          auto *A = dyn_cast<BinaryOperator>(U);
+          const APFloat *C;
+          return A && A->getOpcode() == Instruction::FAdd &&
+                 (PatternMatch::match(A->getOperand(0),
+                                      PatternMatch::m_APFloat(C)) ||
+                  PatternMatch::match(A->getOperand(1),
+                                      PatternMatch::m_APFloat(C))) &&
+                 C->isFiniteNonZero() &&
+                 abs(*C) >= APFloat(0x1p-100f);
+        })) {
+      Value *Fast = SF.flt(B.CreateAdd(SF.bits(P), B.CreateShl(NI, 23)));
+      Fast = B.CreateSelect(B.CreateICmpSLT(NI, B.getInt32(-126)),
+                            SF.fconst(0.0f), Fast);
+      auto *H = I.clone();
+      H->insertAfter(I.getIterator());
+      Value *Special = B.CreateFCmpUEQ(
+          B.CreateUnaryIntrinsic(Intrinsic::fabs, X), SF.fconst(INFINITY));
+      R = B.CreateSelect(Special, H, Fast);
+      R->takeName(&I);
+      I.replaceAllUsesWith(R);
+      I.eraseFromParent();
+      return true;
+    }
     if (Exp2FastScale && SPMode == SlowPathMode::Collect) {
       // (in a run checked together: the exponent add, the run's exact path
       // where the result is denormal)
