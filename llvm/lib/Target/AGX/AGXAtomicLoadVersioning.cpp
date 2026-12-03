@@ -95,6 +95,11 @@ FunctionPass *llvm::createAGXAtomicLoadVersioningPass() {
   return new AGXAtomicLoadVersioning();
 }
 
+static cl::opt<bool> AtomicLoadVersioningChecks32(
+    "agx-atomic-load-versioning-checks-32", cl::Hidden, cl::init(true),
+    cl::desc("Make the overlap checks on the low 32 bits of the addresses "
+             "(an overlap is one there too; a distance of a multiple of 4 GiB "
+             "only takes the original path)"));
 static bool isDeviceLoad(const Instruction &I) {
   auto *LI = dyn_cast<LoadInst>(&I);
   return LI && LI->isSimple() &&
@@ -234,7 +239,12 @@ static bool versionBlock(BasicBlock &BB) {
   for (LoadInst *L : P.Loads)
     materialize(L, IP, *Slow, P.First, Memo);
   IRBuilder<> B(IP);
-  Type *I64 = Type::getInt64Ty(Ctx);
+  Type *I64 = AtomicLoadVersioningChecks32 ? Type::getInt32Ty(Ctx)
+                                           : Type::getInt64Ty(Ctx);
+  auto AsInt = [&](Value *Ptr) -> Value * {
+    Value *V = B.CreatePtrToInt(Ptr, B.getInt64Ty());
+    return I64->isIntegerTy(64) ? V : B.CreateTrunc(V, I64);
+  };
   Value *Ok = nullptr;
   // Per atomic, the loads after it as ranges: loads at constant offsets from
   // one base (a row's consecutive indices) checked as the one range that
@@ -246,8 +256,8 @@ static bool versionBlock(BasicBlock &BB) {
         Atomics.push_back(A);
   for (AtomicRMWInst *A : Atomics) {
     uint64_t SA = DL.getTypeStoreSize(A->getValOperand()->getType());
-    Value *PA = B.CreatePtrToInt(
-        materialize(A->getPointerOperand(), IP, *Slow, P.First, Memo), I64);
+    Value *PA =
+        AsInt(materialize(A->getPointerOperand(), IP, *Slow, P.First, Memo));
     // base -> [lowest offset, end)
     SmallVector<std::pair<Value *, std::pair<int64_t, int64_t>>, 8> Ranges;
     for (auto [L, As] : zip(P.Loads, P.Before)) {
@@ -275,11 +285,13 @@ static bool versionBlock(BasicBlock &BB) {
     }
     for (auto &[Base, R] : Ranges) {
       int64_t SL = R.second - R.first;
-      Value *PL = B.CreatePtrToInt(Base, I64);
-      if (R.first)
-        PL = B.CreateAdd(PL, ConstantInt::get(I64, R.first));
-      // overlap iff -SL < PL - PA < SA, i.e. (PL - PA + SL - 1) <u SA + SL - 1
-      Value *D = B.CreateAdd(B.CreateSub(PL, PA), ConstantInt::get(I64, SL - 1));
+      // overlap iff -SL < PL - PA < SA, i.e. (PL - PA + SL - 1) <u SA + SL - 1;
+      // PL + SL - 1 first, the same for every atomic the range is checked
+      // against
+      Value *D = B.CreateSub(
+          B.CreateAdd(AsInt(Base),
+                      ConstantInt::getSigned(I64, R.first + SL - 1)),
+          PA);
       Value *Disjoint =
           B.CreateICmpUGE(D, ConstantInt::get(I64, SA + SL - 1), "alv.disjoint");
       Ok = Ok ? B.CreateAnd(Ok, Disjoint) : Disjoint;

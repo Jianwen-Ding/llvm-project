@@ -1,6 +1,7 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-atomic-load-versioning < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-atomic-load-versioning -agx-loads-past-atomics=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-atomic-load-versioning -agx-atomic-load-versioning-ranges=0 < %s | FileCheck %s --check-prefix=RANGES0
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-atomic-load-versioning -agx-atomic-load-versioning-checks-32=0 < %s | FileCheck %s --check-prefix=CHECKS64
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s -o /dev/null
 
 ; An unrolled scatter-add: the second and third copies' loads may read what
@@ -16,7 +17,11 @@
 ; CHECK:         %v1.early = load float
 ; CHECK:         %k2.early = load i32
 ; CHECK:         %v2.early = load float
-; CHECK-COUNT-6: %alv.disjoint{{[0-9]*}} = icmp uge i64
+; CHECK:         %[[PA:[0-9]+]] = trunc i64 %{{[0-9]+}} to i32
+; CHECK:         %[[PL:[0-9]+]] = add i32 %{{[0-9]+}}, 3
+; CHECK-NEXT:    %[[D:[0-9]+]] = sub i32 %[[PL]], %[[PA]]
+; CHECK-NEXT:    %alv.disjoint = icmp uge i32 %[[D]], 7
+; CHECK-COUNT-5: %alv.disjoint{{[0-9]+}} = icmp uge i32
 ; CHECK-NOT:     icmp uge
 ; CHECK:         br i1 %{{.*}}, label %loop.alv.fast, label %loop.alv.slow
 ; CHECK:       loop.alv.fast:
@@ -37,6 +42,10 @@
 ; CHECK-DAG:     %k2.alv = phi i32 [ %k2, %loop.alv.slow ], [ %k2.early, %loop.alv.fast ]
 ; CHECK:         %po2 = getelementptr float, ptr addrspace(1) %out, i32 %k2.alv
 ; CHECK:         atomicrmw volatile fadd ptr addrspace(1) %po2, float %v2.alv
+; CHECKS64-LABEL: @scatter3(
+; CHECKS64-COUNT-6: %alv.disjoint{{[0-9]*}} = icmp uge i64 %{{.*}}, 7
+; CHECKS64-NOT:     icmp uge
+; CHECKS64:         br i1 %{{.*}}, label %loop.alv.fast, label %loop.alv.slow
 ; OFF-LABEL: @scatter3(
 ; OFF-NOT:     alv
 define agx_kernel void @scatter3(ptr addrspace(1) %out, ptr addrspace(1) %idx, ptr addrspace(1) %src, i32 %s, i32 %n) {
@@ -167,12 +176,12 @@ exit:
 ; atomic, [8, 12) against the second.
 ; CHECK:         %k1.early = load i32
 ; CHECK:         %k2.early = load i32
-; CHECK:         %alv.disjoint{{[0-9]*}} = icmp uge i64 %{{.*}}, 11
-; CHECK:         %alv.disjoint{{[0-9]*}} = icmp uge i64 %{{.*}}, 7
+; CHECK:         %alv.disjoint{{[0-9]*}} = icmp uge i32 %{{.*}}, 11
+; CHECK:         %alv.disjoint{{[0-9]*}} = icmp uge i32 %{{.*}}, 7
 ; CHECK-NOT:     icmp uge
 ; CHECK:         br i1
 ; RANGES0-LABEL: @consecutive(
-; RANGES0-COUNT-3: icmp uge i64 %{{.*}}, 7
+; RANGES0-COUNT-3: icmp uge i32 %{{.*}}, 7
 ; RANGES0-NOT:     icmp uge
 ; RANGES0:         br i1
 define agx_kernel void @consecutive(ptr addrspace(1) %out, ptr addrspace(1) %idx, i32 %n) {
