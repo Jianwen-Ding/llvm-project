@@ -112,6 +112,16 @@ static cl::opt<bool> CompareOnEqual(
              "keys where the hardware sees the operands equal, its own result "
              "otherwise (not where both have a zero exponent)"));
 
+static cl::opt<bool> CarryCompareKeys(
+    "agx-ieee-compare-key-selects", cl::init(true), cl::Hidden,
+    cl::desc("IEEE comparisons: the integer key of a select whose arms' keys "
+             "earlier comparisons of the block built, as a select of those "
+             "keys"));
+
+/// The integer key (denormalOrder) built for a comparison operand, per
+/// function.
+static thread_local DenseMap<const Value *, Instruction *> CompareKeyOf;
+
 /// Builds the integer implementations at the builder's insertion point.
 static cl::opt<bool> ClassKey(
     "agx-ieee-class-key", cl::init(true), cl::Hidden,
@@ -120,6 +130,7 @@ static cl::opt<bool> ClassKey(
 
 class SoftFloat {
   IRBuilderBase &B;
+  const Instruction *CmpI = nullptr; // (the comparison being lowered)
   Type *I1, *I32, *I64, *F32;
 
 public:
@@ -832,6 +843,40 @@ public:
     }
   }
 
+  /// A key built for V earlier in the block of the insertion point, before
+  /// Before, or null.
+  static Value *earlierKey(const Value *V, const Instruction *Before) {
+    auto It = CompareKeyOf.find(V);
+    if (It == CompareKeyOf.end())
+      return nullptr;
+    Instruction *K = It->second;
+    if (K->getParent() != Before->getParent() || !K->comesBefore(Before))
+      return nullptr;
+    return K;
+  }
+
+  /// denormalOrder(XB) for the comparison operand X of Cmp, remembered; for a
+  /// select of the block whose arms' keys are there already, the select of
+  /// those keys (key(select c, a, b) = select c, key(a), key(b)).
+  Value *orderKey(Value *X, Value *XB, const Instruction *Cmp) {
+    Value *K = nullptr;
+    auto *S = dyn_cast<SelectInst>(X);
+    if (CarryCompareKeys && Cmp && S && S->getParent() == Cmp->getParent() &&
+        !S->getCondition()->getType()->isVectorTy()) {
+      Value *KT = earlierKey(S->getTrueValue(), Cmp);
+      Value *KF = earlierKey(S->getFalseValue(), Cmp);
+      if (KT && KF)
+        K = B.CreateSelect(S->getCondition(), KT, KF);
+    }
+    if (!K)
+      K = denormalOrder(XB);
+    if (Cmp)
+      if (auto *KI = dyn_cast<Instruction>(K))
+        CompareKeyOf[X] = KI;
+    return K;
+  }
+  Value *orderKey(Value *X, Value *XB) { return orderKey(X, XB, CmpI); }
+
   /// fcmp that orders denormals.
   Value *compare(CmpInst::Predicate P, Value *X, Value *Y, Value *HW) {
     if (match(Y, PatternMatch::m_AnyZeroFP()))
@@ -841,12 +886,13 @@ public:
       if (Value *R = compareZero(CmpInst::getSwappedPredicate(P), Y))
         return R;
     Value *XB = bits(X), *YB = bits(Y);
+    CmpI = dyn_cast<FCmpInst>(HW);
     // The hardware's comparison is right unless it sees the operands equal
     // (both flushed to zero, or equal): then the integer keys (an order of
     // all non-NaN values) decide; a NaN operand is never seen equal.
     Value *Both = CompareOnEqual ? B.CreateFCmpOEQ(X, Y)
                                  : B.CreateAnd(expZero(XB), expZero(YB));
-    Value *VX = denormalOrder(XB), *VY = denormalOrder(YB);
+    Value *VX = orderKey(X, XB), *VY = orderKey(Y, YB);
     Value *Int;
     switch (P) {
     case CmpInst::FCMP_OEQ:
@@ -1252,6 +1298,7 @@ static thread_local DenseMap<const Instruction *, unsigned> OperandNotDenormal;
 
 static void recordOperandRanges(ArrayRef<Instruction *> Ops) {
   OperandNotDenormal.clear();
+  CompareKeyOf.clear();
   if (!OperandRanges)
     return;
   for (Instruction *I : Ops) {
