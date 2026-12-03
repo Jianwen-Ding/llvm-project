@@ -2210,6 +2210,13 @@ static cl::opt<bool> FreezeTruthLogic(
              "into its operands"),
     cl::init(true), cl::Hidden);
 
+static cl::opt<unsigned> FreezeTruthChainLinks(
+    "agx-freeze-truth-chain-links", cl::init(12),
+    cl::desc("with -agx-freeze-truth-logic, most links of a chain of truth "
+             "values that each also use the previous one (select c, (select "
+             "d, true, p), p) under a frozen one pushed into"),
+    cl::Hidden);
+
 static cl::opt<bool> HalfCompares(
     "agx-half-compares", cl::init(true), cl::Hidden,
     cl::desc("a select between two registers on a comparison of values with "
@@ -2872,7 +2879,11 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     // `select c, true, d` -> `or c, freeze d` leaves a frozen and of two
     // compares, whose known bits (0 or 1) are lost. Each operand is frozen
     // here, without replacing its other uses; the compares then take the
-    // freezes into their own operands.
+    // freezes into their own operands. Not over a long chain of selects that
+    // each fall back to the previous one (select c, (select d, true, p), p),
+    // where one operand also feeds another: each link then gets a frozen
+    // copy beside the original, which the generic combine keeps re-freezing
+    // (nbody with 16 IEEE group live-ins: 0.4 s -> 280 s).
     SDValue V = N->getOperand(0);
     if (!FreezeTruthLogic || V.getValueType() != MVT::i1 || !V.hasOneUse())
       return SDValue();
@@ -2881,6 +2892,23 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
         Opc != ISD::SELECT)
       return SDValue();
     SelectionDAG &DAG = DCI.DAG;
+    // (the number of links of such a chain under V, up to the limit)
+    auto ChainLinks = [](SDValue X) {
+      unsigned N = 0;
+      for (; N <= FreezeTruthChainLinks; ++N) {
+        SDValue Next;
+        for (SDValue Op : X->op_values())
+          for (SDValue Other : X->op_values())
+            if (Other != Op && llvm::is_contained(Other->op_values(), Op))
+              Next = Op;
+        if (!Next || Next.getValueType() != MVT::i1)
+          break;
+        X = Next;
+      }
+      return N;
+    };
+    if (ChainLinks(V) > FreezeTruthChainLinks)
+      return SDValue();
     SmallVector<SDValue, 3> Ops;
     for (SDValue Op : V->op_values())
       Ops.push_back(DAG.getFreeze(Op));

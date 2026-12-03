@@ -2377,7 +2377,7 @@ static cl::opt<bool> GroupTrailing(
              "run's results as never denormal"));
 
 static cl::opt<unsigned> IEEEGroupLiveIns(
-    "agx-ieee-group-live-ins", cl::init(8), cl::Hidden,
+    "agx-ieee-group-live-ins", cl::init(16), cl::Hidden,
     cl::desc("Most operands of a run of IEEE binary32 operations checked "
              "together that would otherwise die inside it (the exact path "
              "keeps them live to its end)"));
