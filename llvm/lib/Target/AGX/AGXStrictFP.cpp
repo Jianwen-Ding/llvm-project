@@ -37,6 +37,7 @@
 #include "AGXSoftF64.h"
 #include "AGXSubtarget.h"
 #include "llvm/Analysis/ConstantFolding.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/SimplifyQuery.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
@@ -1296,6 +1297,64 @@ static cl::opt<bool> OperandRanges(
 /// one of the same value, so the bits stay right for its users.
 static thread_local DenseMap<const Instruction *, unsigned> OperandNotDenormal;
 
+static cl::opt<bool> InvariantAddLimit(
+    "agx-ieee-invariant-add-limit", cl::init(true), cl::Hidden,
+    cl::desc("IEEE additions with a loop-invariant operand y: the test "
+             "|x| < 2^-101 and |y| < 2^-101 as |x| < (|y| < 2^-101 ? 2^-101 "
+             ": 0), the limit selected once before the loop"));
+
+/// For an addition or subtraction with one operand defined outside a loop
+/// containing it (and the other not): that operand's index and where its
+/// limit is computed (the terminator of the preheader of the outermost such
+/// loop), from the IR before any lowering. The operand dominates the loop's
+/// header, so it, or the join that replaces it once lowered, dominates the
+/// preheader's end.
+static thread_local DenseMap<const Instruction *, std::pair<unsigned, Instruction *>>
+    InvariantAddOperand;
+/// The limits made so far: (operand, insertion point) -> limit.
+static thread_local DenseMap<std::pair<Value *, Instruction *>, Value *> AddLimitOf;
+
+static void recordInvariantAddOperands(Function &F, ArrayRef<Instruction *> Ops) {
+  InvariantAddOperand.clear();
+  AddLimitOf.clear();
+  if (!InvariantAddLimit)
+    return;
+  DominatorTree DT(F);
+  LoopInfo LI(DT);
+  if (LI.empty())
+    return;
+  for (Instruction *I : Ops) {
+    if (I->getOpcode() != Instruction::FAdd && I->getOpcode() != Instruction::FSub)
+      continue;
+    Loop *L = LI.getLoopFor(I->getParent());
+    if (!L)
+      continue;
+    // the outermost loop containing I but not operand V's definition
+    auto OuterLoop = [&](Value *V) -> Loop * {
+      if (isa<Constant>(V))
+        return nullptr;
+      auto *VI = dyn_cast<Instruction>(V);
+      if (!VI && !isa<Argument>(V))
+        return nullptr;
+      Loop *Out = nullptr;
+      for (Loop *M = L; M; M = M->getParentLoop()) {
+        if (VI && M->contains(VI->getParent()))
+          break;
+        Out = M;
+      }
+      return Out;
+    };
+    Loop *L0 = OuterLoop(I->getOperand(0)), *L1 = OuterLoop(I->getOperand(1));
+    if (!L0 == !L1)
+      continue;
+    unsigned K = L0 ? 0 : 1;
+    BasicBlock *PH = (L0 ? L0 : L1)->getLoopPreheader();
+    if (!PH)
+      continue;
+    InvariantAddOperand[I] = {K, PH->getTerminator()};
+  }
+}
+
 static void recordOperandRanges(ArrayRef<Instruction *> Ops) {
   OperandNotDenormal.clear();
   CompareKeyOf.clear();
@@ -1629,6 +1688,26 @@ static bool lowerIEEE(Instruction &I) {
             return B.CreateFCmpOLT(
                 B.CreateUnaryIntrinsic(Intrinsic::fabs, V), Limit);
           };
+          // (a loop-invariant operand: its limit, selected before the loop,
+          // and one comparison of the other operand in the loop)
+          if (auto It = InvariantAddOperand.find(&I);
+              It != InvariantAddOperand.end()) {
+            Value *Inv = I.getOperand(It->second.first);
+            Value *Var = I.getOperand(1 - It->second.first);
+            Value *&Lim = AddLimitOf[{Inv, It->second.second}];
+            if (!Lim) {
+              IRBuilder<> PB(It->second.second);
+              Lim = PB.CreateSelect(
+                  PB.CreateFCmpOLT(PB.CreateUnaryIntrinsic(Intrinsic::fabs, Inv),
+                                   Limit),
+                  Limit, ConstantFP::get(Limit->getType(), 0.0));
+            }
+            Value *T = B.CreateFCmpOLT(
+                B.CreateUnaryIntrinsic(Intrinsic::fabs, Var), Lim);
+            if (Value *P = chainPrev())
+              return B.CreateSelect(T, B.getTrue(), P);
+            return T;
+          }
           if (Value *P = chainPrev())
             return B.CreateSelect(Small(X),
                                   B.CreateSelect(Small(Y), B.getTrue(), P), P);
@@ -2839,6 +2918,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
     Changed |= groupLoadTests(F, Worklist);
 
   recordOperandRanges(Worklist);
+  recordInvariantAddOperands(F, Worklist);
   // NaN canonicalization first: the IEEE lowering then replaces the
   // canonicalized value.
   if (CanonicalNaN) {
@@ -2896,6 +2976,8 @@ bool AGXStrictFP::runOnFunction(Function &F) {
   GroupFast.clear();
   OperandNotDenormal.clear();
   GroupFlagOf.clear();
+  InvariantAddOperand.clear();
+  AddLimitOf.clear();
   JoinOf.clear();
   RunJoins.clear();
   return Changed;
