@@ -1303,7 +1303,13 @@ static cl::opt<bool> InvariantAddLimit(
              "|x| < 2^-101 and |y| < 2^-101 as |x| < (|y| < 2^-101 ? 2^-101 "
              ": 0), the limit selected once before the loop"));
 
-/// For an addition or subtraction with one operand defined outside a loop
+static cl::opt<bool> InvariantMulLimit(
+    "agx-ieee-invariant-mul-limit", cl::init(true), cl::Hidden,
+    cl::desc("IEEE multiplications with a loop-invariant factor y: the test "
+             "|x y| <= 2^-125, x != 0 and y != 0 as |x y| <= (y == 0 ? -1 : "
+             "2^-125) and x != 0, the limit selected once before the loop"));
+
+/// For an addition, subtraction or multiplication with one operand defined outside a loop
 /// containing it (and the other not): that operand's index and where its
 /// limit is computed (the terminator of the preheader of the outermost such
 /// loop), from the IR before any lowering. The operand dominates the loop's
@@ -1313,10 +1319,12 @@ static thread_local DenseMap<const Instruction *, std::pair<unsigned, Instructio
     InvariantAddOperand;
 /// The limits made so far: (operand, insertion point) -> limit.
 static thread_local DenseMap<std::pair<Value *, Instruction *>, Value *> AddLimitOf;
+static thread_local DenseMap<std::pair<Value *, Instruction *>, Value *> MulLimitOf;
 
 static void recordInvariantAddOperands(Function &F, ArrayRef<Instruction *> Ops) {
   InvariantAddOperand.clear();
   AddLimitOf.clear();
+  MulLimitOf.clear();
   if (!InvariantAddLimit)
     return;
   DominatorTree DT(F);
@@ -1324,7 +1332,8 @@ static void recordInvariantAddOperands(Function &F, ArrayRef<Instruction *> Ops)
   if (LI.empty())
     return;
   for (Instruction *I : Ops) {
-    if (I->getOpcode() != Instruction::FAdd && I->getOpcode() != Instruction::FSub)
+    if (I->getOpcode() != Instruction::FAdd && I->getOpcode() != Instruction::FSub &&
+        !(I->getOpcode() == Instruction::FMul && InvariantMulLimit))
       continue;
     Loop *L = LI.getLoopFor(I->getParent());
     if (!L)
@@ -1729,6 +1738,34 @@ static bool lowerIEEE(Instruction &I) {
     lowerWithSlowPath(
         I,
         [&](SoftFloat &SF, IRBuilderBase &B) {
+          // (a loop-invariant factor y: y's zero test in the limit, selected
+          // before the loop; a NaN product with y = 0 then takes the exact
+          // path, which gives the same NaN)
+          if (auto It = InvariantAddOperand.find(&I);
+              It != InvariantAddOperand.end() && X != Y &&
+              !groupFlag(I, 0) && !groupFlag(I, 1)) {
+            unsigned K = It->second.first;
+            Value *Inv = I.getOperand(K);
+            Value *&Lim = MulLimitOf[{Inv, It->second.second}];
+            if (!Lim) {
+              IRBuilder<> PB(It->second.second);
+              Value *Z =
+                  operandNotDenormal(I, K)
+                      ? PB.CreateFCmpOEQ(Inv, ConstantFP::get(Inv->getType(), 0.0))
+                      : PB.CreateICmpEQ(
+                            PB.CreateAnd(PB.CreateBitCast(Inv, PB.getInt32Ty()),
+                                         PB.getInt32(0x7fffffff)),
+                            PB.getInt32(0));
+              Lim = PB.CreateSelect(Z, ConstantFP::get(Inv->getType(), -1.0),
+                                    SF.fconst(0x1p-125f));
+            }
+            Value *TinyL = B.CreateFCmpULE(
+                B.CreateUnaryIntrinsic(Intrinsic::fabs, &I), Lim);
+            Value *ZV = zeroTest(I, 1 - K, SF, B);
+            if (Value *P = chainPrev())
+              return chainTiny(B, TinyL, ZV, ZV, P);
+            return B.CreateAnd(TinyL, B.CreateNot(ZV));
+          }
           // A product at most 2^-125 (or NaN) of nonzero operands.
           Value *Tiny = B.CreateFCmpULE(
               B.CreateUnaryIntrinsic(Intrinsic::fabs, &I),
@@ -2978,6 +3015,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
   GroupFlagOf.clear();
   InvariantAddOperand.clear();
   AddLimitOf.clear();
+  MulLimitOf.clear();
   JoinOf.clear();
   RunJoins.clear();
   return Changed;
