@@ -202,6 +202,15 @@ public:
                       AGX::RegKind::UGPR16, AGX::RegKind::UGPR32}) &&
            hasOnlyMods(HintMods | FPMods);
   }
+  // A SIMD-group matrix fragment: SrcF, or a 64-bit pair (the two float
+  // elements simd_matrix_fmadd32 takes in each operand, as code generation
+  // writes them).
+  bool isSrcFPair() const {
+    if (isSrcF())
+      return true;
+    return Kind != Immediate && isRegKind({AGX::RegKind::GPR64}) &&
+           hasOnlyMods(HintMods | FPMods);
+  }
   bool isSrcF16() const {
     if (Kind == Immediate)
       return isFPImm();
