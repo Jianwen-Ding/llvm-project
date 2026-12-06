@@ -145,12 +145,55 @@ static bool mayDifferBetweenThreads(const Instruction &I) {
          N.starts_with("air.simd") || N.starts_with("air.atomic.");
 }
 
+/// Removes the second of two threadgroup barriers in a block with no memory
+/// access or call between them.
+static bool coalesceBarriers(Function &F) {
+  bool Changed = false;
+  for (BasicBlock &BB : F) {
+    Instruction *PrevBarrier = nullptr;
+    SmallVector<Instruction *, 8> ToErase;
+    for (Instruction &I : BB) {
+      if (isBarrierCall(&I)) {
+        if (PrevBarrier)
+          ToErase.push_back(&I);
+        else
+          PrevBarrier = &I;
+        continue;
+      }
+      if (isTGStore(&I) || isTGLoad(&I) || isa<CallInst>(I) ||
+          I.mayReadOrWriteMemory())
+        PrevBarrier = nullptr;
+    }
+    for (Instruction *I : ToErase) {
+      I->eraseFromParent();
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
+/// Whether the module says that it has every barrier its program needs
+/// (module flag air.explicit-barriers, nonzero): a producer whose source
+/// language makes synchronization explicit, such as PTX (bar.sync) or MLIR's
+/// gpu.barrier. The barriers inserted below would only slow such a program
+/// down, on the device and in every consumer that reads its AIR back.
+static bool hasExplicitBarriers(const Module &M) {
+  auto *Flag = mdconst::extract_or_null<ConstantInt>(
+      M.getModuleFlag("air.explicit-barriers"));
+  return Flag && !Flag->isZero();
+}
+
 static bool tgBarrierInsert(Module &M) {
   bool Changed = false;
+  const bool Explicit = hasExplicitBarriers(M);
 
   for (Function &F : M) {
     if (F.isDeclaration())
       continue;
+    if (Explicit) {
+      Changed |= coalesceBarriers(F);
+      continue;
+    }
 
     // Collect blocks with TG stores and loads.
     SmallPtrSet<BasicBlock *, 8> TGStoreBlocks, TGLoadBlocks;
@@ -396,26 +439,7 @@ static bool tgBarrierInsert(Module &M) {
       Changed = true;
     }
 
-    for (BasicBlock &BB : F) {
-      Instruction *PrevBarrier = nullptr;
-      SmallVector<Instruction *, 8> ToErase;
-      for (Instruction &I : BB) {
-        if (isBarrierCall(&I)) {
-          if (PrevBarrier)
-            ToErase.push_back(&I);
-          else
-            PrevBarrier = &I;
-          continue;
-        }
-        if (isTGStore(&I) || isTGLoad(&I) || isa<CallInst>(I) ||
-            I.mayReadOrWriteMemory())
-          PrevBarrier = nullptr;
-      }
-      for (Instruction *I : ToErase) {
-        I->eraseFromParent();
-        Changed = true;
-      }
-    }
+    Changed |= coalesceBarriers(F);
   }
 
   return Changed;

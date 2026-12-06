@@ -28,6 +28,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
+#include <map>
 #include "Utils/AGXBaseInfo.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
