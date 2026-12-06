@@ -154,6 +154,13 @@ rope 114%.
   uniform operand is checked once per loop instead of once per iteration.
 - [- 2026-12-02: no gain to take: gelu_f16 computes in f32 (h2f / f2h); its strict 2.0x is the correctly rounded tanh helper (table loads and branches, ZLUDA's helper library: Part 2); layernorm_f16 strict / fast is 1.02] 1.1.6 Use the same IEEE treatment for f16 runs as for f32 (gelu_f16 and
   layernorm_f16 in strict mode).
+- [ ] 1.1.8 (requested by part 2) canonical-nan: let nanPayloadUnobserved (AGXStrictFP.cpp) see through a bitcast to
+  an integer whose every use is payload-insensitive for NaNs: an icmp against a constant after shl / add / and
+  by constants that is the same for every NaN bit pattern (ConstantRange of [0x7F800001, 0x7FFFFFFF] and its
+  negative, through the ops), or a value that reaches only a select arm that such an icmp never picks for a NaN.
+  ZLUDA's f_sqrt_rn (sqrt.rn, rsqrt.approx) tests `(u << 1) - 1 <u 0xFFFFFF` on the bits and converts
+  `(u & 0x7FFFFF) << 1` only on that arm; today its operand gets one canonicalizing fcmpsel per call (nbody's
+  loop: about 1 of 35 strict instructions per rsqrt, 2026-12-06 measurement).
 - [x 6f6f5e062, gates pass] 1.1.7 Revisit the live-in budget of 8 per register class or per kernel.
   It helps sgemm, but costs attn_decode 4% in fast mode.
 
