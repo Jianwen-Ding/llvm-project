@@ -307,7 +307,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
 ### 2.4 Runtime and launcher
 - [ ] 2.4.1 Pick the threadgroup and cluster mapping from the kernel's GPR
   count: occupancy-aware launch.
-- [ ] 2.4.2 Specialize launch-time constants (block dimensions) for kernels
+- [-] 2.4.2 (measured and rejected: L16-E98, geomean +0.14% at best) Specialize launch-time constants (block dimensions) for kernels
   that read `ntid`, combined with uniform constants.
 - [ ] 2.4.3 Avoid argument copies through temporary allocations for
   by-reference structs (agx.rs launch path).
