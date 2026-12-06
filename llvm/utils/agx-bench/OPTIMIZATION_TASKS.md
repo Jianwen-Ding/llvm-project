@@ -281,15 +281,15 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   semantics allow, so the backend can fold them.
 - [x ZLUDA 4f16f30 + llvm 0bde2ed9b, gates pass; L16-E32; ld.const needs nothing: AGXAliasAnalysis already treats the constant address space as constant memory] 2.2.2 (2026-12-01: emit_ld in ptx/src/pass/llvm/emit.rs ignores `non_coherent`; but none of the 28 bench kernels has ld.global.nc, since clang emits it only for `const __restrict__`, and 3 ptxconf tests do, so a bench kernel with `__restrict__` is needed to measure it) Lower `ld.global.nc` and `ld.const` as invariant loads with
   `!invariant.load` and `noalias` metadata.
-- [ ] 2.2.3 Emit `llvm.assume` for `ntid`/`nctaid` ranges, and use
+- [x 2026-12-06: nothing to do in the lowering: the backend's AGXSpecialRegisterRanges gives every special register read its range (1024 threads, .maxntid's bound through agx-max-threads-per-threadgroup) just before instruction selection, deliberately not earlier (L14-E1)] 2.2.3 Emit `llvm.assume` for `ntid`/`nctaid` ranges, and use
   `.reqntid`/`.maxntid` to pass range metadata on thread ids.
 - [ ] 2.2.4 Lower predicated instructions to selects, not branches, when they
   are cheap.
-- [ ] 2.2.5 Shuffles (`shfl.sync`): use a single native op wherever the mask
+- [x 2026-12-06: already native: shfl.sync.bfly/up/down with a full mask become simd_shuffle_xor / quad_shuffle_xor etc. (reduce_shfl, argmax)] 2.2.5 Shuffles (`shfl.sync`): use a single native op wherever the mask
   is full.
 - [ ] 2.2.6 Lower `cvt` rounding modes without calling helpers where the AIR
   intrinsic is exact.
-- [ ] 2.2.7 Vector `ld`/`st` (`.v2`/`.v4`): keep them as vector loads with
+- [x 2026-12-06: already so: emit.rs gives vector ld/st the vector's alignment (ptx_parser Type::layout), and they stay one xyzw device_load/store (swiglu)] 2.2.7 Vector `ld`/`st` (`.v2`/`.v4`): keep them as vector loads with
   alignment through to AIR.
 - [ ] 2.2.8 Remove the volatile/byte-loop accesses that remain outside
   texture and TMA.
