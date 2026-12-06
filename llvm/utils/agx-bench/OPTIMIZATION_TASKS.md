@@ -287,7 +287,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   are cheap.
 - [x 2026-12-06: already native: shfl.sync.bfly/up/down with a full mask become simd_shuffle_xor / quad_shuffle_xor etc. (reduce_shfl, argmax)] 2.2.5 Shuffles (`shfl.sync`): use a single native op wherever the mask
   is full.
-- [ ] 2.2.6 Lower `cvt` rounding modes without calling helpers where the AIR
+- [~ 2026-12-06: float -> 8/16-bit integers now on the fast path (ZLUDA 576da7a, L16-E139)] 2.2.6 Lower `cvt` rounding modes without calling helpers where the AIR
   intrinsic is exact.
 - [x 2026-12-06: already so: emit.rs gives vector ld/st the vector's alignment (ptx_parser Type::layout), and they stay one xyzw device_load/store (swiglu)] 2.2.7 Vector `ld`/`st` (`.v2`/`.v4`): keep them as vector loads with
   alignment through to AIR.
