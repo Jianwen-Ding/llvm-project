@@ -1542,6 +1542,30 @@ SDValue AGXTargetLowering::lowerVectorStore(SDValue Op,
                                  S->getMemoryVT(), S->getMemOperand());
 }
 
+/// The register class whose pressure a value of VT adds to, for the
+/// register-pressure aware DAG schedulers (-pre-RA-sched=list-ilp,
+/// list-hybrid): types without a register class of their own (i1, vectors,
+/// untyped register tuples) count in the GPR class of their size. Without one
+/// those schedulers dereferenced a null class.
+std::pair<const TargetRegisterClass *, uint8_t>
+AGXTargetLowering::findRepresentativeClass(const TargetRegisterInfo *TRI,
+                                           MVT VT) const {
+  auto [RC, Cost] = TargetLowering::findRepresentativeClass(TRI, VT);
+  // (register tuples: pairs at least)
+  if (!RC && VT == MVT::Untyped)
+    return {&AGX::GPR64RegClass, 1};
+  if (RC || !(VT.isScalarInteger() || VT.isFloatingPoint() ||
+              VT.isFixedLengthVector()) ||
+      VT.isScalableVector())
+    return {RC, Cost};
+  uint64_t Bits = VT.getSizeInBits().getFixedValue();
+  if (Bits <= 16)
+    return {&AGX::GPR16RegClass, 1};
+  if (Bits <= 32)
+    return {&AGX::GPR32RegClass, 1};
+  return {&AGX::GPR64RegClass, (uint8_t)std::min<uint64_t>(255, (Bits + 63) / 64)};
+}
+
 SDValue AGXTargetLowering::lowerGlobalAddress(SDValue Op,
                                               SelectionDAG &DAG) const {
   SDLoc DL(Op);

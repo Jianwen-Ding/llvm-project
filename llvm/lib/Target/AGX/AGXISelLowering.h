@@ -24,6 +24,9 @@ class AGXSubtarget;
 class AGXTargetLowering final : public TargetLowering {
   const AGXSubtarget &ST;
 
+  std::pair<const TargetRegisterClass *, uint8_t>
+  findRepresentativeClass(const TargetRegisterInfo *TRI,
+                          MVT VT) const override;
   SDValue lowerGlobalAddress(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerINTRINSIC_WO_CHAIN(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerINTRINSIC_VOID(SDValue Op, SelectionDAG &DAG) const;
