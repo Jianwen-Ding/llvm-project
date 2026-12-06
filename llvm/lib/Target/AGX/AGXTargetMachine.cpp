@@ -31,6 +31,7 @@
 #include "llvm/CodeGen/RegisterPressure.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/PatternMatch.h"
@@ -800,6 +801,45 @@ static cl::opt<unsigned> AGXStraightLineSRMaxInstructions(
     cl::desc("Straight-line strength reduction and n-ary reassociation only "
              "for functions of at most this many instructions (0: all)"));
 
+static cl::opt<unsigned> AGXStraightLineSRMaxMulDepth(
+    "agx-straight-line-sr-max-mul-depth", cl::init(64), cl::Hidden,
+    cl::desc("Straight-line strength reduction and n-ary reassociation only "
+             "for functions whose chains of integer arithmetic have at most "
+             "this many multiplications of two variables (0: all)"));
+
+/// The most multiplications of two variables on one chain of integer
+/// arithmetic in F (adds, subtracts, multiplies, shifts, extensions and
+/// truncations; a chain ends at a phi or any other instruction). Scalar
+/// evolution expands such a chain, x = x * a + b repeated n times, into a
+/// polynomial of degree n: straight-line strength reduction took 4-6 s on a
+/// 512-step one (14 KB of PTX) that compiles to about 520 instructions.
+static unsigned mulChainDepth(Function &F) {
+  DenseMap<const Instruction *, unsigned> Depth;
+  unsigned Max = 0;
+  for (BasicBlock *BB : ReversePostOrderTraversal<Function *>(&F))
+    for (Instruction &I : *BB) {
+      if (!I.getType()->isIntOrIntVectorTy())
+        continue;
+      unsigned Op = I.getOpcode();
+      if (Op != Instruction::Add && Op != Instruction::Sub &&
+          Op != Instruction::Mul && Op != Instruction::Shl &&
+          Op != Instruction::ZExt && Op != Instruction::SExt &&
+          Op != Instruction::Trunc)
+        continue;
+      unsigned D = 0;
+      for (Value *V : I.operands())
+        if (auto *OI = dyn_cast<Instruction>(V))
+          if (auto It = Depth.find(OI); It != Depth.end())
+            D = std::max(D, It->second);
+      if (Op == Instruction::Mul && !isa<Constant>(I.getOperand(0)) &&
+          !isa<Constant>(I.getOperand(1)))
+        ++D;
+      Depth[&I] = D;
+      Max = std::max(Max, D);
+    }
+  return Max;
+}
+
 static cl::opt<bool> AGXEarlySRRanges(
     "agx-early-sr-ranges", cl::init(true), cl::Hidden,
     cl::desc("Special register ranges during straight-line strength "
@@ -841,6 +881,9 @@ public:
     if (skipFunction(F) || (AGXStraightLineSRMaxInstructions &&
                             F.getInstructionCount() >
                                 AGXStraightLineSRMaxInstructions))
+      return false;
+    if (AGXStraightLineSRMaxMulDepth &&
+        mulChainDepth(F) > AGXStraightLineSRMaxMulDepth)
       return false;
     PassBuilder PB(F.getContext(), TM);
     LoopAnalysisManager LAM;
