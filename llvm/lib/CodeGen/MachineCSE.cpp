@@ -15,6 +15,7 @@
 #include "llvm/CodeGen/MachineCSE.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/ScopedHashTable.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -100,6 +101,19 @@ private:
   ScopedHTType VNT;
   SmallVector<MachineInstr *, 64> Exps;
   unsigned CurrVN = 0;
+  /// Whether a virtual register is used by a PHI, for isProfitableToCSE's
+  /// heuristic #3. Only replaceRegWith changes the operands of PHIs here (the
+  /// pass erases no PHI and adds none), so an entry stays exact by taking the
+  /// replaced register's PHI uses.
+  DenseMap<Register, bool> PHIUses;
+  /// Virtual registers whose kill flags may be wrong, cleared once at the end
+  /// (each clear walks every use: once per CSE made a register that many
+  /// CSEs reuse quadratic). Nothing here reads a virtual register's kill
+  /// flags in between.
+  SmallSetVector<Register, 32> ClearKillFlags;
+
+  bool hasPHIUse(Register Reg);
+  bool isUsedInBlock(Register Reg, const MachineBasicBlock *MBB) const;
 
   bool PerformTrivialCopyPropagation(MachineInstr *MI, MachineBasicBlock *MBB);
   bool isPhysDefTriviallyDead(MCRegister Reg,
@@ -202,7 +216,7 @@ bool MachineCSEImpl::PerformTrivialCopyPropagation(MachineInstr *MI,
 
     // Propagate SrcReg of copies to MI.
     MO.setReg(SrcReg);
-    MRI->clearKillFlags(SrcReg);
+    ClearKillFlags.insert(SrcReg);
     // Coalesce single use copies.
     if (OnlyOneUse) {
       // If (and only if) we've eliminated all uses of the copy, also
@@ -432,6 +446,39 @@ bool MachineCSEImpl::isCSECandidate(MachineInstr *MI) {
 /// isProfitableToCSE - Return true if it's profitable to eliminate MI with a
 /// common expression that defines Reg. CSBB is basic block where CSReg is
 /// defined.
+bool MachineCSEImpl::hasPHIUse(Register Reg) {
+  auto It = PHIUses.find(Reg);
+  if (It != PHIUses.end())
+    return It->second;
+  bool HasPHI = any_of(MRI->use_nodbg_instructions(Reg),
+                       [](const MachineInstr &UseMI) { return UseMI.isPHI(); });
+  PHIUses[Reg] = HasPHI;
+  return HasPHI;
+}
+
+/// Whether an instruction of MBB uses Reg (not in a debug operand). Reg's uses
+/// and MBB's instructions are walked in step, so that a register of many uses
+/// (a constant) costs at most the block's size and a large block at most the
+/// register's uses.
+bool MachineCSEImpl::isUsedInBlock(Register Reg,
+                                   const MachineBasicBlock *MBB) const {
+  auto UI = MRI->use_instr_nodbg_begin(Reg), UE = MRI->use_instr_nodbg_end();
+  auto II = MBB->instr_begin(), IE = MBB->instr_end();
+  for (;;) {
+    if (UI == UE)
+      return false;
+    if (UI->getParent() == MBB)
+      return true;
+    ++UI;
+    if (II == IE)
+      return false;
+    for (const MachineOperand &MO : II->operands())
+      if (MO.isReg() && MO.isUse() && !MO.isDebug() && MO.getReg() == Reg)
+        return true;
+    ++II;
+  }
+}
+
 bool MachineCSEImpl::isProfitableToCSE(Register CSReg, Register Reg,
                                        MachineBasicBlock *CSBB,
                                        MachineInstr *MI) {
@@ -445,10 +492,9 @@ bool MachineCSEImpl::isProfitableToCSE(Register CSReg, Register Reg,
   bool MayIncreasePressure = true;
   if (CSReg.isVirtual() && Reg.isVirtual()) {
     MayIncreasePressure = false;
-    SmallPtrSet<MachineInstr*, 8> CSUses;
     int NumOfUses = 0;
-    for (MachineInstr &MI : MRI->use_nodbg_instructions(CSReg)) {
-      CSUses.insert(&MI);
+    for ([[maybe_unused]] MachineInstr &MI :
+         MRI->use_nodbg_instructions(CSReg)) {
       // Too costly to compute if NumOfUses is very large. Conservatively assume
       // MayIncreasePressure to avoid spending too much time here.
       if (++NumOfUses > CSUsesThreshold) {
@@ -456,9 +502,14 @@ bool MachineCSEImpl::isProfitableToCSE(Register CSReg, Register Reg,
         break;
       }
     }
+    // Every user of Reg must also use CSReg. Reg's users are few: test their
+    // operands rather than collect CSReg's users.
     if (!MayIncreasePressure)
       for (MachineInstr &MI : MRI->use_nodbg_instructions(Reg)) {
-        if (!CSUses.count(&MI)) {
+        if (none_of(MI.operands(), [&](const MachineOperand &MO) {
+              return MO.isReg() && MO.isUse() && !MO.isDebug() &&
+                     MO.getReg() == CSReg;
+            })) {
           MayIncreasePressure = true;
           break;
         }
@@ -499,14 +550,10 @@ bool MachineCSEImpl::isProfitableToCSE(Register CSReg, Register Reg,
 
   // Heuristics #3: If the common subexpression is used by PHIs, do not reuse
   // it unless the defined value is already used in the BB of the new use.
-  bool HasPHI = false;
-  for (MachineInstr &UseMI : MRI->use_nodbg_instructions(CSReg)) {
-    HasPHI |= UseMI.isPHI();
-    if (UseMI.getParent() == MI->getParent())
-      return true;
-  }
-
-  return !HasPHI;
+  // (Without a PHI use the answer is true either way: no walk.)
+  if (!hasPHIUse(CSReg))
+    return true;
+  return isUsedInBlock(CSReg, MI->getParent());
 }
 
 void MachineCSEImpl::EnterScope(MachineBasicBlock *MBB) {
@@ -675,9 +722,16 @@ bool MachineCSEImpl::ProcessBlockCSE(MachineBasicBlock *MBB) {
         MachineInstr *Def = MRI->getUniqueVRegDef(NewReg);
         assert(Def != nullptr && "CSEd register has no unique definition?");
         Def->clearRegisterDeads(NewReg);
+        // NewReg takes OldReg's PHI uses (OldReg is gone).
+        auto PHIIt = PHIUses.find(NewReg);
+        if (PHIIt != PHIUses.end() && !PHIIt->second)
+          PHIIt->second = any_of(
+              MRI->use_nodbg_instructions(OldReg),
+              [](const MachineInstr &UseMI) { return UseMI.isPHI(); });
+        PHIUses.erase(OldReg);
         // Replace with NewReg and clear kill flags which may be wrong now.
         MRI->replaceRegWith(OldReg, NewReg);
-        MRI->clearKillFlags(NewReg);
+        ClearKillFlags.insert(NewReg);
       }
 
       // Go through implicit defs of CSMI and MI, if a def is not dead at MI,
@@ -932,6 +986,8 @@ void MachineCSEImpl::releaseMemory() {
   ScopeMap.clear();
   PREMap.clear();
   Exps.clear();
+  PHIUses.clear();
+  ClearKillFlags.clear();
 }
 
 bool MachineCSEImpl::run(MachineFunction &MF) {
@@ -942,6 +998,8 @@ bool MachineCSEImpl::run(MachineFunction &MF) {
   bool ChangedPRE, ChangedCSE;
   ChangedPRE = PerformSimplePRE(DT);
   ChangedCSE = PerformCSE(DT->getRootNode());
+  for (Register Reg : ClearKillFlags)
+    MRI->clearKillFlags(Reg);
   releaseMemory();
   return ChangedPRE || ChangedCSE;
 }

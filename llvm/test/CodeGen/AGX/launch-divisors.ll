@@ -1,4 +1,4 @@
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s | FileCheck %s --check-prefix=RCP
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs -agx-pow2-divisor-versions=0 < %s | FileCheck %s --check-prefix=RCP
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs -agx-launch-divisors < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-launch-divisors -filetype=obj < %s | llvm-readelf -x .agx.kernels - | FileCheck %s --check-prefix=SECTION
 

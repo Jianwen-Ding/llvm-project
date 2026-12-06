@@ -224,6 +224,13 @@ public:
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 };
 
+/// AGXAliasVersioning's loops, in opt before the loop unroller.
+class AGXAliasVersioningLoopsPass
+    : public OptionalPassInfoMixin<AGXAliasVersioningLoopsPass> {
+public:
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+};
+
 /// The exps below a maximum another loop takes of the same loads
 /// (AGXCodeGenPrepare's expBelowLoopMax) marked !agx.exp.below.max, in opt
 /// before the loop unroller, whose copies keep the mark (L15-E731).
