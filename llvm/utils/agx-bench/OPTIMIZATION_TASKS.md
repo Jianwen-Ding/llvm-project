@@ -61,7 +61,7 @@ Expected results:
 |---|---|
 | ptxconf, strict | PASS 595 of 597. The only failures are `sm1x-ftz` and `sm1x-mad`, both deprecated. |
 | ptxconf, fast | PASS 584, APPROX 5, APPROX? 7, FAIL 1 (`sm1x-mad`) |
-| blas | 184/184 |
+| blas | 190/190 |
 | driver | 497/497 |
 | sticky | PASS |
 | device | PASS |
