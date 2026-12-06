@@ -616,8 +616,8 @@ def Kind.Name#_#Op.Name#_g13
 // The operands are register pairs (fp32: r0_r1, fp16: r0l_r0h), encoded as
 // their first register; the emitter's paired forms.
 class G13SimdMatrixFMadd<string mn, bit wide>
-    : G13ALU<mn, (outs AGXDst:$dst),
-             (ins AGXSrcF:$src0, AGXSrcF:$src1, AGXSrcF:$src2),
+    : G13ALU<mn, (outs AGXDstPair:$dst),
+             (ins AGXSrcFPair:$src0, AGXSrcFPair:$src1, AGXSrcFPair:$src2),
              "$dst, $src0, $src1, $src2", 8> {
   bits<10> dst;
   bits<14> src0;
