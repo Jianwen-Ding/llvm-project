@@ -324,9 +324,9 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   and keep the best tiles in a table.
 - [ ] 2.5.2 GEMV: use the q8/q4 matvec techniques (the vectorised
   loads of 1.2.3) in BLAS gemv kernels.
-- [ ] 2.5.3 Batched GEMM: run batches in one launch instead of one launch per
+- [x 2026-12-07: pointer-array batches are one launch (aligned on the SIMD-group matrix kernel, small on the register-tiled one); evenly spaced pointer arrays take the strided paths (L16-E153, E155); trsmBatched likewise (E154)] 2.5.3 Batched GEMM: run batches in one launch instead of one launch per
   batch.
-- [ ] 2.5.4 Reductions (asum, nrm2, dot): reduce within the SIMD group first,
+- [x 2026-12-07: already one launch each (ssum / samax1); 1M f32: sdot 28.3 us (8 MB read), snrm2 / sasum 15.9, isamax 17.1, the same bandwidth as saxpy (27.6)] 2.5.4 Reductions (asum, nrm2, dot): reduce within the SIMD group first,
   then use one atomic or a second pass.
 
 ---
