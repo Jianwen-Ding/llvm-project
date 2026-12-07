@@ -280,7 +280,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   meet the 4 ulp tolerance. Audit each fast helper against its tolerance.
 - [ ] 2.1.5 `ff_add`: do f16/bf16 adds in f32 where a double-rounding argument
   proves the result is exact. Strict mode must stay bit-exact.
-- [ ] 2.1.6 Integer division helpers (div/rem s32/u32/s64/u64): use fewer
+- [x 2026-12-07: no helpers left: emit.rs emit_defined_int_div emits LLVM udiv/sdiv/urem/srem with the zero / -1 guards as selects on the divisor alone, so a constant divisor folds to a multiply-high and a loop-invariant one keeps its reciprocal out of the loop; uniform (non-constant) divisors are the backend's] 2.1.6 Integer division helpers (div/rem s32/u32/s64/u64): use fewer
   instructions for constant and uniform divisors.
 
 ### 2.2 PTX -> AIR lowering quality (air_lower.cpp)
@@ -316,7 +316,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   count: occupancy-aware launch.
 - [-] 2.4.2 (measured and rejected: L16-E98, geomean +0.14% at best) Specialize launch-time constants (block dimensions) for kernels
   that read `ntid`, combined with uniform constants.
-- [ ] 2.4.3 Avoid argument copies through temporary allocations for
+- [-] 2.4.3 (2026-12-07: not measurable here: on the simulator the temporaries (agx.rs launch: by-reference args copied into a 16-byte allocation) cost host time only, not device time; on hardware the Metal path would bind them with setBytes, which needs the machine) Avoid argument copies through temporary allocations for
   by-reference structs (agx.rs launch path).
 
 ### 2.5 BLAS
