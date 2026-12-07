@@ -308,7 +308,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   at compile time when the descriptor is uniform and known.
 - [x ZLUDA 'agx: an opt-in cache of compiled objects (ZLUDA_AGX_CACHE)'] 2.3.3 Cache compiled metallib/AGX objects on disk, keyed by PTX hash and
   flags, for driver launch latency.
-- [ ] 2.3.4 Run `ptx2metallib` and `llvm-air2agx` on several modules in
+- [~ 2026-12-07: the llvm-air2agx half is already so: compile_ptx emits one AIR module per kernel (zluda_air_lower's kernels[i].air) and llvm-air2agx runs one job per AIR module x processor in parallel (-j, default one per core); left: zluda_air_lower itself clones and optimizes the kernels one after another in one LLVMContext] 2.3.4 Run `ptx2metallib` and `llvm-air2agx` on several modules in
   parallel when a module has many kernels.
 
 ### 2.4 Runtime and launcher
