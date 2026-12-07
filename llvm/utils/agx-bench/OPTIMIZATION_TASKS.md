@@ -302,9 +302,9 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   texture and TMA.
 
 ### 2.3 Code size and compile time
-- [ ] 2.3.1 wgmma/wmma: store the fixed-point dot products in a shared loop
+- [~ 2026-12-07: mma.sync compiles small today: m16n8k16 f32.f16 lowering 0.04 s + llvm-air2agx 0.12 s, a 9.3 KB object; m16n8k32 s8 0.02 + 0.02 s, 1.9 KB; the per-call-site copies matter only for the wgmma shapes, which no test or bench kernel here exercises] 2.3.1 wgmma/wmma: store the fixed-point dot products in a shared loop
   helper instead of copying them per call site (keep them bit-exact).
-- [ ] 2.3.2 tex-mip strict (7.4 MB of IR): split the sampler by filter mode
+- [-] 2.3.2 (2026-12-07: not measurable here: the AGX simulator backend does not support textures (agx.rs: texture_heap_half), so only the Metal path, which needs the machine, compiles the sampler) tex-mip strict (7.4 MB of IR): split the sampler by filter mode
   at compile time when the descriptor is uniform and known.
 - [x ZLUDA 'agx: an opt-in cache of compiled objects (ZLUDA_AGX_CACHE)'] 2.3.3 Cache compiled metallib/AGX objects on disk, keyed by PTX hash and
   flags, for driver launch latency.
