@@ -276,7 +276,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   same, also checked exhaustively.
 - [ ] 2.1.3 Precise `expf` as used by attn_decode and softmax: shorten the
   range reduction while keeping it bit-exact.
-- [ ] 2.1.4 Fast mode: use the hardware's transcendental units wherever they
+- [~ 2026-12-07: air_lower.cpp fastFPHelpers already swaps the strict helpers for the air.fast_* units (exp2, log2, sin, cos, rsqrt, rcp ...; sincos pairs split back), tanh as a ~2 ulp polynomial / exp2 form, 16-bit lanes through f32, and the textures' float sampler; left: an ulp audit of each against the 4 ulp tolerance on hardware units, whose exact error the simulator does not model] 2.1.4 Fast mode: use the hardware's transcendental units wherever they
   meet the 4 ulp tolerance. Audit each fast helper against its tolerance.
 - [~ 2026-12-07: the f16 / bf16 add / sub / mul / fma instructions already take f32 fast paths (L16-E96); ff_add (memory.inc) is only the element op of the bulk-copy reductions (red_elem: cp.reduce.async.bulk, tensor maps), a rare path, still through f64] 2.1.5 `ff_add`: do f16/bf16 adds in f32 where a double-rounding argument
   proves the result is exact. Strict mode must stay bit-exact.
