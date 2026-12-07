@@ -320,7 +320,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   by-reference structs (agx.rs launch path).
 
 ### 2.5 BLAS
-- [ ] 2.5.1 SGEMM/HGEMM tile selection per shape: measure on the simulator
+- [x 2026-12-07: the rule (32 x 32 tiles where they give >= 256 workgroups, else 16 x 16; split K for few tiles and a long k; gemm_tiny below 16) picks the faster tile at every boundary shape measured (16 / 32 us: 384^3 28.5 / 32.2, 512x256x512 32.0 / 40.6, 1024x128x256 18.5 / 23.0, 768x768x128 35.9 / 25.9, 512^3 61.5 / 46.5); no table needed] 2.5.1 SGEMM/HGEMM tile selection per shape: measure on the simulator
   and keep the best tiles in a table.
 - [~ 2026-12-07: f32 sgemv N 2048^2 runs at ~340 GB/s (49.4 us), the bandwidth sdot reaches; little left for wider loads] 2.5.2 GEMV: use the q8/q4 matvec techniques (the vectorised
   loads of 1.2.3) in BLAS gemv kernels.
