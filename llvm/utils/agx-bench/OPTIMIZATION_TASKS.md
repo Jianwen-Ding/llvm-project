@@ -298,7 +298,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   intrinsic is exact.
 - [x 2026-12-06: already so: emit.rs gives vector ld/st the vector's alignment (ptx_parser Type::layout), and they stay one xyzw device_load/store (swiglu)] 2.2.7 Vector `ld`/`st` (`.v2`/`.v4`): keep them as vector loads with
   alignment through to AIR.
-- [ ] 2.2.8 Remove the volatile/byte-loop accesses that remain outside
+- [x 2026-12-07: none left outside texture / TMA: emit.rs keeps volatile only for ld/st.volatile (PTX semantics) and the stack-overflow flag; memory.inc's are the mbarrier emulation's spin waits (must be volatile) and the TMA / bulk-tensor byte copies (tma_load_impl, cp.reduce.async.bulk.tensor, tensormap.*)] 2.2.8 Remove the volatile/byte-loop accesses that remain outside
   texture and TMA.
 
 ### 2.3 Code size and compile time
@@ -312,7 +312,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   parallel when a module has many kernels.
 
 ### 2.4 Runtime and launcher
-- [ ] 2.4.1 Pick the threadgroup and cluster mapping from the kernel's GPR
+- [-] 2.4.1 (2026-12-07: nothing to pick for CUDA launches: the program fixes the block dimensions; agx.rs's num_registers (clamped 128..256) only sizes the functional model's register file, the timing model takes occupancy from the record's GPR count) Pick the threadgroup and cluster mapping from the kernel's GPR
   count: occupancy-aware launch.
 - [-] 2.4.2 (measured and rejected: L16-E98, geomean +0.14% at best) Specialize launch-time constants (block dimensions) for kernels
   that read `ntid`, combined with uniform constants.
