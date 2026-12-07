@@ -278,13 +278,13 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   range reduction while keeping it bit-exact.
 - [ ] 2.1.4 Fast mode: use the hardware's transcendental units wherever they
   meet the 4 ulp tolerance. Audit each fast helper against its tolerance.
-- [ ] 2.1.5 `ff_add`: do f16/bf16 adds in f32 where a double-rounding argument
+- [~ 2026-12-07: the f16 / bf16 add / sub / mul / fma instructions already take f32 fast paths (L16-E96); ff_add (memory.inc) is only the element op of the bulk-copy reductions (red_elem: cp.reduce.async.bulk, tensor maps), a rare path, still through f64] 2.1.5 `ff_add`: do f16/bf16 adds in f32 where a double-rounding argument
   proves the result is exact. Strict mode must stay bit-exact.
 - [x 2026-12-07: no helpers left: emit.rs emit_defined_int_div emits LLVM udiv/sdiv/urem/srem with the zero / -1 guards as selects on the divisor alone, so a constant divisor folds to a multiply-high and a loop-invariant one keeps its reciprocal out of the loop; uniform (non-constant) divisors are the backend's] 2.1.6 Integer division helpers (div/rem s32/u32/s64/u64): use fewer
   instructions for constant and uniform divisors.
 
 ### 2.2 PTX -> AIR lowering quality (air_lower.cpp)
-- [ ] 2.2.1 Mark address computations `nuw`/`nsw` and `inbounds` wherever PTX
+- [x 2026-12-07: GEPs are already all inbounds (emit.rs LLVMBuildInBoundsGEP2); nsw / nuw on the integer adds would be wrong in general: PTX add.s32 / u32 / s64 wrap] 2.2.1 Mark address computations `nuw`/`nsw` and `inbounds` wherever PTX
   semantics allow, so the backend can fold them.
 - [x ZLUDA 4f16f30 + llvm 0bde2ed9b, gates pass; L16-E32; ld.const needs nothing: AGXAliasAnalysis already treats the constant address space as constant memory] 2.2.2 (2026-12-01: emit_ld in ptx/src/pass/llvm/emit.rs ignores `non_coherent`; but none of the 28 bench kernels has ld.global.nc, since clang emits it only for `const __restrict__`, and 3 ptxconf tests do, so a bench kernel with `__restrict__` is needed to measure it) Lower `ld.global.nc` and `ld.const` as invariant loads with
   `!invariant.load` and `noalias` metadata.
@@ -322,7 +322,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
 ### 2.5 BLAS
 - [ ] 2.5.1 SGEMM/HGEMM tile selection per shape: measure on the simulator
   and keep the best tiles in a table.
-- [ ] 2.5.2 GEMV: use the q8/q4 matvec techniques (the vectorised
+- [~ 2026-12-07: f32 sgemv N 2048^2 runs at ~340 GB/s (49.4 us), the bandwidth sdot reaches; little left for wider loads] 2.5.2 GEMV: use the q8/q4 matvec techniques (the vectorised
   loads of 1.2.3) in BLAS gemv kernels.
 - [x 2026-12-07: pointer-array batches are one launch (aligned on the SIMD-group matrix kernel, small on the register-tiled one); evenly spaced pointer arrays take the strided paths (L16-E153, E155); trsmBatched likewise (E154)] 2.5.3 Batched GEMM: run batches in one launch instead of one launch per
   batch.
