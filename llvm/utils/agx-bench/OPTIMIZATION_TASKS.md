@@ -272,7 +272,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   proven against the real rcp/rsqrt error bounds, which needs hardware.
   nbody's remaining strict-over-fast cost is mostly the canonical-NaN
   handling of every float operation, which strict mode requires.
-- [ ] 2.1.2 Strict `ex2.approx`, `lg2.approx` and `sin`/`cos.approx`: the
+- [~ 2026-12-07: ex2 re-checked exhaustively (tests/stress/exhaustive/fastpath, 524 s on 4 threads: 0 mismatches); a 64-entry 2^(j/64) table (|s| <= ln2/128) would only drop codd's s^5/120 term (one fma of ~40 operations; s^5/120 ~ 2^-44.5 is at the 2^-44 budget, so the 64-slot exception table could overflow) at twice the table: not worth it. Earlier work: L16-E49, E75-E78] 2.1.2 Strict `ex2.approx`, `lg2.approx` and `sin`/`cos.approx`: the
   same, also checked exhaustively.
 - [ ] 2.1.3 Precise `expf` as used by attn_decode and softmax: shorten the
   range reduction while keeping it bit-exact.
