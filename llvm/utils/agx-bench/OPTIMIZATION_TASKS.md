@@ -274,7 +274,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   handling of every float operation, which strict mode requires.
 - [~ 2026-12-07: ex2 re-checked exhaustively (tests/stress/exhaustive/fastpath, 524 s on 4 threads: 0 mismatches); a 64-entry 2^(j/64) table (|s| <= ln2/128) would only drop codd's s^5/120 term (one fma of ~40 operations; s^5/120 ~ 2^-44.5 is at the 2^-44 budget, so the 64-slot exception table could overflow) at twice the table: not worth it. Earlier work: L16-E49, E75-E78] 2.1.2 Strict `ex2.approx`, `lg2.approx` and `sin`/`cos.approx`: the
   same, also checked exhaustively.
-- [ ] 2.1.3 Precise `expf` as used by attn_decode and softmax: shorten the
+- [~ 2026-12-07: the bench's expf is cuda/bench.h fexp = ex2.approx.f32(x * log2 e) (no libdevice range reduction in the PTX), so its range reduction is the strict ex2.approx helper's: see 2.1.2 (exhaustively bit-exact; the 64-entry table would drop one fma of ~40, not worth it). Fast mode already maps it to air.fast_exp2 (2.1.4). A CUDA expf through libdevice (__nv_expf) is out of scope here (no libdevice)] 2.1.3 Precise `expf` as used by attn_decode and softmax: shorten the
   range reduction while keeping it bit-exact.
 - [~ 2026-12-07: air_lower.cpp fastFPHelpers already swaps the strict helpers for the air.fast_* units (exp2, log2, sin, cos, rsqrt, rcp ...; sincos pairs split back), tanh as a ~2 ulp polynomial / exp2 form, 16-bit lanes through f32, and the textures' float sampler; left: an ulp audit of each against the 4 ulp tolerance on hardware units, whose exact error the simulator does not model] 2.1.4 Fast mode: use the hardware's transcendental units wherever they
   meet the 4 ulp tolerance. Audit each fast helper against its tolerance.
