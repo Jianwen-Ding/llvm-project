@@ -28,14 +28,16 @@ define agx_kernel void @arith(ptr addrspace(1) %out, double %a, float %b) {
   ret void
 }
 
-; The square root has no loop: an agx_rsqrt estimate refined by Newton steps
-; on fixed-point values, then corrected with the exact remainder. Rounded to
+; The square root has no loop: an agx_rsqrt estimate refined by a Newton step
+; in 32-bit words, two root digits from it (64-bit products, no 128-bit one),
+; then corrected with the exact remainder. Rounded to
 ; nearest, a positive normal operand takes a short path, and the general
 ; computation (zeros, denormals, negative values, infinities, NaNs) is in a
 ; conditional block.
 ; CHECK-LABEL: @root(
 ; CHECK: call float @llvm.agx.rsqrt.f32
-; CHECK: mul i128
+; CHECK-NOT: mul i128
+; CHECK: mul i64
 ; CHECK: br i1 %{{.*}}, label %[[SLOW:[^,]*]], label %[[JOIN:[^,]*]], !prof
 ; CHECK: [[SLOW]]:
 ; CHECK: call float @llvm.agx.rsqrt.f32
@@ -45,7 +47,7 @@ define agx_kernel void @arith(ptr addrspace(1) %out, double %a, float %b) {
 ; GENERAL-LABEL: @root(
 ; GENERAL-NOT: br
 ; GENERAL: call float @llvm.agx.rsqrt.f32
-; GENERAL: mul i128
+; GENERAL: mul i64
 ; GENERAL-NOT: br
 ; GENERAL: ret void
 define agx_kernel void @root(ptr addrspace(1) %out, double %a) {

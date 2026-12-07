@@ -68,6 +68,12 @@ static cl::opt<bool> AGXSoftF64Pow2Mul(
     cl::desc("Double multiplication by a constant power of two: the short "
              "path adds its exponent"));
 
+static cl::opt<bool> AGXSoftF64SqrtDigits(
+    "agx-soft-f64-sqrt-digits", cl::init(true), cl::Hidden,
+    cl::desc("Double square root's significand root in a 28-bit and a "
+             "27-bit digit from a 32-bit reciprocal root, not a reciprocal "
+             "root from 64-bit Newton steps"));
+
 static cl::opt<bool> AGXSoftF64DivDigits(
     "agx-soft-f64-div-digits", cl::init(true), cl::Hidden,
     cl::desc("Double division's significand quotient in two 28-bit digits "
@@ -1308,12 +1314,58 @@ public:
     return select(NaN, nanResult({X, Y}, F64, F64), Res);
   }
 
+  /// rootSticky's result in two digits, as quotientDigitParts (L16-E218):
+  /// with n = NE 2^-52 in [1, 4) and Nt = NE >> 22 (32 bits, n 2^30), a
+  /// reciprocal root Y1 ~ 2^31 / sqrt(n) from below to about 2^-30 (the
+  /// estimate to about 2^-18 and one Newton step in 32-bit words); the first
+  /// digit Q1 = floor(Nt Y1 2^-34) ~ sqrt(n) 2^27 (28 bits, at most one unit
+  /// low), the exact remainder R1 = 4 N - Q1^2 (below 2^31) and the second
+  /// digit Q2 = floor(R1 Y1 2^-32) ~ R1 / (2 sqrt(n)), which overshoots by the
+  /// neglected Q2^2 term by less than 2 units: S = Q1 2^27 + Q2 is one below to
+  /// two above the root, which the exact remainder (modulo 2^64) corrects.
+  Value *rootDigits(Value *N, Value *NE) {
+    Value *Nt = B.CreateTrunc(B.CreateLShr(NE, 22), I32);
+    // Y0 ~ 2^46 / sqrt(Nt) = 2^31 / sqrt(n), below 2^31
+    Value *Y0 = B.CreateTrunc(estimate(Intrinsic::agx_rsqrt, Nt, 46), I32);
+    // Nt Y0^2 2^-32 ~ 2^60 (1 - e): Y0^2 (below 2^62) times Nt, its high
+    // word times Nt plus the high word of its low word times Nt
+    Value *Y0Sq = B.CreateMul(B.CreateZExt(Y0, I64), B.CreateZExt(Y0, I64));
+    Value *P = B.CreateAdd(
+        B.CreateMul(B.CreateZExt(Nt, I64), B.CreateLShr(Y0Sq, 32)),
+        B.CreateZExt(mulHi32(Nt, B.CreateTrunc(Y0Sq, I32)), I64));
+    // 2^60 e (below 2^44 for e < 2^-16; clamped at 0, from below)
+    Value *E = B.CreateBinaryIntrinsic(
+        Intrinsic::smax, B.CreateSub(c64(uint64_t(1) << 60), P), c64(0));
+    // Y1 = Y0 + Y0 e / 2 = Y0 + (Y0 (2^60 e >> 12)) >> 49
+    Value *Y1 = B.CreateAdd(
+        Y0, B.CreateLShr(mulHi32(Y0, B.CreateTrunc(B.CreateLShr(E, 12), I32)), 17));
+    Value *Q1 = B.CreateLShr(mulHi32(Nt, Y1), 2);
+    Value *Q1x = B.CreateZExt(Q1, I64);
+    Value *R1 = B.CreateTrunc(
+        B.CreateSub(B.CreateShl(N, 2), B.CreateMul(Q1x, Q1x)), I32);
+    Value *Q2 = B.CreateZExt(mulHi32(R1, Y1), I64);
+    Value *Root = B.CreateAdd(B.CreateShl(Q1x, 27), Q2);
+    Value *Rem = B.CreateSub(B.CreateShl(N, 56), B.CreateMul(Root, Root));
+    for (int I = 0; I < 2; ++I) {
+      Value *Neg = B.CreateICmpSLT(Rem, c64(0));
+      Rem = select(Neg, B.CreateAdd(Rem, B.CreateSub(B.CreateShl(Root, 1), c64(1))), Rem);
+      Root = B.CreateSub(Root, B.CreateZExt(Neg, I64));
+    }
+    Value *Big = B.CreateICmpSGT(Rem, B.CreateShl(Root, 1));
+    Rem = select(Big, B.CreateSub(Rem, B.CreateOr(B.CreateShl(Root, 1), c64(1))), Rem);
+    Root = B.CreateAdd(Root, B.CreateZExt(Big, I64));
+    Value *Inexact = B.CreateICmpNE(Rem, c64(0));
+    return B.CreateOr(B.CreateShl(Root, 1), B.CreateZExt(Inexact, I64));
+  }
+
   /// floor(sqrt(N * 2^56)) for an N with its top bit at 52 or 53 (55 bits),
   /// doubled with a sticky bit for the remainder; NE is N, or any such value
   /// where N is 0. A reciprocal root Y0 ~ 2^57 / sqrt(N) to 2^-18, then two
   /// Newton steps (Y1 ~ 2^89 / sqrt(N) to 2^-35, Y2 to 2^-58) give the root to
   /// 2 units, which the exact remainder corrects.
   Value *rootSticky(Value *N, Value *NE) {
+    if (AGXSoftF64SqrtDigits)
+      return rootDigits(N, NE);
     Value *Y0 = estimate(Intrinsic::agx_rsqrt, B.CreateLShr(NE, 30), 42);
     // The steps' residuals D = 2^114 - NE * Y^2 in units of 2^54, from the
     // high word of (NE << 10) * Y^2 (NE < 2^54): off by less than 2^54, far
