@@ -322,7 +322,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
 ### 2.5 BLAS
 - [x 2026-12-07: the rule (32 x 32 tiles where they give >= 256 workgroups, else 16 x 16; split K for few tiles and a long k; gemm_tiny below 16) picks the faster tile at every boundary shape measured (16 / 32 us: 384^3 28.5 / 32.2, 512x256x512 32.0 / 40.6, 1024x128x256 18.5 / 23.0, 768x768x128 35.9 / 25.9, 512^3 61.5 / 46.5); no table needed] 2.5.1 SGEMM/HGEMM tile selection per shape: measure on the simulator
   and keep the best tiles in a table.
-- [~ 2026-12-07: f32 sgemv N 2048^2 runs at ~340 GB/s (49.4 us), the bandwidth sdot reaches; little left for wider loads] 2.5.2 GEMV: use the q8/q4 matvec techniques (the vectorised
+- [~ 2026-12-07: f32 sgemv N 2048^2 runs at ~340 GB/s (49.4 us), the bandwidth sdot reaches; little left for wider loads. Later: batched / small GEMVs by column-group count and kernel choice (L16-E186, E187: 64x64x1024 169.6 -> 55.4 us), complex GEMV column split and SIMD-group rows (E179, E180: cgemv N 2048^2 916.2 -> 124.1, T 306.6 -> 113.7), banded / packed / triangular level 2 (E172-E178)] 2.5.2 GEMV: use the q8/q4 matvec techniques (the vectorised
   loads of 1.2.3) in BLAS gemv kernels.
 - [x 2026-12-07: pointer-array batches are one launch (aligned on the SIMD-group matrix kernel, small on the register-tiled one); evenly spaced pointer arrays take the strided paths (L16-E153, E155); trsmBatched likewise (E154)] 2.5.3 Batched GEMM: run batches in one launch instead of one launch per
   batch.
