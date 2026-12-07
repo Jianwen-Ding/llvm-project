@@ -290,7 +290,7 @@ host side) and `zluda_metal/blas`. It does not own ZLUDA's test runners,
   `!invariant.load` and `noalias` metadata.
 - [x 2026-12-06: nothing to do in the lowering: the backend's AGXSpecialRegisterRanges gives every special register read its range (1024 threads, .maxntid's bound through agx-max-threads-per-threadgroup) just before instruction selection, deliberately not earlier (L14-E1)] 2.2.3 Emit `llvm.assume` for `ntid`/`nctaid` ranges, and use
   `.reqntid`/`.maxntid` to pass range metadata on thread ids.
-- [ ] 2.2.4 Lower predicated instructions to selects, not branches, when they
+- [~ 2026-12-07: air_lower.cpp runCleanup runs SimplifyCFG after SROA / EarlyCSE / InstCombine, which speculates the cheap predicated blocks into selects (its speculation budget); predicated loads / stores stay branches (side effects). Left: kernels where the budget is too small] 2.2.4 Lower predicated instructions to selects, not branches, when they
   are cheap.
 - [x 2026-12-06: already native: shfl.sync.bfly/up/down with a full mask become simd_shuffle_xor / quad_shuffle_xor etc. (reduce_shfl, argmax)] 2.2.5 Shuffles (`shfl.sync`): use a single native op wherever the mask
   is full.
