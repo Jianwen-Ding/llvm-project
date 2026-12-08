@@ -1716,6 +1716,12 @@ static cl::opt<bool> Exp2UnderflowZero(
              "value) before the integer scaling, which is only for the "
              "denormal results"));
 
+static cl::opt<bool> Exp2RunRange(
+    "agx-ieee-exp2-run-range", cl::init(false), cl::Hidden,
+    cl::desc("IEEE exp2 in a run checked together: the run's exact path for "
+             "x outside [-126, 128) or NaN, so no clamp of x and no select of "
+             "the hardware's result for infinities and NaN"));
+
 static cl::opt<bool> AddZeroSelect(
     "agx-ieee-add-zero-select", cl::init(true), cl::Hidden,
     cl::desc("IEEE x + 0: x with -0 made +0 (a select), not the hardware "
@@ -2094,17 +2100,10 @@ static bool lowerIEEE(Instruction &I) {
       Uses.push_back(&U);
     IRBuilder<> B(I.getNextNode());
     SoftFloat SF(B);
-    // Below -152 the result rounds to 0 anyway; clamp so that n fits.
-    Value *XC = B.CreateBinaryIntrinsic(Intrinsic::maxnum, X, SF.fconst(-160.0f));
-    XC = B.CreateBinaryIntrinsic(Intrinsic::minnum, XC, SF.fconst(160.0f));
-    Value *N = B.CreateUnaryIntrinsic(Intrinsic::floor, XC);
-    Value *Frac = B.CreateFSub(XC, N);
-    Value *P = B.CreateIntrinsic(ID, {B.getFloatTy()}, {Frac});
-    Value *NI = B.CreateFPToSI(N, B.getInt32Ty());
-    Value *R;
     // (every user adds a constant of magnitude >= 2^-100, 1 + exp(-x) say: a
     // denormal result and +0 give the same sum, so +0 below the normal range)
-    if (Exp2Absorbed && Exp2FastScale && !I.use_empty() &&
+    bool Absorbed =
+        Exp2Absorbed && Exp2FastScale && !I.use_empty() &&
         all_of(I.users(), [](const User *U) {
           auto *A = dyn_cast<BinaryOperator>(U);
           const APFloat *C;
@@ -2115,10 +2114,40 @@ static bool lowerIEEE(Instruction &I) {
                                       PatternMatch::m_APFloat(C))) &&
                  C->isFiniteNonZero() &&
                  abs(*C) >= APFloat(0x1p-100f);
-        })) {
+        });
+    if (Exp2RunRange && Exp2FastScale && !Absorbed &&
+        SPMode == SlowPathMode::Collect) {
+      // (in a run checked together: the exponent add for -126 <= x < 128,
+      // where 2^x is normal and finite; any other x, NaN and infinities
+      // included, takes the run's exact path, so x needs no clamp and the
+      // hardware's 2^x for the specials no select)
+      Value *N = B.CreateUnaryIntrinsic(Intrinsic::floor, X);
+      Value *P = B.CreateIntrinsic(ID, {B.getFloatTy()}, {B.CreateFSub(X, N)});
+      Value *NI = B.CreateFPToSI(N, B.getInt32Ty());
+      Value *R = SF.flt(B.CreateAdd(SF.bits(P), B.CreateShl(NI, 23)));
+      SPInvalid.push_back(B.CreateFCmpULT(X, SF.fconst(-126.0f)));
+      SPInvalid.push_back(B.CreateFCmpUGE(X, SF.fconst(128.0f)));
+      R->takeName(&I);
+      I.replaceAllUsesWith(R);
+      I.eraseFromParent();
+      return true;
+    }
+    // Below -152 the result rounds to 0 anyway; clamp so that n fits.
+    Value *XC = B.CreateBinaryIntrinsic(Intrinsic::maxnum, X, SF.fconst(-160.0f));
+    XC = B.CreateBinaryIntrinsic(Intrinsic::minnum, XC, SF.fconst(160.0f));
+    Value *N = B.CreateUnaryIntrinsic(Intrinsic::floor, XC);
+    Value *Frac = B.CreateFSub(XC, N);
+    Value *P = B.CreateIntrinsic(ID, {B.getFloatTy()}, {Frac});
+    Value *NI = B.CreateFPToSI(N, B.getInt32Ty());
+    Value *R;
+    if (Absorbed) {
       Value *Fast = SF.flt(B.CreateAdd(SF.bits(P), B.CreateShl(NI, 23)));
       Fast = B.CreateSelect(B.CreateICmpSLT(NI, B.getInt32(-126)),
                             SF.fconst(0.0f), Fast);
+      // (n > 127: past the largest finite value, +inf; the exponent add
+      // would carry into the sign)
+      Fast = B.CreateSelect(B.CreateICmpSGT(NI, B.getInt32(127)),
+                            SF.fconst(INFINITY), Fast);
       auto *H = I.clone();
       H->insertAfter(I.getIterator());
       Value *Special = B.CreateFCmpUEQ(
@@ -2134,6 +2163,7 @@ static bool lowerIEEE(Instruction &I) {
       // where the result is denormal)
       Value *Fast = SF.flt(B.CreateAdd(SF.bits(P), B.CreateShl(NI, 23)));
       SPInvalid.push_back(B.CreateICmpSLT(NI, B.getInt32(-126)));
+      SPInvalid.push_back(B.CreateICmpSGT(NI, B.getInt32(127)));
       auto *H = I.clone();
       H->insertAfter(I.getIterator());
       Value *Special = B.CreateFCmpUEQ(
@@ -2145,11 +2175,15 @@ static bool lowerIEEE(Instruction &I) {
       return true;
     }
     if (Exp2FastScale) {
-      // n >= -126: 2^f in [1, 2] times 2^n is normal (or infinite past 2^127),
-      // and the scaling is the exponent field's: one add. Below, the result
-      // is denormal and rounds once: the integer scaling, rarely.
+      // -126 <= n <= 127: 2^f in [1, 2] times 2^n is normal (or infinite at
+      // 2^128), and the scaling is the exponent field's: one add. Below, the
+      // result is denormal and rounds once, and above it overflows: the
+      // integer scaling, rarely.
       Value *Fast = SF.flt(B.CreateAdd(SF.bits(P), B.CreateShl(NI, 23)));
-      Value *Normal = B.CreateICmpSGE(NI, B.getInt32(-126));
+      // (-126 <= n <= 127; past 127 the integer scaling's rounding gives
+      // +inf, where the exponent add would carry into the sign)
+      Value *Normal = B.CreateICmpULT(B.CreateAdd(NI, B.getInt32(126)),
+                                      B.getInt32(254));
       Instruction *Term0 = SplitBlockAndInsertIfThen(
           B.CreateNot(Normal), &*B.GetInsertPoint(), false,
           MDBuilder(I.getContext()).createUnlikelyBranchWeights());
