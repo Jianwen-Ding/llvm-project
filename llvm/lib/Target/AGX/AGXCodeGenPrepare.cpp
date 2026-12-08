@@ -1368,12 +1368,27 @@ static cl::opt<unsigned> AGXPow2DivisorVersionsMaxRoots(
     "agx-pow2-divisor-versions-max-roots", cl::init(4), cl::Hidden,
     cl::desc("The most launch values agx-pow2-divisor-versions tests"));
 
+static cl::opt<bool> AGXPow2CheapDivisions(
+    "agx-pow2-cheap-divisions", cl::init(true), cl::Hidden,
+    cl::desc("In agx-pow2-divisor-versions' copy, also make shifts of the "
+             "32-bit divisions the launch's multipliers do"));
+
 /// A launch value a divisor can be made of: an integer kernel argument, or a
 /// simple load of one from a byref or dereferenceable constant-space
 /// argument (the same for every thread of the launch).
 static bool isLaunchRoot(Value *V) {
   if (auto *A = dyn_cast<Argument>(V))
     return A->getType()->isIntegerTy();
+  // a word of an integer argument (ZLUDA packs two i32 parameters in one
+  // i64): trunc A, trunc (A >> c)
+  if (auto *T = dyn_cast<TruncInst>(V)) {
+    Value *S = T->getOperand(0);
+    if (auto *Sh = dyn_cast<BinaryOperator>(S);
+        Sh && Sh->getOpcode() == Instruction::LShr &&
+        isa<ConstantInt>(Sh->getOperand(1)))
+      S = Sh->getOperand(0);
+    return isa<Argument>(S) && S->getType()->isIntegerTy();
+  }
   auto *L = dyn_cast<LoadInst>(V);
   if (!L || !L->isSimple() || !L->getType()->isIntegerTy())
     return false;
@@ -1429,7 +1444,7 @@ bool AGXCodeGenPrepare::pow2DivisorVersions(Function &F) {
       F.getCallingConv() != CallingConv::AGX_KERNEL)
     return false;
   SmallSetVector<Value *, 4> Roots;
-  SmallVector<BinaryOperator *, 16> Divs;
+  SmallVector<BinaryOperator *, 16> Divs, CheapDivs;
   SmallVector<std::pair<BinaryOperator *, unsigned>, 8> Muls;
   unsigned Size = 0;
   for (Instruction &I : instructions(F)) {
@@ -1455,8 +1470,13 @@ bool AGXCodeGenPrepare::pow2DivisorVersions(Function &F) {
       if (BO->getType()->getIntegerBitWidth() < 32)
         break;
       if (AGXLaunchDivisors && BO->getType()->isIntegerTy(32) && !Signed &&
-          launchDivisorSource(BO->getOperand(1)))
+          launchDivisorSource(BO->getOperand(1))) {
+        // (rewritten too in a copy that other divisions make: the 32-bit
+        // fast path of a 64-bit division by the same launch value)
+        if (AGXPow2CheapDivisions)
+          CheapDivs.push_back(BO);
         break;
+      }
       SmallSetVector<Value *, 4> R;
       if (!isa<Constant>(BO->getOperand(1)) &&
           isPow2Derived(BO->getOperand(1), R) && !R.empty()) {
@@ -1472,6 +1492,12 @@ bool AGXCodeGenPrepare::pow2DivisorVersions(Function &F) {
   if (Divs.empty() || Size > AGXPow2DivisorVersionsMaxSize ||
       Roots.size() > AGXPow2DivisorVersionsMaxRoots)
     return false;
+  for (BinaryOperator *BO : CheapDivs) {
+    SmallSetVector<Value *, 4> R;
+    if (isPow2Derived(BO->getOperand(1), R) && !R.empty() &&
+        all_of(R, [&](Value *V) { return Roots.contains(V); }))
+      Divs.push_back(BO);
+  }
   // 64-bit multiplies by such a divisor (the remainders' q * d).
   for (Instruction &I : instructions(F))
     if (auto *BO = dyn_cast<BinaryOperator>(&I);
@@ -1507,6 +1533,14 @@ bool AGXCodeGenPrepare::pow2DivisorVersions(Function &F) {
       L->replaceAllUsesWith(NL);
       L->eraseFromParent();
       V = NL;
+    } else if (auto *T = dyn_cast<TruncInst>(R)) {
+      // (its shift, if any, copied: the original may have other users)
+      Value *S = T->getOperand(0);
+      if (auto *Sh = dyn_cast<BinaryOperator>(S))
+        S = B.CreateLShr(Sh->getOperand(0), Sh->getOperand(1));
+      V = B.CreateTrunc(S, T->getType(), T->getName() + ".launch");
+      T->replaceAllUsesWith(V);
+      T->eraseFromParent();
     }
     RootValues.insert(V);
     Value *Bits = B.CreateAnd(V, B.CreateSub(V, ConstantInt::get(V->getType(), 1)));
