@@ -25,7 +25,8 @@ define agx_kernel void @sigmoid_den(ptr addrspace(1) %out, float %x) #0 {
 ; first (-agx-ieee-exp2-underflow-zero).
 ; CHECK-LABEL: define agx_kernel void @kept(
 ; CHECK:         [[N:%[0-9]+]] = fptosi float
-; CHECK:         icmp sge i32 [[N]], -126
+; CHECK:         [[B:%[0-9]+]] = add i32 [[N]], 126
+; CHECK-NEXT:    icmp ult i32 [[B]], 254
 ; CHECK:         br i1 {{.*}}, label %[[DEN:[0-9]+]], label %[[JOIN:[0-9]+]], !prof
 ; CHECK:       [[DEN]]:
 ; CHECK-NEXT:    [[ABOVE:%[0-9]+]] = icmp sgt i32 [[N]], -151
