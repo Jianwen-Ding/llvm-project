@@ -36,6 +36,7 @@
 #include "AGX.h"
 #include "AGXSoftF64.h"
 #include "AGXSubtarget.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/SimplifyQuery.h"
@@ -2743,6 +2744,43 @@ static bool lowerIEEEGroups(Function &F, SmallVectorImpl<Instruction *> &Ops,
 }
 
 
+static cl::opt<bool> CSEExactFMAs(
+    "agx-ieee-cse-fmas", cl::init(true), cl::Hidden,
+    cl::desc("Hardware fmas of a run's exact path that its fast path computed "
+             "already (operands from before the run) reuse those: MachineCSE "
+             "keeps both"));
+
+/// Replaces each float fma call by an identical one that dominates it.
+static void cseFMAs(Function &F) {
+  DominatorTree DT(F);
+  DenseMap<std::tuple<Value *, Value *, Value *, Intrinsic::ID>,
+           SmallVector<Instruction *, 2>>
+      Seen;
+  ReversePostOrderTraversal<Function *> RPOT(&F);
+  for (BasicBlock *BB : RPOT)
+    for (Instruction &I : make_early_inc_range(*BB)) {
+      auto *II = dyn_cast<IntrinsicInst>(&I);
+      if (!II || !II->getType()->isFloatTy() ||
+          (II->getIntrinsicID() != Intrinsic::fma &&
+           II->getIntrinsicID() != Intrinsic::fmuladd))
+        continue;
+      auto &L = Seen[{II->getArgOperand(0), II->getArgOperand(1),
+                      II->getArgOperand(2), II->getIntrinsicID()}];
+      Instruction *D = nullptr;
+      for (Instruction *C : L)
+        if (DT.dominates(C, II)) {
+          D = C;
+          break;
+        }
+      if (D) {
+        II->replaceAllUsesWith(D);
+        II->eraseFromParent();
+        continue;
+      }
+      L.push_back(II);
+    }
+}
+
 static cl::opt<bool> LoadGroupTiny(
     "agx-ieee-load-group-tiny", cl::init(true), cl::Hidden,
     cl::desc("IEEE binary32: tested loaded values also flagged where they are "
@@ -3201,6 +3239,8 @@ bool AGXStrictFP::runOnFunction(Function &F) {
     PromoteMemToReg({Taint}, DT);
     Taint = nullptr;
   }
+  if (Changed && CSEExactFMAs)
+    cseFMAs(F);
   return Changed;
 }
 

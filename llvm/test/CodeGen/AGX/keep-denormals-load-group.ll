@@ -30,6 +30,10 @@
 ; TINY:         [[TAINT:%[0-9]+]] = or i1 false, [[FLAG]]
 ; TINY-NOT:     fcmp ule float
 ; TINY:         br i1 [[TAINT]], {{.*}}, !prof
+; The exact path's first fma, whose operands come from before the run, reuses
+; the fast path's (-agx-ieee-cse-fmas).
+; TINY-NOT:     call float @llvm.fma.f32(float %a.i0, float %b.i0,
+; TINY:         call float @llvm.fma.f32(float %a.i0, float %b.i1,
 ; TINY:         ret void
 ; OFF-LABEL: define agx_kernel void @tile(
 ; OFF-NOT:       icmp ult i32 {{.*}}, 16777214
