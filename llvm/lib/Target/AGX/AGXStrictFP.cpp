@@ -1512,6 +1512,32 @@ static bool inOneProduct(const Value *V) {
   return N <= 1;
 }
 
+static cl::opt<bool> RareZeroFactors(
+    "agx-ieee-rare-zero-factors", cl::init(false), cl::Hidden,
+    cl::desc("IEEE products: no zero test for a factor that is zero only "
+             "for an infinite or underflowing argument (a reciprocal, "
+             "reciprocal square root or exp2 result): such a zero takes the "
+             "exact path, where the test only let a zero product pass"));
+
+/// V is zero only for an infinite argument (rcp, rsqrt) or an underflowing
+/// one (exp2), or is a NaN: a select of such values or NaN constants.
+static bool rarelyZero(const Value *V, unsigned Depth = 0) {
+  if (auto *C = dyn_cast<ConstantFP>(V))
+    return C->isNaN() || !C->isZero();
+  if (auto *S = dyn_cast<SelectInst>(V))
+    return Depth < 4 && rarelyZero(S->getTrueValue(), Depth + 1) &&
+           rarelyZero(S->getFalseValue(), Depth + 1);
+  auto *II = dyn_cast<IntrinsicInst>(V);
+  switch (II ? II->getIntrinsicID() : Intrinsic::not_intrinsic) {
+  case Intrinsic::agx_rcp:
+  case Intrinsic::agx_rsqrt:
+  case Intrinsic::agx_exp2:
+    return true;
+  default:
+    return false;
+  }
+}
+
 /// The zero tests of the factors of a product I (operands 0 and 1), and,
 /// where both may be denormal, Den set to whether either is: on the minimum
 /// of their class keys, one zero test for both (which is "a factor is zero"
@@ -1531,8 +1557,12 @@ static bool factorTests(Instruction &I, SoftFloat &SF, IRBuilderBase &B,
       *Den = B.CreateICmpULT(M, SF.c32(0xfffffd));
     return true;
   }
-  ZX = zeroTest(I, 0, SF, B);
-  ZY = Y == X ? ZX : zeroTest(I, 1, SF, B);
+  // (a factor that is rarely zero: no test, a zero product of it is checked
+  // like any other tiny result, conservatively)
+  ZX = RareZeroFactors && rarelyZero(X) ? B.getFalse() : zeroTest(I, 0, SF, B);
+  ZY = Y == X ? ZX
+              : RareZeroFactors && rarelyZero(Y) ? B.getFalse()
+                                                 : zeroTest(I, 1, SF, B);
   if (Den)
     *Den = nullptr;
   return false;
