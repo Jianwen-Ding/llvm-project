@@ -125,6 +125,12 @@ static cl::opt<bool> CarryCompareKeys(
 static thread_local DenseMap<const Value *, Instruction *> CompareKeyOf;
 
 /// Builds the integer implementations at the builder's insertion point.
+static cl::opt<bool> MinMaxKeys(
+    "agx-ieee-minmax-keys", cl::init(true), cl::Hidden,
+    cl::desc("IEEE min / max: one signed comparison of order keys (the bits, "
+             "or 0x7fffffff minus them for a negative number), which order "
+             "denormals and -0 < +0, not two comparisons with denormals"));
+
 static cl::opt<bool> ClassKey(
     "agx-ieee-class-key", cl::init(true), cl::Hidden,
     cl::desc("IEEE binary32 denormal and zero tests on 0xfffffe - 2|x| (one "
@@ -936,9 +942,21 @@ public:
   /// -0 < +0. With Propagate (minimum / maximum), NaN operands give NaN.
   Value *minMax(Value *X, Value *Y, bool Min, bool Propagate) {
     Value *XB = bits(X), *YB = bits(Y);
-    Value *Lt = less(X, Y), *Gt = less(Y, X);
-    Value *Pick = Min ? B.CreateSelect(Lt, XB, B.CreateSelect(Gt, YB, B.CreateOr(XB, YB)))
-                      : B.CreateSelect(Gt, XB, B.CreateSelect(Lt, YB, B.CreateAnd(XB, YB)));
+    Value *Pick;
+    if (MinMaxKeys) {
+      // (a total order of the non-NaN values: equal keys are equal bits)
+      auto Key = [&](Value *VB) {
+        return B.CreateSelect(B.CreateICmpSLT(VB, c32(0)),
+                              B.CreateSub(c32(0x7fffffff), VB), VB);
+      };
+      Value *KX = Key(XB), *KY = Key(YB);
+      Pick = B.CreateSelect(Min ? B.CreateICmpSLT(KX, KY) : B.CreateICmpSGT(KX, KY),
+                            XB, YB);
+    } else {
+      Value *Lt = less(X, Y), *Gt = less(Y, X);
+      Pick = Min ? B.CreateSelect(Lt, XB, B.CreateSelect(Gt, YB, B.CreateOr(XB, YB)))
+                 : B.CreateSelect(Gt, XB, B.CreateSelect(Lt, YB, B.CreateAnd(XB, YB)));
+    }
     Value *XNaN = B.CreateFCmpUNO(X, X), *YNaN = B.CreateFCmpUNO(Y, Y);
     if (Propagate) {
       Pick = B.CreateSelect(YNaN, YB, Pick);
