@@ -1513,14 +1513,16 @@ static bool inOneProduct(const Value *V) {
 }
 
 static cl::opt<bool> RareZeroFactors(
-    "agx-ieee-rare-zero-factors", cl::init(false), cl::Hidden,
+    "agx-ieee-rare-zero-factors", cl::init(true), cl::Hidden,
     cl::desc("IEEE products: no zero test for a factor that is zero only "
              "for an infinite or underflowing argument (a reciprocal, "
              "reciprocal square root or exp2 result): such a zero takes the "
              "exact path, where the test only let a zero product pass"));
 
 /// V is zero only for an infinite argument (rcp, rsqrt) or an underflowing
-/// one (exp2), or is a NaN: a select of such values or NaN constants.
+/// one (exp2), or is a NaN: a select of such values or NaN constants, or a
+/// Newton step fma(e, y, y) of such a y. (Only how often the exact path
+/// runs depends on this: a zero factor without its test takes it.)
 static bool rarelyZero(const Value *V, unsigned Depth = 0) {
   if (auto *C = dyn_cast<ConstantFP>(V))
     return C->isNaN() || !C->isZero();
@@ -1529,6 +1531,9 @@ static bool rarelyZero(const Value *V, unsigned Depth = 0) {
            rarelyZero(S->getFalseValue(), Depth + 1);
   auto *II = dyn_cast<IntrinsicInst>(V);
   switch (II ? II->getIntrinsicID() : Intrinsic::not_intrinsic) {
+  case Intrinsic::fma: // a Newton step y + e * y of a rarely zero y
+    return Depth < 4 && II->getArgOperand(1) == II->getArgOperand(2) &&
+           rarelyZero(II->getArgOperand(2), Depth + 1);
   case Intrinsic::agx_rcp:
   case Intrinsic::agx_rsqrt:
   case Intrinsic::agx_exp2:
