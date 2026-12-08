@@ -1406,6 +1406,36 @@ static Value *groupFlag(const Instruction &I, unsigned K) {
 /// Flag F in the condition being built: nullptr where the run has it.
 static Value *useGroupFlag(Value *F);
 
+/// The thread's taint (an i1 alloca, promoted at the end): some tested load
+/// so far was tiny.
+static thread_local AllocaInst *Taint = nullptr;
+/// Every finite value of an operation is a multiple of 2^-126 (and so are its
+/// float operands) while the taint is clear.
+static thread_local SmallPtrSet<const Instruction *, 32> GranSafeOps;
+/// The taint loaded for the run being collected.
+static thread_local Value *RunTaint = nullptr;
+
+static cl::opt<bool> GranSafeSingle(
+    "agx-ieee-gran-safe-single", cl::init(true), cl::Hidden,
+    cl::desc("Operations lowered one at a time (outside IEEE runs) also "
+             "replace their result test with the load-group taint"));
+
+/// The taint for operation I's condition at B (nullptr: I is not one whose
+/// result test the taint stands for; a null Constant: the run has it).
+static Value *granSafe(const Instruction &I, IRBuilderBase &B) {
+  if (!Taint || !GranSafeOps.contains(&I))
+    return nullptr;
+  if (SPMode == SlowPathMode::Collect) {
+    if (RunTaint)
+      return B.getFalse();
+    return RunTaint = B.CreateLoad(B.getInt1Ty(), Taint);
+  }
+  if (!GranSafeSingle)
+    return nullptr;
+  return B.CreateLoad(B.getInt1Ty(), Taint);
+}
+
+
 static cl::opt<bool> GroupChain(
     "agx-ieee-group-chain", cl::init(true), cl::Hidden,
     cl::desc("IEEE runs checked together: each multiplication's and fma's "
@@ -1864,6 +1894,14 @@ static bool lowerIEEE(Instruction &I) {
           }
           if (!Den)
             Den = B.getFalse();
+          // (multiples of 2^-126 while no tested load was tiny: the
+          // thread's taint flag stands for the result test)
+          if (Value *T = granSafe(I, B)) {
+            Den = isa<Constant>(Den) ? T : B.CreateOr(Den, T);
+            if (Value *P = chainPrev())
+              return B.CreateSelect(Den, B.getTrue(), P);
+            return Den;
+          }
           Value *Tiny = B.CreateFCmpULE(
               B.CreateUnaryIntrinsic(Intrinsic::fabs, &I), SF.fconst(0x1p-125f));
           if (Value *P = chainPrev())
@@ -2427,6 +2465,7 @@ static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
   FlagsInRun.clear();
   FlagRuns.clear();
   GroupFlagsInRun.clear();
+  RunTaint = nullptr;
   {
     DenseMap<RunJoin *, unsigned> Count;
     SmallPtrSet<Value *, 16> Seen;
@@ -2687,6 +2726,110 @@ static bool lowerIEEEGroups(Function &F, SmallVectorImpl<Instruction *> &Ops,
 }
 
 
+static cl::opt<bool> LoadGroupTiny(
+    "agx-ieee-load-group-tiny", cl::init(true), cl::Hidden,
+    cl::desc("IEEE binary32: tested loaded values also flagged where they are "
+             "nonzero and below 2^-40 (their granularity 2^-63 or coarser "
+             "then), a per-thread taint keeping every flag so far, and the "
+             "fmas whose results are then multiples of 2^-126 (products of "
+             "two such values and sums of them, an accumulator's phi) tested "
+             "on the taint, not on their results"));
+
+/// Granularities (every finite value of v a multiple of 2^g) of the float
+/// values, assuming the taint clear: tested loads 2^-63, constants their own,
+/// sums the smaller, products the sum; an optimistic fixed point (phis).
+static void recordGranSafe(Function &F) {
+  GranSafeOps.clear();
+  if (!Taint)
+    return;
+  constexpr int Zero = 1 << 20, Any = -(1 << 20);
+  DenseMap<const Value *, int> G;
+  auto Of = [&](const Value *V) -> int {
+    if (auto *C = dyn_cast<ConstantFP>(V)) {
+      if (!C->getType()->isFloatTy())
+        return Any;
+      const APFloat &X = C->getValueAPF();
+      if (X.isZero() || X.isInfinity() || X.isNaN())
+        return Zero;
+      uint32_t U = (uint32_t)X.bitcastToAPInt().getZExtValue();
+      uint32_t E = (U >> 23) & 0xFF, M = U & 0x7FFFFF;
+      if (E)
+        M |= 0x800000;
+      return (E ? int(E) - 150 : -149) + llvm::countr_zero(M);
+    }
+    auto It = G.find(V);
+    return It == G.end() ? Any : It->second;
+  };
+  auto Add = [&](int A, int B) {
+    if (A == Zero || B == Zero)
+      return Zero;
+    if (A == Any || B == Any)
+      return Any;
+    return A + B;
+  };
+  auto Step = [&](const Instruction &I) -> int {
+    if (GroupFlagOf.count(&I))
+      return -63;
+    auto O = [&](unsigned K) { return Of(I.getOperand(K)); };
+    switch (I.getOpcode()) {
+    case Instruction::FNeg:
+      return O(0);
+    case Instruction::Select:
+      return std::min(O(1), O(2));
+    case Instruction::PHI: {
+      int R = Zero;
+      for (const Use &U : cast<PHINode>(I).incoming_values())
+        R = std::min(R, Of(U.get()));
+      return R;
+    }
+    case Instruction::FAdd:
+    case Instruction::FSub:
+      return std::min(O(0), O(1));
+    case Instruction::FMul:
+      return Add(O(0), O(1));
+    default:
+      break;
+    }
+    switch (getIntrinsicID(I)) {
+    case Intrinsic::fabs:
+      return O(0);
+    case Intrinsic::fma:
+    case Intrinsic::fmuladd:
+      return std::min(Add(O(0), O(1)), O(2));
+    default:
+      return Any;
+    }
+  };
+  SmallVector<Instruction *, 64> Vals;
+  for (Instruction &I : instructions(F))
+    if (I.getType()->isFloatTy()) {
+      Vals.push_back(&I);
+      G[&I] = Zero;
+    }
+  for (bool Changed = true; Changed;) {
+    Changed = false;
+    for (Instruction *I : Vals) {
+      int N = std::min(G[I], Step(*I));
+      if (N < -149)
+        N = Any;
+      if (N != G[I]) {
+        G[I] = N;
+        Changed = true;
+      }
+    }
+  }
+  for (Instruction *I : Vals) {
+    if (getIntrinsicID(*I) != Intrinsic::fma &&
+        getIntrinsicID(*I) != Intrinsic::fmuladd)
+      continue;
+    bool Ok = Of(I) >= -126;
+    for (unsigned K = 0; K < 3 && Ok; ++K)
+      Ok = Of(I->getOperand(K)) >= -126;
+    if (Ok)
+      GranSafeOps.insert(I);
+  }
+}
+
 static cl::opt<bool> LoadGroupTests(
     "agx-ieee-load-group-tests", cl::init(true), cl::Hidden,
     cl::desc("IEEE binary32: test a few loaded values for denormals once, "
@@ -2775,6 +2918,20 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
           Min = Min ? B.CreateBinaryIntrinsic(Intrinsic::umin, Min, X) : X;
         }
         Value *Flag = B.CreateICmpULT(Min, B.getInt32(0xFFFFFE));
+        if (LoadGroupTiny) {
+          // The taint: some value nonzero below 2^-40 ((bits << 1) - 2 below
+          // (87 << 24) - 2), kept for the rest of the function. (Not the
+          // group's flag: the exact paths' operand checks keep testing for
+          // denormals only.)
+          Value *Tiny = B.CreateICmpULT(Min, B.getInt32((87u << 24) - 2));
+          if (!Taint) {
+            IRBuilder<> EB(&*F.getEntryBlock().getFirstInsertionPt());
+            Taint = EB.CreateAlloca(EB.getInt1Ty());
+            EB.CreateStore(EB.getFalse(), Taint);
+          }
+          B.CreateStore(B.CreateOr(B.CreateLoad(B.getInt1Ty(), Taint), Tiny),
+                        Taint);
+        }
         for (Instruction *V : Lanes)
           GroupFlagOf[V] = Flag;
         Changed = true;
@@ -2950,9 +3107,11 @@ bool AGXStrictFP::runOnFunction(Function &F) {
     if (!I.hasMetadata(ExactTag))
       Worklist.push_back(&I);
   HardwareFlushes = !(ST.hasIEEEFP32() && FunctionIEEE);
+  Taint = nullptr;
   GroupFlagOf.clear();
   if (LoadGroupTests && KeepDenormals)
     Changed |= groupLoadTests(F, Worklist);
+  recordGranSafe(F);
 
   recordOperandRanges(Worklist);
   recordInvariantAddOperands(F, Worklist);
@@ -3018,6 +3177,13 @@ bool AGXStrictFP::runOnFunction(Function &F) {
   MulLimitOf.clear();
   JoinOf.clear();
   RunJoins.clear();
+  GranSafeOps.clear();
+  RunTaint = nullptr;
+  if (Taint) {
+    DominatorTree DT(F);
+    PromoteMemToReg({Taint}, DT);
+    Taint = nullptr;
+  }
   return Changed;
 }
 

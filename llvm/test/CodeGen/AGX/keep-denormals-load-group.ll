@@ -1,4 +1,5 @@
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s
+; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-load-group-tiny=0 < %s | FileCheck %s
+; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s --check-prefix=TINY
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-load-group-tests=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
 
@@ -19,6 +20,18 @@
 ; CHECK:         fcmp oeq float %b.i0, 0.000000e+00
 ; CHECK:         or i1 [[FLAG]],
 ; CHECK:         ret void
+; With -agx-ieee-load-group-tiny (the default) the group's flag also catches
+; nonzero values below 2^-40, the thread's taint keeps it, and the fmas, whose
+; results are then multiples of 2^-126 (products of two loaded values, and
+; their sums), test the taint, not their results.
+; TINY-LABEL: define agx_kernel void @tile(
+; TINY:         [[DEN:%[0-9]+]] = icmp ult i32 [[MIN:%[0-9]+]], 16777214
+; TINY:         [[FLAG:%[0-9]+]] = icmp ult i32 [[MIN]], 1459617790
+; TINY:         [[TAINT:%[0-9]+]] = or i1 false, [[FLAG]]
+; TINY:         or i1 [[DEN]], [[TAINT]]
+; TINY-NOT:     fcmp ule float
+; TINY:         br i1 {{.*}}, !prof
+; TINY:         ret void
 ; OFF-LABEL: define agx_kernel void @tile(
 ; OFF-NOT:       icmp ult i32 {{.*}}, 16777214
 ; OFF:           ret void
@@ -63,6 +76,69 @@ define agx_kernel void @single(ptr addrspace(3) %pa, ptr addrspace(1) %out, floa
   %a = load float, ptr addrspace(3) %pa
   %r = call float @llvm.fma.f32(float %a, float %y, float %z), !agx.keep-denormals !0
   store float %r, ptr addrspace(1) %out
+  ret void
+}
+
+; An accumulator from a kernel argument (any granularity): the result tests
+; stay.
+; TINY-LABEL: define agx_kernel void @arg_acc(
+; TINY:         icmp ult i32 {{.*}}, 1459617790
+; TINY:         fcmp ule float
+; TINY:         ret void
+
+define agx_kernel void @arg_acc(ptr addrspace(3) %pa, ptr addrspace(3) %pb, ptr addrspace(1) %out, float %z) #0 {
+  %a = load <2 x float>, ptr addrspace(3) %pa, align 8
+  %a0 = extractelement <2 x float> %a, i64 0
+  %a1 = extractelement <2 x float> %a, i64 1
+  %b = load <2 x float>, ptr addrspace(3) %pb, align 8
+  %b0 = extractelement <2 x float> %b, i64 0
+  %b1 = extractelement <2 x float> %b, i64 1
+  %c0 = call float @llvm.fma.f32(float %a0, float %b0, float %z), !agx.keep-denormals !0
+  %c1 = call float @llvm.fma.f32(float %a0, float %b1, float %c0), !agx.keep-denormals !0
+  %c2 = call float @llvm.fma.f32(float %a1, float %b0, float %c1), !agx.keep-denormals !0
+  %c3 = call float @llvm.fma.f32(float %a1, float %b1, float %c2), !agx.keep-denormals !0
+  %c4 = call float @llvm.fma.f32(float %a0, float %b0, float %c3), !agx.keep-denormals !0
+  %c5 = call float @llvm.fma.f32(float %a1, float %b1, float %c4), !agx.keep-denormals !0
+  store float %c5, ptr addrspace(1) %out
+  ret void
+}
+
+; A loop accumulating products of values loaded in it: the accumulator's phi
+; (from 0) keeps the granularity, and the taint is a phi too.
+; TINY-LABEL: define agx_kernel void @loop(
+; TINY:         phi i1
+; TINY:         icmp ult i32 {{.*}}, 1459617790
+; TINY-NOT:     fcmp ule float
+; TINY:         br i1 {{.*}}, !prof
+; TINY:         ret void
+
+define agx_kernel void @loop(ptr addrspace(3) %pa, ptr addrspace(3) %pb, ptr addrspace(1) %out, i32 %n) #0 {
+entry:
+  br label %body
+body:
+  %i = phi i32 [ 0, %entry ], [ %i1, %body ]
+  %acc0 = phi float [ 0.0, %entry ], [ %c4, %body ]
+  %acc1 = phi float [ 0.0, %entry ], [ %c5, %body ]
+  %qa = getelementptr <2 x float>, ptr addrspace(3) %pa, i32 %i
+  %qb = getelementptr <2 x float>, ptr addrspace(3) %pb, i32 %i
+  %a = load <2 x float>, ptr addrspace(3) %qa, align 8
+  %a0 = extractelement <2 x float> %a, i64 0
+  %a1 = extractelement <2 x float> %a, i64 1
+  %b = load <2 x float>, ptr addrspace(3) %qb, align 8
+  %b0 = extractelement <2 x float> %b, i64 0
+  %b1 = extractelement <2 x float> %b, i64 1
+  %c0 = call float @llvm.fma.f32(float %a0, float %b0, float %acc0), !agx.keep-denormals !0
+  %c1 = call float @llvm.fma.f32(float %a1, float %b1, float %c0), !agx.keep-denormals !0
+  %c2 = call float @llvm.fma.f32(float %a0, float %b1, float %acc1), !agx.keep-denormals !0
+  %c3 = call float @llvm.fma.f32(float %a1, float %b0, float %c2), !agx.keep-denormals !0
+  %c4 = call float @llvm.fma.f32(float %a0, float %b0, float %c1), !agx.keep-denormals !0
+  %c5 = call float @llvm.fma.f32(float %a1, float %b1, float %c3), !agx.keep-denormals !0
+  %i1 = add i32 %i, 1
+  %done = icmp eq i32 %i1, %n
+  br i1 %done, label %exit, label %body
+exit:
+  %s = fadd float %c4, %c5
+  store float %s, ptr addrspace(1) %out
   ret void
 }
 
