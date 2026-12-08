@@ -2954,7 +2954,7 @@ static cl::opt<bool> LoadGroupTests(
              "where they are loaded, for the keep-denormals operations that "
              "use them (their conditions include the one flag)"));
 static cl::opt<bool> LoadGroupOneKey(
-    "agx-ieee-load-group-one-key", cl::init(false), cl::Hidden,
+    "agx-ieee-load-group-one-key", cl::init(true), cl::Hidden,
     cl::desc("IEEE binary32 load groups with the taint: each value's key as "
              "one isub of its shifted bits (C - (bits << 1)), the group's "
              "flag the taint's test (nonzero below 2^-40), not a separate "

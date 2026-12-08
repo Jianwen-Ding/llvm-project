@@ -1,5 +1,6 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-load-group-tiny=0 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s --check-prefix=TINY
+; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-load-group-one-key=0 < %s | FileCheck %s --check-prefix=TINY
+; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s --check-prefix=ONEKEY
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-load-group-tests=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
 
@@ -35,6 +36,18 @@
 ; TINY-NOT:     call float @llvm.fma.f32(float %a.i0, float %b.i0,
 ; TINY:         call float @llvm.fma.f32(float %a.i0, float %b.i1,
 ; TINY:         ret void
+; With -agx-ieee-load-group-one-key (the default) each key is one subtraction
+; of the shifted bits, (87 << 24) - 2 - (bits << 1), and the group's flag is
+; the taint's test (nonzero below 2^-40, which covers every denormal).
+; ONEKEY-LABEL: define agx_kernel void @tile(
+; ONEKEY-NOT:     icmp ult i32 {{.*}}, 16777214
+; ONEKEY:         [[S:%[0-9]+]] = shl i32 {{.*}}, 1
+; ONEKEY-NEXT:    sub i32 1459617790, [[S]]
+; ONEKEY:         [[FLAG:%[0-9]+]] = icmp ult i32 {{.*}}, 1459617789
+; ONEKEY:         [[TAINT:%[0-9]+]] = or i1 false, [[FLAG]]
+; ONEKEY-NOT:     fcmp ule float
+; ONEKEY:         br i1 [[TAINT]], {{.*}}, !prof
+; ONEKEY:         ret void
 ; OFF-LABEL: define agx_kernel void @tile(
 ; OFF-NOT:       icmp ult i32 {{.*}}, 16777214
 ; OFF:           ret void
