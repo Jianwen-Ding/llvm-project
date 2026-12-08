@@ -37,13 +37,16 @@
 ; TINY:         call float @llvm.fma.f32(float %a.i0, float %b.i1,
 ; TINY:         ret void
 ; With -agx-ieee-load-group-one-key (the default) each key is one subtraction
-; of the shifted bits, (87 << 24) - 2 - (bits << 1), and the group's flag is
-; the taint's test (nonzero below 2^-40, which covers every denormal).
+; of the shifted bits, 1 - (bits << 1) (a zero's 1, a nonzero value's larger
+; the smaller it is), and both tests read the keys' unsigned maximum: some
+; value denormal (above 0xFF000002) and some nonzero below 2^-40 (above
+; 0xA9000002), the taint.
 ; ONEKEY-LABEL: define agx_kernel void @tile(
-; ONEKEY-NOT:     icmp ult i32 {{.*}}, 16777214
 ; ONEKEY:         [[S:%[0-9]+]] = shl i32 {{.*}}, 1
-; ONEKEY-NEXT:    sub i32 1459617790, [[S]]
-; ONEKEY:         [[FLAG:%[0-9]+]] = icmp ult i32 {{.*}}, 1459617789
+; ONEKEY-NEXT:    sub i32 1, [[S]]
+; ONEKEY:         call i32 @llvm.umax.i32
+; ONEKEY:         icmp ugt i32 [[MAX:%[0-9]+]], -16777214
+; ONEKEY:         [[FLAG:%[0-9]+]] = icmp ugt i32 [[MAX]], -1459617790
 ; ONEKEY:         [[TAINT:%[0-9]+]] = or i1 false, [[FLAG]]
 ; ONEKEY-NOT:     fcmp ule float
 ; ONEKEY:         br i1 [[TAINT]], {{.*}}, !prof

@@ -2990,9 +2990,9 @@ static cl::opt<bool> LoadGroupTests(
 static cl::opt<bool> LoadGroupOneKey(
     "agx-ieee-load-group-one-key", cl::init(true), cl::Hidden,
     cl::desc("IEEE binary32 load groups with the taint: each value's key as "
-             "one isub of its shifted bits (C - (bits << 1)), the group's "
-             "flag the taint's test (nonzero below 2^-40), not a separate "
-             "denormal test on (bits << 1) - 2"));
+             "one isub of its shifted bits, 1 - (bits << 1), and the two "
+             "tests on their unsigned maximum, not a shift and a subtraction "
+             "of 2 each and their minimum"));
 static cl::opt<unsigned> LoadGroupLanes(
     "agx-ieee-load-group-lanes", cl::init(16), cl::Hidden,
     cl::desc("Loaded values tested together at most"));
@@ -3069,25 +3069,26 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
         IRBuilder<> B(IP->getNextNode());
         Value *Min = nullptr, *Flag;
         if (LoadGroupTiny && LoadGroupOneKey) {
-          // Some value nonzero below 2^-40: C - (bits << 1) at most C - 2,
-          // with C = (87 << 24) - 2 (a zero's is C, a larger magnitude's at
-          // least C + 2, modulo 2^32); one isub of a shifted operand each.
-          // The flag is that test too: it holds for every denormal (the
-          // exact paths take more values, which the taint sends there
-          // anyway).
-          constexpr uint32_t C = (87u << 24) - 2;
+          // Keys 1 - (bits << 1), one isub of a shifted operand each: a
+          // zero's is 1, the least, and a nonzero value's 2^32 + 1 - 2|x|,
+          // larger the smaller its magnitude. The largest key tells both
+          // tests: some value denormal (2|x| <= 0xFFFFFE: key at least
+          // 0xFF000003) and some value nonzero below 2^-40 (2|x| <=
+          // (87 << 24) - 2: key at least 0xA9000003).
+          Value *Max = nullptr;
           for (Instruction *V : Lanes) {
             Value *X = B.CreateSub(
-                B.getInt32(C), B.CreateShl(B.CreateBitCast(V, B.getInt32Ty()), 1));
-            Min = Min ? B.CreateBinaryIntrinsic(Intrinsic::umin, Min, X) : X;
+                B.getInt32(1), B.CreateShl(B.CreateBitCast(V, B.getInt32Ty()), 1));
+            Max = Max ? B.CreateBinaryIntrinsic(Intrinsic::umax, Max, X) : X;
           }
-          Flag = B.CreateICmpULT(Min, B.getInt32(C - 1));
+          Flag = B.CreateICmpUGT(Max, B.getInt32(0xFF000002));
+          Value *Tiny = B.CreateICmpUGT(Max, B.getInt32(0xA9000002));
           if (!Taint) {
             IRBuilder<> EB(&*F.getEntryBlock().getFirstInsertionPt());
             Taint = EB.CreateAlloca(EB.getInt1Ty());
             EB.CreateStore(EB.getFalse(), Taint);
           }
-          B.CreateStore(B.CreateOr(B.CreateLoad(B.getInt1Ty(), Taint), Flag),
+          B.CreateStore(B.CreateOr(B.CreateLoad(B.getInt1Ty(), Taint), Tiny),
                         Taint);
         } else {
         // Some value denormal: (bits << 1) - 2 below 0xFFFFFE (a zero's is
