@@ -1582,9 +1582,13 @@ static Value *operandDenormal(Value *V, Value *VB, SoftFloat &SF) {
   return SF.isDenormal(VB);
 }
 
+/// A test, in the slow path, of the hardware result being right after all
+/// (nullptr: none): the slow computation goes behind it.
+using RightFn = function_ref<Value *(SoftFloat &, IRBuilderBase &)>;
+
 template <typename CondFn, typename SlowFn>
 static void lowerWithSlowPath(Instruction &I, CondFn BuildCond,
-                              SlowFn BuildSlow) {
+                              SlowFn BuildSlow, RightFn Right = nullptr) {
   SmallVector<Use *, 4> Uses;
   for (Use &U : I.uses())
     Uses.push_back(&U);
@@ -1605,10 +1609,28 @@ static void lowerWithSlowPath(Instruction &I, CondFn BuildCond,
   Instruction *ThenTerm = SplitBlockAndInsertIfThen(
       Cond, Next->getIterator(), false,
       MDBuilder(I.getContext()).createUnlikelyBranchWeights());
-  B.SetInsertPoint(ThenTerm);
-  Value *Slow = BuildSlow(SF, B);
   BasicBlock *Then = ThenTerm->getParent();
   BasicBlock *Head = Then->getSinglePredecessor();
+  Value *Slow;
+  if (Right) {
+    // Then: if (!Right) { Slow }; the hardware result otherwise
+    B.SetInsertPoint(ThenTerm);
+    Value *OK = Right(SF, B);
+    Instruction *SlowTerm =
+        SplitBlockAndInsertIfThen(B.CreateNot(OK), ThenTerm->getIterator(), false);
+    B.SetInsertPoint(SlowTerm);
+    Value *S = BuildSlow(SF, B);
+    B.SetInsertPoint(ThenTerm);
+    PHINode *P = B.CreatePHI(I.getType(), 2);
+    P->addIncoming(&I, Then);
+    P->addIncoming(S, SlowTerm->getParent());
+    Slow = P;
+    Then = ThenTerm->getParent();
+  } else {
+    B.SetInsertPoint(ThenTerm);
+    Slow = BuildSlow(SF, B);
+    Then = ThenTerm->getParent();
+  }
   B.SetInsertPoint(Next->getParent(), Next->getParent()->begin());
   PHINode *Phi = B.CreatePHI(I.getType(), 2);
   Phi->addIncoming(&I, Head);
@@ -1616,6 +1638,12 @@ static void lowerWithSlowPath(Instruction &I, CondFn BuildCond,
   for (Use *U : Uses)
     U->set(Phi);
 }
+
+static cl::opt<bool> AddZerosHardware(
+    "agx-ieee-add-zeros-hardware", cl::init(true), cl::Hidden,
+    cl::desc("IEEE additions: the slow path tests for two zero operands "
+             "first (a sum of zeros, ReLU's or padding's, the hardware gets "
+             "right) and skips the software addition for them"));
 
 /// Replace I by the result of BuildFast, or of BuildSlow (in a conditional
 /// block) where BuildFast says that its result is not valid.
@@ -1680,6 +1708,13 @@ static cl::opt<bool> Exp2FastScale(
     "agx-ieee-exp2-fast-scale", cl::init(true), cl::Hidden,
     cl::desc("IEEE exp2: the exponent add where the result is normal, the "
              "integer scaling behind an unlikely branch for denormal results"));
+
+static cl::opt<bool> Exp2UnderflowZero(
+    "agx-ieee-exp2-underflow-zero", cl::init(true), cl::Hidden,
+    cl::desc("IEEE exp2 with a denormal-range result: +0 for n <= -151 (a "
+             "masked softmax's or attention's exponent of a huge negative "
+             "value) before the integer scaling, which is only for the "
+             "denormal results"));
 
 static cl::opt<bool> AddZeroSelect(
     "agx-ieee-add-zero-select", cl::init(true), cl::Hidden,
@@ -1766,7 +1801,15 @@ static bool lowerIEEE(Instruction &I) {
           if (Sub)
             TY.Sign = B.CreateNot(TY.Sign);
           return SF.flt(SF.convert(SF.add(TX, TY)));
-        });
+        },
+        AddZerosHardware
+            ? RightFn([&](SoftFloat &SF, IRBuilderBase &B) -> Value * {
+                // (both operands +-0: (x | y) << 1 == 0)
+                return B.CreateICmpEQ(
+                    B.CreateShl(B.CreateOr(SF.bits(X), SF.bits(Y)), 1),
+                    SF.c32(0));
+              })
+            : RightFn());
     return true;
   }
   case Instruction::FMul: {
@@ -2112,10 +2155,30 @@ static bool lowerIEEE(Instruction &I) {
           MDBuilder(I.getContext()).createUnlikelyBranchWeights());
       BasicBlock *Then = Term0->getParent(), *Head = Then->getSinglePredecessor();
       IRBuilder<> TB(Term0);
-      SoftFloat TSF(TB);
-      Term T = TSF.unpack(TSF.bits(P), false);
-      T.E = TB.CreateAdd(T.E, NI);
-      Value *Slow = TSF.flt(TSF.convert(T));
+      Value *Slow;
+      if (Exp2UnderflowZero) {
+        // (n <= -151: 2^f 2^n <= 2^-150, half the least denormal at most,
+        // rounds to +0 (a tie to even): the integer scaling only above)
+        Instruction *Term1 = SplitBlockAndInsertIfThen(
+            TB.CreateICmpSGT(NI, TB.getInt32(-151)), Term0->getIterator(),
+            false);
+        IRBuilder<> SB(Term1);
+        SoftFloat SSF(SB);
+        Term T = SSF.unpack(SSF.bits(P), false);
+        T.E = SB.CreateAdd(T.E, NI);
+        Value *S = SSF.flt(SSF.convert(T));
+        TB.SetInsertPoint(Term0);
+        PHINode *P1 = TB.CreatePHI(TB.getFloatTy(), 2);
+        P1->addIncoming(SSF.fconst(0.0f), Then);
+        P1->addIncoming(S, Term1->getParent());
+        Slow = P1;
+        Then = Term0->getParent();
+      } else {
+        SoftFloat TSF(TB);
+        Term T = TSF.unpack(TSF.bits(P), false);
+        T.E = TB.CreateAdd(T.E, NI);
+        Slow = TSF.flt(TSF.convert(T));
+      }
       BasicBlock *Join = Term0->getSuccessor(0);
       B.SetInsertPoint(Join, Join->getFirstInsertionPt());
       PHINode *Phi = B.CreatePHI(B.getFloatTy(), 2);

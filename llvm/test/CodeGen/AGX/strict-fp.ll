@@ -11,8 +11,18 @@
 ; CHECK:         %add = fadd float %a, %b
 ; CHECK:         fcmp olt float {{.*}}, f0x0D000000
 ; CHECK:         br i1 {{.*}}, label %[[SLOW:[0-9]+]], label %[[JOIN:[0-9]+]]
+; Two zero operands (a sum of zeros) take the hardware result
+; (-agx-ieee-add-zeros-hardware): (a | b) << 1 == 0 skips the software sum.
+; CHECK:       [[SLOW]]:
+; CHECK:         [[OR:%[0-9]+]] = or i32
+; CHECK-NEXT:    [[SHL:%[0-9]+]] = shl i32 [[OR]], 1
+; CHECK-NEXT:    [[ZEROS:%[0-9]+]] = icmp eq i32 [[SHL]], 0
+; CHECK-NEXT:    [[NZ:%[0-9]+]] = xor i1 [[ZEROS]], true
+; CHECK-NEXT:    br i1 [[NZ]], label %{{[0-9]+}}, label %[[END:[0-9]+]]
+; CHECK:       [[END]]:
+; CHECK-NEXT:    phi float [ %add, %[[SLOW]] ], [ %{{[0-9]+}}, %{{[0-9]+}} ]
 ; CHECK:       [[JOIN]]:
-; CHECK-NEXT:    %[[SUM:[0-9]+]] = phi float [ %add, %0 ], [ %{{[0-9]+}}, %[[SLOW]] ]
+; CHECK-NEXT:    %[[SUM:[0-9]+]] = phi float [ %add, %0 ], [ %{{[0-9]+}}, %[[END]] ]
 ; CHECK-NEXT:    %[[NAN:[0-9]+]] = fcmp uno float %[[SUM]], %[[SUM]]
 ; CHECK-NEXT:    select i1 %[[NAN]], float +nan(0x3FFFFF), float %[[SUM]]
 ; CHECK:         fdiv float %{{[0-9]+}}, %c, !agx.exact

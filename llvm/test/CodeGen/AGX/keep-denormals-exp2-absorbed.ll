@@ -21,9 +21,18 @@ define agx_kernel void @sigmoid_den(ptr addrspace(1) %out, float %x) #0 {
   ret void
 }
 
-; Another use keeps the scaling.
+; Another use keeps the scaling, for denormal results only: n <= -151 gives +0
+; first (-agx-ieee-exp2-underflow-zero).
 ; CHECK-LABEL: define agx_kernel void @kept(
-; CHECK:         br i1
+; CHECK:         [[N:%[0-9]+]] = fptosi float
+; CHECK:         icmp sge i32 [[N]], -126
+; CHECK:         br i1 {{.*}}, label %[[DEN:[0-9]+]], label %[[JOIN:[0-9]+]], !prof
+; CHECK:       [[DEN]]:
+; CHECK-NEXT:    [[ABOVE:%[0-9]+]] = icmp sgt i32 [[N]], -151
+; CHECK-NEXT:    br i1 [[ABOVE]], label %[[SCALE:[0-9]+]], label %[[END:[0-9]+]]
+; CHECK:       [[END]]:
+; CHECK-NEXT:    phi float [ 0.000000e+00, %[[DEN]] ], [ %{{[0-9]+}}, %[[SCALE]] ]
+; CHECK:       [[JOIN]]:
 
 define agx_kernel void @kept(ptr addrspace(1) %out, float %x) #0 {
   %e = call afn float @llvm.exp2.f32(float %x), !agx.keep-denormals !0
