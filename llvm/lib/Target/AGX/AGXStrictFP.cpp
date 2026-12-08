@@ -1412,23 +1412,30 @@ static thread_local AllocaInst *Taint = nullptr;
 /// Every finite value of an operation is a multiple of 2^-126 (and so are its
 /// float operands) while the taint is clear.
 static thread_local SmallPtrSet<const Instruction *, 32> GranSafeOps;
-/// The taint loaded for the run being collected.
-static thread_local Value *RunTaint = nullptr;
+/// Whether the run being collected has an operation whose result test the
+/// taint stands for (loaded once, where the run's check is: after the taint
+/// stores of every load group its operations use, which may come between
+/// them).
+static thread_local bool RunTaint = false;
 
 static cl::opt<bool> GranSafeSingle(
     "agx-ieee-gran-safe-single", cl::init(true), cl::Hidden,
     cl::desc("Operations lowered one at a time (outside IEEE runs) also "
              "replace their result test with the load-group taint"));
 
+static cl::opt<bool> GranSafeOperands(
+    "agx-ieee-gran-safe-operands", cl::init(true), cl::Hidden,
+    cl::desc("An fma whose result test the taint stands for drops its "
+             "operands' denormal tests too"));
+
 /// The taint for operation I's condition at B (nullptr: I is not one whose
-/// result test the taint stands for; a null Constant: the run has it).
+/// result test the taint stands for; false in a run, whose check has it).
 static Value *granSafe(const Instruction &I, IRBuilderBase &B) {
   if (!Taint || !GranSafeOps.contains(&I))
     return nullptr;
   if (SPMode == SlowPathMode::Collect) {
-    if (RunTaint)
-      return B.getFalse();
-    return RunTaint = B.CreateLoad(B.getInt1Ty(), Taint);
+    RunTaint = true;
+    return B.getFalse();
   }
   if (!GranSafeSingle)
     return nullptr;
@@ -1895,9 +1902,10 @@ static bool lowerIEEE(Instruction &I) {
           if (!Den)
             Den = B.getFalse();
           // (multiples of 2^-126 while no tested load was tiny: the
-          // thread's taint flag stands for the result test)
+          // thread's taint flag stands for the result test, and for the
+          // operands' tests too, nonzero operands being at least 2^-126)
           if (Value *T = granSafe(I, B)) {
-            Den = isa<Constant>(Den) ? T : B.CreateOr(Den, T);
+            Den = GranSafeOperands || isa<Constant>(Den) ? T : B.CreateOr(Den, T);
             if (Value *P = chainPrev())
               return B.CreateSelect(Den, B.getTrue(), P);
             return Den;
@@ -2465,7 +2473,7 @@ static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
   FlagsInRun.clear();
   FlagRuns.clear();
   GroupFlagsInRun.clear();
-  RunTaint = nullptr;
+  RunTaint = false;
   {
     DenseMap<RunJoin *, unsigned> Count;
     SmallPtrSet<Value *, 16> Seen;
@@ -2504,6 +2512,15 @@ static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
     SPInvalid.clear();
   }
   SPMode = SlowPathMode::Normal;
+  if (RunTaint) {
+    IRBuilder<> TB(Next);
+    Value *T = TB.CreateLoad(TB.getInt1Ty(), Taint);
+    if (!Bad || (isa<Constant>(Bad) && cast<Constant>(Bad)->isNullValue()))
+      Bad = T;
+    else if (!isa<Constant>(Bad))
+      Bad = TB.CreateOr(Bad, T);
+    RunTaint = false;
+  }
   if (!Bad) {
     // (no member needs a check: x + 0, say; the copies use one another)
     for (Instruction *C : Clones)
@@ -3178,7 +3195,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
   JoinOf.clear();
   RunJoins.clear();
   GranSafeOps.clear();
-  RunTaint = nullptr;
+  RunTaint = false;
   if (Taint) {
     DominatorTree DT(F);
     PromoteMemToReg({Taint}, DT);

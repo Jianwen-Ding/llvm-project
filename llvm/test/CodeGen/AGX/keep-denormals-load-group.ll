@@ -25,12 +25,11 @@
 ; results are then multiples of 2^-126 (products of two loaded values, and
 ; their sums), test the taint, not their results.
 ; TINY-LABEL: define agx_kernel void @tile(
-; TINY:         [[DEN:%[0-9]+]] = icmp ult i32 [[MIN:%[0-9]+]], 16777214
+; TINY:         icmp ult i32 [[MIN:%[0-9]+]], 16777214
 ; TINY:         [[FLAG:%[0-9]+]] = icmp ult i32 [[MIN]], 1459617790
 ; TINY:         [[TAINT:%[0-9]+]] = or i1 false, [[FLAG]]
-; TINY:         or i1 [[DEN]], [[TAINT]]
 ; TINY-NOT:     fcmp ule float
-; TINY:         br i1 {{.*}}, !prof
+; TINY:         br i1 [[TAINT]], {{.*}}, !prof
 ; TINY:         ret void
 ; OFF-LABEL: define agx_kernel void @tile(
 ; OFF-NOT:       icmp ult i32 {{.*}}, 16777214
@@ -100,6 +99,47 @@ define agx_kernel void @arg_acc(ptr addrspace(3) %pa, ptr addrspace(3) %pb, ptr 
   %c4 = call float @llvm.fma.f32(float %a0, float %b0, float %c3), !agx.keep-denormals !0
   %c5 = call float @llvm.fma.f32(float %a1, float %b1, float %c4), !agx.keep-denormals !0
   store float %c5, ptr addrspace(1) %out
+  ret void
+}
+
+; One run over two load groups (a store between them ends the first): the
+; run's check is the taint after the second group's flag, not the one before
+; it, which the second group's fmas do not see.
+; TINY-LABEL: define agx_kernel void @two_groups(
+; TINY:         icmp ult i32 {{.*}}, 1459617790
+; TINY:         [[F2:%[0-9]+]] = icmp ult i32 {{.*}}, 1459617790
+; TINY:         [[T2:%[0-9]+]] = or i1 {{.*}}, [[F2]]
+; TINY-NOT:     fcmp ule float
+; TINY:         br i1 [[T2]], {{.*}}, !prof
+; TINY:         ret void
+
+define agx_kernel void @two_groups(ptr addrspace(3) %pa, ptr addrspace(3) %pb, ptr addrspace(3) %pc, ptr addrspace(3) %pd, ptr addrspace(1) %out, ptr addrspace(1) %side) #0 {
+  %a = load <2 x float>, ptr addrspace(3) %pa, align 8
+  %a0 = extractelement <2 x float> %a, i64 0
+  %a1 = extractelement <2 x float> %a, i64 1
+  %b = load <2 x float>, ptr addrspace(3) %pb, align 8
+  %b0 = extractelement <2 x float> %b, i64 0
+  %b1 = extractelement <2 x float> %b, i64 1
+  %c0 = call float @llvm.fma.f32(float %a0, float %b0, float 0.0), !agx.keep-denormals !0
+  %c1 = call float @llvm.fma.f32(float %a0, float %b1, float %c0), !agx.keep-denormals !0
+  %c2 = call float @llvm.fma.f32(float %a1, float %b0, float %c1), !agx.keep-denormals !0
+  %c3 = call float @llvm.fma.f32(float %a1, float %b1, float %c2), !agx.keep-denormals !0
+  %c4 = call float @llvm.fma.f32(float %a0, float %b0, float %c3), !agx.keep-denormals !0
+  %c5 = call float @llvm.fma.f32(float %a1, float %b1, float %c4), !agx.keep-denormals !0
+  store i32 0, ptr addrspace(1) %side
+  %c = load <2 x float>, ptr addrspace(3) %pc, align 8
+  %e0 = extractelement <2 x float> %c, i64 0
+  %e1 = extractelement <2 x float> %c, i64 1
+  %d = load <2 x float>, ptr addrspace(3) %pd, align 8
+  %d0 = extractelement <2 x float> %d, i64 0
+  %d1 = extractelement <2 x float> %d, i64 1
+  %g0 = call float @llvm.fma.f32(float %e0, float %d0, float %c5), !agx.keep-denormals !0
+  %g1 = call float @llvm.fma.f32(float %e0, float %d1, float %g0), !agx.keep-denormals !0
+  %g2 = call float @llvm.fma.f32(float %e1, float %d0, float %g1), !agx.keep-denormals !0
+  %g3 = call float @llvm.fma.f32(float %e1, float %d1, float %g2), !agx.keep-denormals !0
+  %g4 = call float @llvm.fma.f32(float %e0, float %d0, float %g3), !agx.keep-denormals !0
+  %g5 = call float @llvm.fma.f32(float %e1, float %d1, float %g4), !agx.keep-denormals !0
+  store float %g5, ptr addrspace(1) %out
   ret void
 }
 
