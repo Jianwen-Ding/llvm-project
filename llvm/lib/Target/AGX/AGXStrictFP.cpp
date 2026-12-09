@@ -1775,6 +1775,13 @@ static cl::opt<bool> Exp2RunRange(
              "x outside [-126, 128) or NaN, so no clamp of x and no select of "
              "the hardware's result for infinities and NaN"));
 
+static cl::opt<bool> AddExactTests(
+    "agx-ieee-add-exact-tests", cl::init(true), cl::Hidden,
+    cl::desc("IEEE additions: x - x and x + x of a never denormal x keep "
+             "the hardware's; x + x tests x for a denormal; operands never "
+             "denormal test a zero sum with x != -y (no false alarms for "
+             "zeros and tiny normal operands)"));
+
 static cl::opt<bool> AddZeroSelect(
     "agx-ieee-add-zero-select", cl::init(true), cl::Hidden,
     cl::desc("IEEE x + 0: x with -0 made +0 (a select), not the hardware "
@@ -1817,6 +1824,12 @@ static bool lowerIEEE(Instruction &I) {
         return true;
       }
     }
+    // x - x: +0 (or NaN) in both, a denormal x flushed or not.
+    if (AddExactTests && X == Y && Sub)
+      return false;
+    // x + x: 2x, exact; wrong only for a denormal x.
+    if (AddExactTests && X == Y && operandNotDenormal(I, 0))
+      return false;
     // The hardware result is right unless both operands are below 2^-101:
     // otherwise the result is above 2^-102, so a denormal operand is below
     // half an ulp of it, and a cancellation of normal operands cannot reach
@@ -1824,6 +1837,13 @@ static bool lowerIEEE(Instruction &I) {
     lowerWithSlowPath(
         I,
         [&](SoftFloat &SF, IRBuilderBase &B) {
+          // (x + x: only a denormal x)
+          if (AddExactTests && X == Y) {
+            Value *T = SF.isDenormal(SF.bits(X));
+            if (Value *P = chainPrev())
+              return B.CreateSelect(T, B.getTrue(), P);
+            return T;
+          }
           Value *Limit = SF.fconst(0x1p-101f);
           auto Small = [&](Value *V) {
             return B.CreateFCmpOLT(
@@ -1848,6 +1868,17 @@ static bool lowerIEEE(Instruction &I) {
             if (Value *P = chainPrev())
               return B.CreateSelect(T, B.getTrue(), P);
             return T;
+          }
+          // (operands never denormal: the hardware's sum is the exact one
+          // unless the exact one is denormal, which the hardware flushes to
+          // zero; a zero sum is right where x = -y, the zeros included)
+          if (AddExactTests && operandNotDenormal(I, 0) &&
+              operandNotDenormal(I, 1)) {
+            Value *Zero = B.CreateFCmpOEQ(&I, ConstantFP::get(I.getType(), 0.0));
+            Value *Ne = B.CreateFCmpUNE(X, Sub ? Y : B.CreateFNeg(Y));
+            if (Value *P = chainPrev())
+              return B.CreateSelect(Zero, B.CreateSelect(Ne, B.getTrue(), P), P);
+            return B.CreateAnd(Zero, Ne);
           }
           if (Value *P = chainPrev())
             return B.CreateSelect(Small(X),
@@ -2526,6 +2557,12 @@ static bool promoteBFloat(Instruction &I, bool CanonicalNaN) {
 }
 
 
+static cl::opt<bool> JoinBackEdge(
+    "agx-ieee-join-back-edge", cl::init(true), cl::Hidden,
+    cl::desc("IEEE runs: a phi's use of a run's result counts at its incoming "
+             "block (off: the pre-E238 behaviour, wrong for loop-carried "
+             "denormals; for comparisons only)"));
+
 static cl::opt<unsigned> IEEEGroupLimit(
     "agx-ieee-group-limit", cl::init(64), cl::Hidden,
     cl::desc("IEEE binary32 operations of a basic block checked together: the "
@@ -2730,7 +2767,7 @@ static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
       if (!UI || UI == Phi)
         return false;
       const BasicBlock *At = UI->getParent();
-      if (auto *PU = dyn_cast<PHINode>(UI))
+      if (auto *PU = dyn_cast<PHINode>(UI); PU && JoinBackEdge)
         At = PU->getIncomingBlock(U);
       return At != Head && At != Then;
     });
