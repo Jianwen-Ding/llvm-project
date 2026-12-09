@@ -1844,6 +1844,13 @@ static bool lowerIEEE(Instruction &I) {
     lowerWithSlowPath(
         I,
         [&](SoftFloat &SF, IRBuilderBase &B) {
+          // (a sum of multiples of 2^-126 while no tested load was tiny:
+          // never denormal, nor are its operands)
+          if (Value *T = granSafe(I, B)) {
+            if (Value *P = chainPrev())
+              return B.CreateSelect(T, B.getTrue(), P);
+            return T;
+          }
           // (x + x: only a denormal x)
           if (AddExactTests && X == Y) {
             Value *T = SF.isDenormal(SF.bits(X));
@@ -1943,6 +1950,13 @@ static bool lowerIEEE(Instruction &I) {
             if (Value *P = chainPrev())
               return chainTiny(B, TinyL, ZV, ZV, P);
             return B.CreateAnd(TinyL, B.CreateNot(ZV));
+          }
+          // (a multiple of 2^-126 while no tested load was tiny, as are
+          // its operands: the taint stands for all the tests)
+          if (Value *T = granSafe(I, B)) {
+            if (Value *P = chainPrev())
+              return B.CreateSelect(T, B.getTrue(), P);
+            return T;
           }
           // A product at most 2^-125 (or NaN) of nonzero operands.
           Value *Tiny = B.CreateFCmpULE(
@@ -3041,6 +3055,21 @@ static cl::opt<bool> LoadGroupTiny(
              "two such values and sums of them, an accumulator's phi) tested "
              "on the taint, not on their results"));
 
+static cl::opt<bool> GranConversions(
+    "agx-ieee-gran-conversions", cl::init(true), cl::Hidden,
+    cl::desc("Granularities: a half extended to float is a multiple of "
+             "2^-24, an integer converted to float of 1"));
+
+static cl::opt<bool> GranSafeMul(
+    "agx-ieee-gran-safe-mul", cl::init(true), cl::Hidden,
+    cl::desc("Products, sums and differences whose results are multiples of "
+             "2^-126 while the taint is clear test the taint, as such fmas "
+             "do"));
+
+static cl::opt<unsigned> LoadGroupUsesPerLane(
+    "agx-ieee-load-group-uses-per-lane", cl::init(2), cl::Hidden,
+    cl::desc("Load groups need this many factor uses per lane (plus 2)"));
+
 /// Granularities (every finite value of v a multiple of 2^g) of the float
 /// values, assuming the taint clear: tested loads 2^-63, constants their own,
 /// sums the smaller, products the sum; an optimistic fixed point (phis).
@@ -3093,6 +3122,14 @@ static void recordGranSafe(Function &F) {
       return std::min(O(0), O(1));
     case Instruction::FMul:
       return Add(O(0), O(1));
+    case Instruction::FPExt:
+      // (every half, a denormal one too, is a multiple of 2^-24)
+      return GranConversions && I.getOperand(0)->getType()->isHalfTy()
+                 ? -24
+                 : Any;
+    case Instruction::SIToFP:
+    case Instruction::UIToFP:
+      return GranConversions ? 0 : Any;
     default:
       break;
     }
@@ -3125,11 +3162,14 @@ static void recordGranSafe(Function &F) {
     }
   }
   for (Instruction *I : Vals) {
+    bool Mul = GranSafeMul && (I->getOpcode() == Instruction::FMul ||
+                               I->getOpcode() == Instruction::FAdd ||
+                               I->getOpcode() == Instruction::FSub);
     if (getIntrinsicID(*I) != Intrinsic::fma &&
-        getIntrinsicID(*I) != Intrinsic::fmuladd)
+        getIntrinsicID(*I) != Intrinsic::fmuladd && !Mul)
       continue;
     bool Ok = Of(I) >= -126;
-    for (unsigned K = 0; K < 3 && Ok; ++K)
+    for (unsigned K = 0; K < (Mul ? 2u : 3u) && Ok; ++K)
       Ok = Of(I->getOperand(K)) >= -126;
     if (Ok)
       GranSafeOps.insert(I);
@@ -3344,7 +3384,8 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
     SmallVector<Instruction *, 16> Lanes;
     unsigned Uses = 0;
     auto Flush = [&]() {
-      if (Group.size() && Uses >= 2 * Lanes.size() + 2) {
+      if (Group.size() && Uses >= LoadGroupUsesPerLane * Lanes.size() +
+                                  (LoadGroupUsesPerLane > 1 ? 2 : 0)) {
         Instruction *IP = Group.front();
         for (LoadInst *L : drop_begin(Group)) {
           L->moveAfter(IP);
