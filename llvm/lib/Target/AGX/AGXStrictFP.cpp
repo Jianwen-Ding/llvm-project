@@ -1769,6 +1769,13 @@ static cl::opt<bool> Exp2UnderflowZero(
              "value) before the integer scaling, which is only for the "
              "denormal results"));
 
+static cl::opt<bool> Exp2Approx(
+    "agx-ieee-exp2-approx", cl::init(true), cl::Hidden,
+    cl::desc("IEEE afn exp2 (fast mode's ex2.approx): the hardware's 2^x, "
+             "which reads x in fixed point with 23 fraction bits, and one fma "
+             "for a negative x's bias, where the result is normal; the "
+             "integer scaling only for x <= -126"));
+
 static cl::opt<bool> Exp2RunRange(
     "agx-ieee-exp2-run-range", cl::init(false), cl::Hidden,
     cl::desc("IEEE exp2 in a run checked together: the run's exact path for "
@@ -2199,6 +2206,57 @@ static bool lowerIEEE(Instruction &I) {
                  C->isFiniteNonZero() &&
                  abs(*C) >= APFloat(0x1p-100f);
         });
+    if (Exp2Approx && Exp2FastScale && II->hasApproxFunc()) {
+      // (x <= -126: the hardware's 2^x is denormal, flushed to +0, or for
+      // x = -126 one unit low (a negative x's fixed point is a ones'
+      // complement); NaN and infinities as the hardware gives them. Users
+      // that absorb a denormal take the hardware's +0.)
+      // A negative x that is a multiple of 2^-23 (every one below -1) reads
+      // one unit low: 2^x (1 - ln2 2^-23) before the table's rounding. The
+      // fma r + r (ln2 2^-23) for x < 0 takes the bias out (at most 1.53 ulp
+      // from 2^x over [-126, 128), against 2.25 without it and 2.04 for
+      // 2^f 2^n).
+      Value *Bias = B.CreateSelect(B.CreateFCmpOLT(X, SF.fconst(0.0f)),
+                                   SF.fconst(0x1.62e43p-24f),
+                                   SF.fconst(0.0f));
+      Value *Fixed = B.CreateIntrinsic(Intrinsic::fma, {B.getFloatTy()},
+                                       {&I, Bias, &I});
+      auto SetUses = [&](Value *V) {
+        for (Use *U : Uses)
+          U->set(V);
+      };
+      if (Absorbed) {
+        SetUses(Fixed);
+        return true;
+      }
+      Value *Den = B.CreateFCmpOLE(X, SF.fconst(-126.0f));
+      if (SPMode == SlowPathMode::Collect) {
+        SPInvalid.push_back(Den);
+        SetUses(Fixed);
+        return true;
+      }
+      BasicBlock *Head = I.getParent();
+      Instruction *Br = SplitBlockAndInsertIfThen(
+          Den, &*B.GetInsertPoint(), false,
+          MDBuilder(I.getContext()).createUnlikelyBranchWeights());
+      IRBuilder<> TB(Br);
+      SoftFloat TSF(TB);
+      Value *XC =
+          TB.CreateBinaryIntrinsic(Intrinsic::maxnum, X, TSF.fconst(-160.0f));
+      Value *N = TB.CreateUnaryIntrinsic(Intrinsic::floor, XC);
+      Value *P = TB.CreateIntrinsic(ID, {TB.getFloatTy()},
+                                    {TB.CreateFSub(XC, N)});
+      Term T = TSF.unpack(TSF.bits(P), false);
+      T.E = TB.CreateAdd(T.E, TB.CreateFPToSI(N, TB.getInt32Ty()));
+      Value *Slow = TSF.flt(TSF.convert(T));
+      BasicBlock *Join = Br->getSuccessor(0);
+      IRBuilder<> JB(Join, Join->getFirstInsertionPt());
+      PHINode *Phi = JB.CreatePHI(JB.getFloatTy(), 2);
+      Phi->addIncoming(Fixed, Head);
+      Phi->addIncoming(Slow, Br->getParent());
+      SetUses(Phi);
+      return true;
+    }
     if (Exp2RunRange && Exp2FastScale && !Absorbed &&
         SPMode == SlowPathMode::Collect) {
       // (in a run checked together: the exponent add for -126 <= x < 128,
