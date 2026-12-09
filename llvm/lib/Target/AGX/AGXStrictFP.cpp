@@ -2723,10 +2723,16 @@ static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
     PHINode *Phi = B.CreatePHI(F->getType(), 2);
     Phi->addIncoming(F, Head);
     Phi->addIncoming(E, Then);
+    // (a phi's use is at the end of its incoming block: a loop header's phi
+    // in Head takes the run's result over the back edge from the join on)
     F->replaceUsesWithIf(Phi, [&](Use &U) {
       auto *UI = dyn_cast<Instruction>(U.getUser());
-      return UI && UI != Phi && UI->getParent() != Head &&
-             UI->getParent() != Then;
+      if (!UI || UI == Phi)
+        return false;
+      const BasicBlock *At = UI->getParent();
+      if (auto *PU = dyn_cast<PHINode>(UI))
+        At = PU->getIncomingBlock(U);
+      return At != Head && At != Then;
     });
     if (Phi->use_empty()) {
       Phi->eraseFromParent();
