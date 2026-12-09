@@ -3070,6 +3070,16 @@ static cl::opt<bool> GranSafeMul(
              "2^-126 while the taint is clear test the taint, as such fmas "
              "do"));
 
+static cl::opt<bool> LoadGroupAddUses(
+    "agx-ieee-load-group-add-uses", cl::init(true), cl::Hidden,
+    cl::desc("Load groups count additions and subtractions of the loaded "
+             "values as uses too (their granularities under the taint)"));
+
+static cl::opt<bool> LoadGroupStoredAny(
+    "agx-ieee-load-group-stored-any", cl::init(true), cl::Hidden,
+    cl::desc("A load group of threadgroup arrays whose stores are tested "
+             "(one flag load) forms at any number of uses"));
+
 static cl::opt<bool> LoadGroupConvFactors(
     "agx-ieee-load-group-conv-factors", cl::init(true), cl::Hidden,
     cl::desc("Load groups also where every lane is a factor of a product "
@@ -3282,6 +3292,11 @@ static bool loadedScalars(LoadInst &L, SmallVectorImpl<Instruction *> &Out) {
 /// become comparisons and the flag goes in the condition once per run.
 /// Loads of a group are brought together first (nothing writes memory
 /// between them, and their addresses are there before the first).
+static cl::opt<bool> TGStoreIntData(
+    "agx-ieee-tg-store-int-data", cl::init(true), cl::Hidden,
+    cl::desc("-agx-ieee-tg-store-tests also for stores of integer words "
+             "(floats copied as words), tested as the floats of their bits"));
+
 static cl::opt<bool> TGStoreTests(
     "agx-ieee-tg-store-tests", cl::init(true), cl::Hidden,
     cl::desc("IEEE binary32 load groups of threadgroup arrays that only "
@@ -3331,6 +3346,17 @@ static void testThreadgroupStores(Function &F) {
     auto *VT = dyn_cast<FixedVectorType>(T);
     return VT && VT->getElementType()->isFloatTy();
   };
+  // (integer data of whole words, up to 4: the float vector of its bits)
+  auto AsFloats = [&](Type *T) -> Type * {
+    if (!TGStoreIntData || !(T->isIntegerTy() || (isa<FixedVectorType>(T) &&
+                             T->getScalarType()->isIntegerTy())))
+      return nullptr;
+    unsigned Bits = T->getPrimitiveSizeInBits().getFixedValue();
+    if (Bits % 32 || Bits > 128)
+      return nullptr;
+    Type *F = Type::getFloatTy(T->getContext());
+    return Bits == 32 ? F : FixedVectorType::get(F, Bits / 32);
+  };
   SmallVector<StoreInst *, 8> Stores;
   for (GlobalVariable &GV : F.getParent()->globals()) {
     if (GV.getAddressSpace() != 3 || GV.use_empty())
@@ -3361,7 +3387,8 @@ static void testThreadgroupStores(Function &F) {
           Loads |= L->isSimple() && IsF32Data(L->getType()), OK &= IsF32Data(L->getType());
         else if (auto *St = dyn_cast<StoreInst>(I);
                  St && St->getPointerOperand() == P && St->isSimple() &&
-                 IsF32Data(St->getValueOperand()->getType()))
+                 (IsF32Data(St->getValueOperand()->getType()) ||
+                  AsFloats(St->getValueOperand()->getType())))
           S.push_back(const_cast<StoreInst *>(St));
         else
           OK = false;
@@ -3387,7 +3414,12 @@ static void testThreadgroupStores(Function &F) {
       cast<Instruction>(EB.CreateIntrinsic(Intrinsic::agx_threadgroup_barrier, {})));
   for (StoreInst *St : Stores) {
     IRBuilder<> B(St);
-    Value *Tiny = B.CreateICmpUGT(maxTinyKey(B, St->getValueOperand()),
+    // (integer data, a struct of floats copied as words: its bits as the
+    // floats the loads read)
+    Value *V = St->getValueOperand();
+    if (!IsF32Data(V->getType()))
+      V = B.CreateBitCast(V, AsFloats(V->getType()));
+    Value *Tiny = B.CreateICmpUGT(maxTinyKey(B, V),
                                   B.getInt32(0xA9000002));
     // (word 0 the flag, word 1 a scratch word for the other stores)
     Value *Slot = B.CreateInBoundsGEP(
@@ -3417,6 +3449,43 @@ static void dropUnusedStoreTests() {
   StoreTested.clear();
 }
 
+/// Load groups only the additions' uses or a tested store's flag formed,
+/// with the instructions their tests added.
+struct TentativeGroup {
+  SmallVector<Instruction *, 8> Lanes;
+  SmallVector<Instruction *, 16> Created;
+};
+static thread_local SmallVector<TentativeGroup, 4> Tentative;
+
+static void recordGranSafe(Function &F);
+
+/// Removes the tentative groups none of whose values an operation testing
+/// the taint uses (their tests would cost and replace nothing).
+static void pruneTentativeGroups(Function &F) {
+  if (Tentative.empty())
+    return;
+  bool Pruned = false;
+  for (TentativeGroup &G : Tentative) {
+    bool Used = any_of(G.Lanes, [](Instruction *V) {
+      return any_of(V->users(), [](User *U) {
+        auto *I = dyn_cast<Instruction>(U);
+        return I && GranSafeOps.contains(I);
+      });
+    });
+    if (Used)
+      continue;
+    for (Instruction *V : G.Lanes)
+      GroupFlagOf.erase(V);
+    for (Instruction *C : reverse(G.Created))
+      if (C->use_empty())
+        C->eraseFromParent();
+    Pruned = true;
+  }
+  Tentative.clear();
+  if (Pruned)
+    recordGranSafe(F);
+}
+
 static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
   GroupFlagOf.clear();
   SmallPtrSet<const Instruction *, 32> Ops;
@@ -3424,14 +3493,17 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
     if (I->hasMetadata(KeepDenormalsTag) && isF32(I) &&
         (I->getOpcode() == Instruction::FMul ||
          getIntrinsicID(*I) == Intrinsic::fma ||
-         getIntrinsicID(*I) == Intrinsic::fmuladd))
+         getIntrinsicID(*I) == Intrinsic::fmuladd ||
+         (LoadGroupAddUses && (I->getOpcode() == Instruction::FAdd ||
+                               I->getOpcode() == Instruction::FSub))))
       Ops.insert(I);
   if (Ops.empty())
     return false;
   // Uses of V as a factor (not already known not denormal).
   // (CU: those whose other factor is a half or an integer converted to
   // float)
-  auto FactorUses = [&](Instruction *V, unsigned *CU = nullptr) {
+  auto FactorUses = [&](Instruction *V, unsigned *CU = nullptr,
+                        unsigned *MU = nullptr) {
     unsigned N = 0;
     for (Use &U : V->uses())
       if (auto *UI = dyn_cast<Instruction>(U.getUser());
@@ -3440,6 +3512,9 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
         if (neverDenormal(V, Visiting))
           continue;
         ++N;
+        if (MU && UI->getOpcode() != Instruction::FAdd &&
+            UI->getOpcode() != Instruction::FSub)
+          ++*MU;
         Value *O = U.getOperandNo() <= 1
                        ? UI->getOperand(1 - U.getOperandNo())
                        : nullptr;
@@ -3454,11 +3529,26 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
   for (BasicBlock &BB : F) {
     SmallVector<LoadInst *, 4> Group;
     SmallVector<Instruction *, 16> Lanes;
-    unsigned Uses = 0, ConvUses = 0;
+    unsigned Uses = 0, ConvUses = 0, MulUses = 0;
     auto Flush = [&]() {
-      if (Group.size() && (Uses >= 2 * Lanes.size() + 2 ||
-                           (LoadGroupConvFactors && LoadGroupTiny &&
-                            ConvUses >= Lanes.size()))) {
+      bool Stored = LoadGroupStoredAny && StoreTestedFlag &&
+                    all_of(Lanes, [](Instruction *V) {
+                      auto *L = dyn_cast<LoadInst>(V);
+                      if (!L)
+                        L = cast<LoadInst>(
+                            cast<ExtractElementInst>(V)->getVectorOperand());
+                      return StoreTested.contains(
+                          getUnderlyingObject(L->getPointerOperand()));
+                    });
+      bool Conv = LoadGroupConvFactors && LoadGroupTiny &&
+                  ConvUses >= Lanes.size();
+      // (a group only the new rules form, additions' uses or a tested
+      // store's flag at few uses, stays only where an operation of its
+      // values then tests the taint: see pruneTentativeGroups)
+      bool Old = MulUses >= 2 * Lanes.size() + 2 || Conv;
+      if (Group.size() && (Old || Uses >= 2 * Lanes.size() + 2 ||
+                           (Stored && Uses))) {
+        Instruction *Mark = nullptr;
         Instruction *IP = Group.front();
         for (LoadInst *L : drop_begin(Group)) {
           L->moveAfter(IP);
@@ -3470,6 +3560,8 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
             IP = V;
           }
         IRBuilder<> B(IP->getNextNode());
+        Instruction *After = IP->getNextNode();
+        Mark = IP;
         Value *Min = nullptr, *Flag;
         bool FromStores = StoreTestedFlag && all_of(Lanes, [](Instruction *V) {
           auto *L = dyn_cast<LoadInst>(V);
@@ -3537,19 +3629,26 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
         }
         for (Instruction *V : Lanes)
           GroupFlagOf[V] = Flag;
+        if (!Old) {
+          Tentative.emplace_back();
+          Tentative.back().Lanes.assign(Lanes.begin(), Lanes.end());
+          for (Instruction *C = Mark->getNextNode(); C != After;
+               C = C->getNextNode())
+            Tentative.back().Created.push_back(C);
+        }
         Changed = true;
       }
       Group.clear();
       Lanes.clear();
-      Uses = ConvUses = 0;
+      Uses = ConvUses = MulUses = 0;
     };
     for (Instruction &I : make_early_inc_range(BB)) {
       auto *L = dyn_cast<LoadInst>(&I);
       SmallVector<Instruction *, 4> S;
-      unsigned N = 0, CN = 0;
+      unsigned N = 0, CN = 0, MN = 0;
       if (L && loadedScalars(*L, S))
         for (Instruction *V : S)
-          N += FactorUses(V, &CN);
+          N += FactorUses(V, &CN, &MN);
       if (!L || !N) {
         if (!Group.empty() && (I.mayWriteToMemory() || I.mayHaveSideEffects()))
           Flush();
@@ -3565,6 +3664,7 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
       append_range(Lanes, S);
       Uses += N;
       ConvUses += CN;
+      MulUses += MN;
     }
     Flush();
   }
@@ -3714,11 +3814,15 @@ bool AGXStrictFP::runOnFunction(Function &F) {
   Taint = nullptr;
   GroupFlagOf.clear();
   if (LoadGroupTests && KeepDenormals) {
+    Tentative.clear();
     testThreadgroupStores(F);
     Changed |= groupLoadTests(F, Worklist);
+    recordGranSafe(F);
+    pruneTentativeGroups(F);
     dropUnusedStoreTests();
+  } else {
+    recordGranSafe(F);
   }
-  recordGranSafe(F);
 
   recordOperandRanges(Worklist);
   recordInvariantAddOperands(F, Worklist);
