@@ -31,6 +31,7 @@
 #include "llvm/CodeGen/RegisterPressure.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IRBuilder.h"
@@ -405,6 +406,14 @@ static cl::opt<unsigned> AGXSchedLoadsFirstLimit(
              "that order again with at most this many device loads ahead of "
              "their first reader (0: off)"));
 
+static cl::opt<unsigned> AGXSchedKeepLoadsAhead(
+    "agx-sched-keep-loads-ahead", cl::init(8), cl::Hidden,
+    cl::desc("A region of at least this many device loads (0: off) whose "
+             "original order issues them all before any reader of one, and "
+             "whose free order moves one behind such a reader, takes the "
+             "original order with its loads first (as agx-sched-original-"
+             "order-loads-first, with its occupancy checks)"));
+
 namespace {
 /// Picks the region's instructions in their order before the first
 /// scheduling (top-down; that order is a topological one of the DAG).
@@ -673,7 +682,41 @@ public:
               CoreGroups(After))
         Threads = Core = false;
     }
-    if (After <= Before || (!Threads && !Core))
+    // (all the loads ahead of their readers in the original order, not in
+    // the free one: a dot product's next keys behind its SIMD-group
+    // reduction, the loads then waited for one by one, L16-E246)
+    bool KeepAhead = false;
+    if (AGXSchedKeepLoadsAhead && DeviceLoads >= AGXSchedKeepLoadsAhead &&
+        !Threads) {
+      auto Ahead = [&](ArrayRef<MachineInstr *> Order) {
+        SmallSet<Register, 32> Defs;
+        for (MachineInstr *MI : Order)
+          if (isAGXDeviceLoad(*MI))
+            for (const MachineOperand &MO : MI->defs())
+              if (MO.isReg())
+                Defs.insert(MO.getReg());
+        unsigned LastLoad = 0, FirstReader = ~0u;
+        for (unsigned I = 0; I < Order.size(); ++I) {
+          if (isAGXDeviceLoad(*Order[I]))
+            LastLoad = I;
+          else if (FirstReader == ~0u &&
+                   any_of(Order[I]->uses(), [&](const MachineOperand &MO) {
+                     return MO.isReg() && Defs.count(MO.getReg());
+                   }))
+            FirstReader = I;
+        }
+        return LastLoad < FirstReader;
+      };
+      SmallVector<MachineInstr *, 64> Orig(Index.size()), Now;
+      for (auto &[MI, I] : Index)
+        Orig[I] = const_cast<MachineInstr *>(MI);
+      for (MachineInstr &MI : make_range(RegionBegin, RegionEnd))
+        Now.push_back(&MI);
+      KeepAhead = Now.size() == Orig.size() && Ahead(Orig) && !Ahead(Now);
+      LLVM_DEBUG(dbgs() << "agx-occupancy keep loads ahead " << KeepAhead
+                        << "\n");
+    }
+    if (!KeepAhead && (After <= Before || (!Threads && !Core)))
       return;
     // the original order again, through the scheduler's own moves; in a
     // region without barriers or threadgroup accesses its ready device loads

@@ -1,6 +1,6 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-gran-conversions=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-gran-shuffles < %s | FileCheck %s --check-prefix=SHUF
+; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-gran-shuffles=0 < %s | FileCheck %s --check-prefix=NOSHUF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
 
 ; Dequantized dot products: loaded floats (a load group, its values tested
@@ -38,13 +38,13 @@ define agx_kernel void @dequant(ptr addrspace(1) %px, ptr addrspace(1) %out, hal
 ; A sum of halves extended to float (multiples of 2^-24 whatever the inputs,
 ; -agx-ieee-gran-unconditional) reduced across the SIMD-group: the shuffled
 ; value is another lane's of the same float, so the additions need no test
-; (-agx-ieee-gran-shuffles, off by default: L16-E245).
-; SHUF-LABEL: define agx_kernel void @reduce_halves(
-; SHUF-NOT:     f0x0D000000
-; SHUF-NOT:     br i1
-; SHUF:         ret void
+; (-agx-ieee-gran-shuffles, L16-E245, E246).
 ; CHECK-LABEL: define agx_kernel void @reduce_halves(
-; CHECK:         %r = fadd float %s, %t, !agx.keep-denormals
+; CHECK-NOT:     f0x0D000000
+; CHECK-NOT:     br i1
+; CHECK:         ret void
+; NOSHUF-LABEL: define agx_kernel void @reduce_halves(
+; NOSHUF:         %r = fadd float %s, %t, !agx.keep-denormals
 ; OFF-LABEL: define agx_kernel void @reduce_halves(
 ; OFF:         f0x0D000000
 
