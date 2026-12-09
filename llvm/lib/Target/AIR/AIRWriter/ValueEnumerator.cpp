@@ -488,6 +488,8 @@ SmallVector<unsigned, 8> ValueEnumerator::paramIndices(FunctionType *FT,
         if (AddrSpace == 1 || AddrSpace == 3) {
           if (Name.ends_with(".i32"))
             Pointee = Type::getInt32Ty(F->getContext());
+          else if (Name.ends_with(".i64"))
+            Pointee = Type::getInt64Ty(F->getContext());
           else if (Name.ends_with(".f32"))
             Pointee = Type::getFloatTy(F->getContext());
         }
