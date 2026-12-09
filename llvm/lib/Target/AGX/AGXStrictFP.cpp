@@ -1431,6 +1431,8 @@ static thread_local AllocaInst *Taint = nullptr;
 /// Every finite value of an operation is a multiple of 2^-126 (and so are its
 /// float operands) while the taint is clear.
 static thread_local SmallPtrSet<const Instruction *, 32> GranSafeOps;
+/// Those whose granularity holds without the taint (recordGranSafe).
+static thread_local SmallPtrSet<const Instruction *, 32> GranAlwaysOps;
 /// Whether the run being collected has an operation whose result test the
 /// taint stands for (loaded once, where the run's check is: after the taint
 /// stores of every load group its operations use, which may come between
@@ -1450,6 +1452,8 @@ static cl::opt<bool> GranSafeOperands(
 /// The taint for operation I's condition at B (nullptr: I is not one whose
 /// result test the taint stands for; false in a run, whose check has it).
 static Value *granSafe(const Instruction &I, IRBuilderBase &B) {
+  if (GranAlwaysOps.contains(&I))
+    return B.getFalse();
   if (!Taint || !GranSafeOps.contains(&I))
     return nullptr;
   if (SPMode == SlowPathMode::Collect) {
@@ -3076,10 +3080,26 @@ static cl::opt<bool> LoadGroupConvFactors(
 /// Granularities (every finite value of v a multiple of 2^g) of the float
 /// values, assuming the taint clear: tested loads 2^-63, constants their own,
 /// sums the smaller, products the sum; an optimistic fixed point (phis).
-static void recordGranSafe(Function &F) {
-  GranSafeOps.clear();
-  if (!Taint)
-    return;
+static bool isLaneShuffle(Intrinsic::ID ID) {
+  switch (ID) {
+  case Intrinsic::agx_simd_shuffle:
+  case Intrinsic::agx_simd_shuffle_xor:
+  case Intrinsic::agx_simd_shuffle_up:
+  case Intrinsic::agx_simd_shuffle_down:
+  case Intrinsic::agx_quad_shuffle:
+  case Intrinsic::agx_quad_shuffle_xor:
+  case Intrinsic::agx_quad_shuffle_up:
+  case Intrinsic::agx_quad_shuffle_down:
+  case Intrinsic::agx_simd_shuffle_rotate_up:
+  case Intrinsic::agx_quad_shuffle_rotate_up:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static void granularities(Function &F, bool Groups,
+                          SmallPtrSetImpl<const Instruction *> &Out) {
   constexpr int Zero = 1 << 20, Any = -(1 << 20);
   DenseMap<const Value *, int> G;
   auto Of = [&](const Value *V) -> int {
@@ -3106,7 +3126,7 @@ static void recordGranSafe(Function &F) {
     return A + B;
   };
   auto Step = [&](const Instruction &I) -> int {
-    if (GroupFlagOf.count(&I))
+    if (Groups && GroupFlagOf.count(&I))
       return -63;
     auto O = [&](unsigned K) { return Of(I.getOperand(K)); };
     switch (I.getOpcode()) {
@@ -3133,6 +3153,17 @@ static void recordGranSafe(Function &F) {
     case Instruction::SIToFP:
     case Instruction::UIToFP:
       return GranConversions ? 0 : Any;
+    case Instruction::BitCast:
+      // (another lane's value of the same float, through an i32 shuffle:
+      // its granularity, where that holds whatever the inputs; with the
+      // taint, another lane's taint would have to be clear too)
+      if (!Groups)
+        if (auto *Sh = dyn_cast<IntrinsicInst>(I.getOperand(0));
+            Sh && isLaneShuffle(Sh->getIntrinsicID()))
+          if (auto *BC = dyn_cast<BitCastInst>(Sh->getArgOperand(0));
+              BC && BC->getSrcTy()->isFloatTy())
+            return Of(BC->getOperand(0));
+      return Any;
     default:
       break;
     }
@@ -3175,8 +3206,30 @@ static void recordGranSafe(Function &F) {
     for (unsigned K = 0; K < (Mul ? 2u : 3u) && Ok; ++K)
       Ok = Of(I->getOperand(K)) >= -126;
     if (Ok)
-      GranSafeOps.insert(I);
+      Out.insert(I);
   }
+}
+
+/// Operations whose results and operands are multiples of 2^-126 whatever
+/// the inputs (halves and integers converted to float, their sums and
+/// products: -agx-ieee-gran-unconditional): no test at all.
+static cl::opt<bool> GranUnconditional(
+    "agx-ieee-gran-unconditional", cl::init(true), cl::Hidden,
+    cl::desc("IEEE operations on multiples of 2^-126 whatever the inputs "
+             "(halves and integers converted to float, their sums and "
+             "products) are not tested"));
+
+static void recordGranSafe(Function &F) {
+  GranSafeOps.clear();
+  GranAlwaysOps.clear();
+  if (GranUnconditional && GranConversions) {
+    granularities(F, false, GranAlwaysOps);
+    // (operands and result never denormal: the hardware's is the IEEE one)
+    for (const Instruction *I : GranAlwaysOps)
+      const_cast<Instruction *>(I)->setMetadata(KeepDenormalsTag, nullptr);
+  }
+  if (Taint)
+    granularities(F, true, GranSafeOps);
 }
 
 static cl::opt<bool> LoadGroupTests(
@@ -3726,6 +3779,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
   JoinOf.clear();
   RunJoins.clear();
   GranSafeOps.clear();
+  GranAlwaysOps.clear();
   StoreTested.clear();
   StoreTestedFlag = nullptr;
   StoreTestCode.clear();

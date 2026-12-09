@@ -1,4 +1,4 @@
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s
+; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-gran-unconditional=0 < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -verify-machineinstrs < %s -o /dev/null
 
 ; Keep-denormals additions (-agx-ieee-add-exact-tests): x - x keeps the

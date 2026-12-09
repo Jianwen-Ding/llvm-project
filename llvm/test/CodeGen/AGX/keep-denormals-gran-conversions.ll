@@ -34,6 +34,29 @@ define agx_kernel void @dequant(ptr addrspace(1) %px, ptr addrspace(1) %out, hal
   ret void
 }
 
+; A sum of halves extended to float (multiples of 2^-24 whatever the inputs,
+; -agx-ieee-gran-unconditional) reduced across the SIMD-group: the shuffled
+; value is another lane's of the same float, so the additions need no test.
+; CHECK-LABEL: define agx_kernel void @reduce_halves(
+; CHECK-NOT:     f0x0D000000
+; CHECK-NOT:     br i1
+; CHECK:         ret void
+; OFF-LABEL: define agx_kernel void @reduce_halves(
+; OFF:         f0x0D000000
+
+define agx_kernel void @reduce_halves(ptr addrspace(1) %out, half %a, half %b) #0 {
+  %x = fpext half %a to float
+  %y = fpext half %b to float
+  %s = fadd float %x, %y
+  %i = bitcast float %s to i32
+  %j = call i32 @llvm.agx.simd.shuffle.xor.i32(i32 %i, i32 16)
+  %t = bitcast i32 %j to float
+  %r = fadd float %s, %t, !agx.keep-denormals !0
+  store float %r, ptr addrspace(1) %out
+  ret void
+}
+
+declare i32 @llvm.agx.simd.shuffle.xor.i32(i32, i32)
 declare float @llvm.fma.f32(float, float, float)
 
 attributes #0 = { "denormal-fp-math-f32"="preserve-sign,preserve-sign" }
