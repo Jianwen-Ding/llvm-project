@@ -3122,6 +3122,141 @@ static bool loadedScalars(LoadInst &L, SmallVectorImpl<Instruction *> &Out) {
 /// become comparisons and the flag goes in the condition once per run.
 /// Loads of a group are brought together first (nothing writes memory
 /// between them, and their addresses are there before the first).
+static cl::opt<bool> TGStoreTests(
+    "agx-ieee-tg-store-tests", cl::init(true), cl::Hidden,
+    cl::desc("IEEE binary32 load groups of threadgroup arrays that only "
+             "loads and stores reach: each value tested where it is stored "
+             "(a sticky workgroup flag, zeroed at the kernel's entry behind a "
+             "barrier, set before a tiny value is stored), and a group's "
+             "keys replaced by one load of the flag"));
+
+/// Threadgroup arrays whose stores are tested (StoreTestedFlag: their flag
+/// word, nonzero once a value nonzero below 2^-40 was stored to one of them).
+static thread_local SmallPtrSet<const Value *, 4> StoreTested;
+static thread_local GlobalVariable *StoreTestedFlag = nullptr;
+/// The instructions testThreadgroupStores added (removed again when no load
+/// group reads the flag).
+static thread_local SmallVector<Instruction *, 8> StoreTestCode;
+
+/// The largest key 1 - (bits << 1) of V's float lanes (see groupLoadTests).
+static Value *maxTinyKey(IRBuilderBase &B, Value *V) {
+  SmallVector<Value *, 4> S;
+  if (auto *VT = dyn_cast<FixedVectorType>(V->getType()))
+    for (unsigned K = 0; K < VT->getNumElements(); ++K)
+      S.push_back(B.CreateExtractElement(V, B.getInt64(K)));
+  else
+    S.push_back(V);
+  Value *Max = nullptr;
+  for (Value *X : S) {
+    Value *K = B.CreateSub(B.getInt32(1),
+                           B.CreateShl(B.CreateBitCast(X, B.getInt32Ty()), 1));
+    Max = Max ? B.CreateBinaryIntrinsic(Intrinsic::umax, Max, K) : K;
+  }
+  return Max;
+}
+
+/// Kernels: tests the values stored to threadgroup float arrays that only
+/// simple loads and stores of floats reach (all in F), setting a workgroup
+/// flag before a value nonzero below 2^-40 is stored. A thread sees a value
+/// another stored only after a barrier, which orders the flag's store too.
+static void testThreadgroupStores(Function &F) {
+  StoreTested.clear();
+  StoreTestedFlag = nullptr;
+  if (!TGStoreTests || !LoadGroupTiny || !LoadGroupOneKey ||
+      F.getCallingConv() != CallingConv::AGX_KERNEL)
+    return;
+  auto IsF32Data = [](Type *T) {
+    if (T->isFloatTy())
+      return true;
+    auto *VT = dyn_cast<FixedVectorType>(T);
+    return VT && VT->getElementType()->isFloatTy();
+  };
+  SmallVector<StoreInst *, 8> Stores;
+  for (GlobalVariable &GV : F.getParent()->globals()) {
+    if (GV.getAddressSpace() != 3 || GV.use_empty())
+      continue;
+    SmallVector<StoreInst *, 8> S;
+    bool Loads = false, OK = true;
+    SmallVector<const Value *, 8> Work{&GV};
+    SmallPtrSet<const Value *, 16> Seen;
+    while (OK && !Work.empty()) {
+      const Value *P = Work.pop_back_val();
+      if (!Seen.insert(P).second)
+        continue;
+      for (const User *U : P->users()) {
+        auto *I = dyn_cast<Instruction>(U);
+        if (!I) {
+          if (auto *CE = dyn_cast<ConstantExpr>(U);
+              CE && CE->getOpcode() == Instruction::GetElementPtr)
+            Work.push_back(CE);
+          else
+            OK = false;
+          continue;
+        }
+        if (I->getFunction() != &F)
+          OK = false;
+        else if (isa<GetElementPtrInst>(I))
+          Work.push_back(I);
+        else if (auto *L = dyn_cast<LoadInst>(I))
+          Loads |= L->isSimple() && IsF32Data(L->getType()), OK &= IsF32Data(L->getType());
+        else if (auto *St = dyn_cast<StoreInst>(I);
+                 St && St->getPointerOperand() == P && St->isSimple() &&
+                 IsF32Data(St->getValueOperand()->getType()))
+          S.push_back(const_cast<StoreInst *>(St));
+        else
+          OK = false;
+      }
+    }
+    if (OK && Loads && !S.empty()) {
+      StoreTested.insert(&GV);
+      append_range(Stores, S);
+    }
+  }
+  if (StoreTested.empty())
+    return;
+  LLVMContext &C = F.getContext();
+  auto *AT = ArrayType::get(Type::getInt32Ty(C), 2);
+  StoreTestedFlag = new GlobalVariable(
+      *F.getParent(), AT, false, GlobalValue::InternalLinkage, UndefValue::get(AT),
+      F.getName() + ".agx_tiny_stored", nullptr, GlobalValue::NotThreadLocal, 3);
+  StoreTestedFlag->setAlignment(Align(4));
+  IRBuilder<> EB(&*F.getEntryBlock().getFirstInsertionPt());
+  StoreTestCode.clear();
+  StoreTestCode.push_back(EB.CreateStore(EB.getInt32(0), StoreTestedFlag));
+  StoreTestCode.push_back(
+      cast<Instruction>(EB.CreateIntrinsic(Intrinsic::agx_threadgroup_barrier, {})));
+  for (StoreInst *St : Stores) {
+    IRBuilder<> B(St);
+    Value *Tiny = B.CreateICmpUGT(maxTinyKey(B, St->getValueOperand()),
+                                  B.getInt32(0xA9000002));
+    // (word 0 the flag, word 1 a scratch word for the other stores)
+    Value *Slot = B.CreateInBoundsGEP(
+        AT, StoreTestedFlag,
+        {B.getInt32(0), B.CreateSelect(Tiny, B.getInt32(0), B.getInt32(1))});
+    StoreTestCode.push_back(B.CreateStore(B.getInt32(1), Slot));
+  }
+}
+
+/// Removes the store tests when no load group reads their flag.
+static void dropUnusedStoreTests() {
+  if (!StoreTestedFlag)
+    return;
+  for (User *U : StoreTestedFlag->users())
+    if (isa<LoadInst>(U))
+      return;
+  for (Instruction *I : reverse(StoreTestCode)) {
+    Value *Ptr = isa<StoreInst>(I) ? cast<StoreInst>(I)->getPointerOperand()
+                                   : nullptr;
+    I->eraseFromParent();
+    if (auto *PI = dyn_cast_or_null<Instruction>(Ptr))
+      RecursivelyDeleteTriviallyDeadInstructions(PI);
+  }
+  StoreTestCode.clear();
+  StoreTestedFlag->eraseFromParent();
+  StoreTestedFlag = nullptr;
+  StoreTested.clear();
+}
+
 static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
   GroupFlagOf.clear();
   SmallPtrSet<const Instruction *, 32> Ops;
@@ -3164,7 +3299,25 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
           }
         IRBuilder<> B(IP->getNextNode());
         Value *Min = nullptr, *Flag;
-        if (LoadGroupTiny && LoadGroupOneKey) {
+        bool FromStores = StoreTestedFlag && all_of(Lanes, [](Instruction *V) {
+          auto *L = dyn_cast<LoadInst>(V);
+          if (!L)
+            L = cast<LoadInst>(cast<ExtractElementInst>(V)->getVectorOperand());
+          return StoreTested.contains(getUnderlyingObject(L->getPointerOperand()));
+        });
+        if (FromStores) {
+          // (the values were tested where they were stored: the flag stands
+          // for both tests, a tiny value's as well as a denormal's)
+          Flag = B.CreateICmpNE(
+              B.CreateLoad(B.getInt32Ty(), StoreTestedFlag), B.getInt32(0));
+          if (!Taint) {
+            IRBuilder<> EB(&*F.getEntryBlock().getFirstInsertionPt());
+            Taint = EB.CreateAlloca(EB.getInt1Ty());
+            EB.CreateStore(EB.getFalse(), Taint);
+          }
+          B.CreateStore(B.CreateOr(B.CreateLoad(B.getInt1Ty(), Taint), Flag),
+                        Taint);
+        } else if (LoadGroupTiny && LoadGroupOneKey) {
           // Keys 1 - (bits << 1), one isub of a shifted operand each: a
           // zero's is 1, the least, and a nonzero value's 2^32 + 1 - 2|x|,
           // larger the smaller its magnitude. The largest key tells both
@@ -3387,8 +3540,11 @@ bool AGXStrictFP::runOnFunction(Function &F) {
   HardwareFlushes = !(ST.hasIEEEFP32() && FunctionIEEE);
   Taint = nullptr;
   GroupFlagOf.clear();
-  if (LoadGroupTests && KeepDenormals)
+  if (LoadGroupTests && KeepDenormals) {
+    testThreadgroupStores(F);
     Changed |= groupLoadTests(F, Worklist);
+    dropUnusedStoreTests();
+  }
   recordGranSafe(F);
 
   recordOperandRanges(Worklist);
@@ -3456,6 +3612,9 @@ bool AGXStrictFP::runOnFunction(Function &F) {
   JoinOf.clear();
   RunJoins.clear();
   GranSafeOps.clear();
+  StoreTested.clear();
+  StoreTestedFlag = nullptr;
+  StoreTestCode.clear();
   RunTaint = false;
   if (Taint) {
     DominatorTree DT(F);
