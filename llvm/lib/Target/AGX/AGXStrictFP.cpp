@@ -3066,9 +3066,12 @@ static cl::opt<bool> GranSafeMul(
              "2^-126 while the taint is clear test the taint, as such fmas "
              "do"));
 
-static cl::opt<unsigned> LoadGroupUsesPerLane(
-    "agx-ieee-load-group-uses-per-lane", cl::init(2), cl::Hidden,
-    cl::desc("Load groups need this many factor uses per lane (plus 2)"));
+static cl::opt<bool> LoadGroupConvFactors(
+    "agx-ieee-load-group-conv-factors", cl::init(true), cl::Hidden,
+    cl::desc("Load groups also where every lane is a factor of a product "
+             "with a half or an integer converted to float (a dequantized "
+             "dot product: one use each, the products then tested on the "
+             "taint)"));
 
 /// Granularities (every finite value of v a multiple of 2^g) of the float
 /// values, assuming the taint clear: tested loads 2^-63, constants their own,
@@ -3367,14 +3370,24 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
   if (Ops.empty())
     return false;
   // Uses of V as a factor (not already known not denormal).
-  auto FactorUses = [&](Instruction *V) {
+  // (CU: those whose other factor is a half or an integer converted to
+  // float)
+  auto FactorUses = [&](Instruction *V, unsigned *CU = nullptr) {
     unsigned N = 0;
     for (Use &U : V->uses())
       if (auto *UI = dyn_cast<Instruction>(U.getUser());
           UI && Ops.contains(UI) && U.getOperandNo() <= 2) {
         SmallPtrSet<const Value *, 8> Visiting;
-        if (!neverDenormal(V, Visiting))
-          ++N;
+        if (neverDenormal(V, Visiting))
+          continue;
+        ++N;
+        Value *O = U.getOperandNo() <= 1
+                       ? UI->getOperand(1 - U.getOperandNo())
+                       : nullptr;
+        if (CU && O && (isa<SIToFPInst>(O) || isa<UIToFPInst>(O) ||
+                   (isa<FPExtInst>(O) &&
+                    cast<FPExtInst>(O)->getSrcTy()->isHalfTy())))
+          ++*CU;
       }
     return N;
   };
@@ -3382,10 +3395,11 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
   for (BasicBlock &BB : F) {
     SmallVector<LoadInst *, 4> Group;
     SmallVector<Instruction *, 16> Lanes;
-    unsigned Uses = 0;
+    unsigned Uses = 0, ConvUses = 0;
     auto Flush = [&]() {
-      if (Group.size() && Uses >= LoadGroupUsesPerLane * Lanes.size() +
-                                  (LoadGroupUsesPerLane > 1 ? 2 : 0)) {
+      if (Group.size() && (Uses >= 2 * Lanes.size() + 2 ||
+                           (LoadGroupConvFactors && LoadGroupTiny &&
+                            ConvUses >= Lanes.size()))) {
         Instruction *IP = Group.front();
         for (LoadInst *L : drop_begin(Group)) {
           L->moveAfter(IP);
@@ -3468,15 +3482,15 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
       }
       Group.clear();
       Lanes.clear();
-      Uses = 0;
+      Uses = ConvUses = 0;
     };
     for (Instruction &I : make_early_inc_range(BB)) {
       auto *L = dyn_cast<LoadInst>(&I);
       SmallVector<Instruction *, 4> S;
-      unsigned N = 0;
+      unsigned N = 0, CN = 0;
       if (L && loadedScalars(*L, S))
         for (Instruction *V : S)
-          N += FactorUses(V);
+          N += FactorUses(V, &CN);
       if (!L || !N) {
         if (!Group.empty() && (I.mayWriteToMemory() || I.mayHaveSideEffects()))
           Flush();
@@ -3491,6 +3505,7 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
       Group.push_back(L);
       append_range(Lanes, S);
       Uses += N;
+      ConvUses += CN;
     }
     Flush();
   }
