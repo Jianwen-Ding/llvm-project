@@ -29,6 +29,8 @@ Type *atomicPointeeFromUsers(Value *Ptr) {
       continue;
     if (Name.ends_with(".i32"))
       return Type::getInt32Ty(Ptr->getContext());
+    if (Name.ends_with(".i64"))
+      return Type::getInt64Ty(Ptr->getContext());
     if (Name.ends_with(".f32"))
       return Type::getFloatTy(Ptr->getContext());
   }

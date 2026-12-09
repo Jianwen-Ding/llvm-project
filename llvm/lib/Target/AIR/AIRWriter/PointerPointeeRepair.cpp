@@ -58,7 +58,9 @@ void fixPhiIncomingTypes(Module &M, PointeeTypeMap &PTM) {
             PN->setIncomingValue(J, I2P);
             continue;
           }
-          if (isa<Constant>(In))
+          // (a global variable is a Constant too: it is retyped like any
+          // other incoming pointer; other constants stay)
+          if (isa<Constant>(In) && !isa<GlobalVariable>(In))
             continue;
           if (auto *GV = dyn_cast<GlobalVariable>(In))
             InPointee = GV->getValueType();
@@ -192,6 +194,7 @@ void fixAtomicPointerArgs(Module &M, PointeeTypeMap &PTM) {
   for (auto *CI : Calls) {
     StringRef Name = CI->getCalledFunction()->getName();
     Type *Want = Name.ends_with(".i32")   ? Type::getInt32Ty(Ctx)
+                 : Name.ends_with(".i64") ? Type::getInt64Ty(Ctx)
                  : Name.ends_with(".f32") ? Type::getFloatTy(Ctx)
                                           : nullptr;
     Value *Ptr = CI->getArgOperand(0);

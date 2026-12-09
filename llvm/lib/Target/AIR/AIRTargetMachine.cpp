@@ -148,6 +148,13 @@ protected:
 
 
 
+static cl::opt<bool> AIRPrelowered(
+    "air-prelowered",
+    cl::desc("The module is Metal AIR already (a front end's own lowering): "
+             "run only the legalizations Metal needs (switch, fneg, bfloat "
+             "functions, doubles), then write it"),
+    cl::init(false));
+
 class AIRPassConfig : public TargetPassConfig {
 public:
   AIRPassConfig(AIRTargetMachine &TM, PassManagerBase &PM)
@@ -160,6 +167,22 @@ public:
   FunctionPass *createTargetRegisterAllocator(bool) override { return nullptr; }
 
   void addCodeGenPrepare() override {
+    if (AIRPrelowered) {
+      // A front end's own Metal AIR (kernel ABI, metadata and AIR functions
+      // already in place): only what Metal's reader and compiler cannot take.
+      addPass(createLowerSwitchPass());
+      addPass(createAIRLowerFNegLegacyPass());
+      // bfloat functions and compares in f32 (Metal's compiler does not
+      // finish compiling them on the M2 Max)
+      addPass(createAIRBFloat16CastDecomposeLegacyPass());
+      // doubles as soft-f64 (Apple GPUs have none)
+      addPass(createAIREmulateF64LegacyPass());
+      // SIMD-group calls under divergent control flow kept from being
+      // if-converted by Metal's compiler (they would run with every thread
+      // active): activemask, ballot, elect
+      addPass(createAIRSimdDivergenceGuardLegacyPass());
+      return;
+    }
     // IR-to-AIR conformance passes, in order.
     // AIR bitcode has no switch encoding; lower to branch chains first.
     addPass(createLowerSwitchPass());
