@@ -3080,6 +3080,14 @@ static cl::opt<bool> LoadGroupConvFactors(
 /// Granularities (every finite value of v a multiple of 2^g) of the float
 /// values, assuming the taint clear: tested loads 2^-63, constants their own,
 /// sums the smaller, products the sum; an optimistic fixed point (phis).
+static cl::opt<bool> GranShuffles(
+    "agx-ieee-gran-shuffles", cl::init(false), cl::Hidden,
+    cl::desc("Unconditional granularities: a SIMD-group shuffle of a float "
+             "(through i32) has the float's (off: attn_decode's reduction "
+             "without its tests leaves one larger block, which the "
+             "scheduler orders with its device loads behind the shuffles, "
+             "fast 64.3 -> 87.3 us; L16-E245)"));
+
 static bool isLaneShuffle(Intrinsic::ID ID) {
   switch (ID) {
   case Intrinsic::agx_simd_shuffle:
@@ -3157,7 +3165,7 @@ static void granularities(Function &F, bool Groups,
       // (another lane's value of the same float, through an i32 shuffle:
       // its granularity, where that holds whatever the inputs; with the
       // taint, another lane's taint would have to be clear too)
-      if (!Groups)
+      if (!Groups && GranShuffles)
         if (auto *Sh = dyn_cast<IntrinsicInst>(I.getOperand(0));
             Sh && isLaneShuffle(Sh->getIntrinsicID()))
           if (auto *BC = dyn_cast<BitCastInst>(Sh->getArgOperand(0));
