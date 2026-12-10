@@ -5194,6 +5194,140 @@ static bool satConvertSelects(Function &F) {
   return Changed;
 }
 
+static cl::opt<bool> AGXSatConvertClampSelects(
+    "agx-sat-convert-clamp-selects", cl::init(true), cl::Hidden,
+    cl::desc("a float clamped to an 8- or 16-bit integer's range by "
+             "compare-selects and converted to i32 as the saturating "
+             "conversion to the narrow type, extended"));
+
+/// A narrowing conversion written out with selects (ZLUDA's cvt helpers,
+/// cvt.rzi.s16.f32 say):
+///   y = select(x ole LO, LO, x); z = select(x ult HI, y, HI);
+///   c = fpto[su]i z to i32
+/// (y just x where x is never below 0) with LO / HI an 8- or 16-bit type's
+/// limits is [sz]ext (fpto[su]i.sat x):
+/// in range the truncation, at or past a bound the bound, and NaN (poison
+/// before) 0. Then:
+/// - an x of select(is.fpclass(v, zero|subnormal), 0, v) is v (those
+///   truncate to 0 anyway);
+/// - a select(x uno 0, 0, r), r built from c by and / shl / lshr with
+///   constants, is r (c is 0 for NaN now).
+/// The narrow saturating conversion is one convert on AGX, and its sext /
+/// and / shift chain folds with the byte packing around it.
+static bool satConvertClampSelects(Function &F) {
+  if (!AGXSatConvertClampSelects)
+    return false;
+  using namespace PatternMatch;
+  SmallVector<CastInst *, 8> Work;
+  for (Instruction &I : instructions(F))
+    if ((isa<FPToSIInst>(I) || isa<FPToUIInst>(I)) &&
+        I.getType()->isIntegerTy(32) &&
+        I.getOperand(0)->getType()->isFloatTy())
+      Work.push_back(cast<CastInst>(&I));
+  bool Changed = false;
+  for (CastInst *C : Work) {
+    Value *X, *Y;
+    const APFloat *Hi, *Hi2, *Lo, *Lo2;
+    if (!match(C->getOperand(0),
+               m_Select(m_SpecificFCmp(FCmpInst::FCMP_ULT, m_Value(X),
+                                       m_APFloat(Hi)),
+                        m_Value(Y), m_APFloat(Hi2))) ||
+        Hi->compare(*Hi2) != APFloat::cmpEqual)
+      continue;
+    // (the lower bound gone where x is never below 0, as the IR passes
+    // leave it for a sum of converted bytes)
+    std::optional<double> L;
+    if (match(Y, m_Select(m_SpecificFCmp(FCmpInst::FCMP_OLE, m_Specific(X),
+                                         m_APFloat(Lo)),
+                          m_APFloat(Lo2), m_Specific(X)))) {
+      if (Lo->compare(*Lo2) != APFloat::cmpEqual)
+        continue;
+      L = Lo->convertToDouble();
+    } else if (Y != X ||
+               !computeKnownFPClass(X, fcAllFlags,
+                                    SimplifyQuery(F.getDataLayout()))
+                    .cannotBeOrderedLessThanZero()) {
+      continue;
+    }
+    double H = Hi->convertToDouble();
+    unsigned W;
+    bool Signed;
+    if (H == 127.0 && L.value_or(-128.0) == -128.0)
+      W = 8, Signed = true;
+    else if (H == 32767.0 && L.value_or(-32768.0) == -32768.0)
+      W = 16, Signed = true;
+    else if (H == 255.0 && L.value_or(0.0) == 0.0)
+      W = 8, Signed = false;
+    else if (H == 65535.0 && L.value_or(0.0) == 0.0)
+      W = 16, Signed = false;
+    else
+      continue;
+    // (an fptoui of the signed range's negative results is poison; an
+    // fptosi of the unsigned range's is the same value)
+    if (isa<FPToUIInst>(C) && Signed)
+      continue;
+    Value *V = X;
+    if (auto *XS = dyn_cast<SelectInst>(X)) {
+      Value *Src;
+      const APFloat *Z;
+      uint64_t Mask = fcZero | fcSubnormal;
+      if (match(XS, m_Select(m_Intrinsic<Intrinsic::is_fpclass>(m_Value(Src),
+                                                                m_Value()),
+                             m_APFloat(Z), m_Deferred(Src))) &&
+          Z->isZero()) {
+        auto *Cls = cast<ConstantInt>(
+            cast<IntrinsicInst>(XS->getCondition())->getArgOperand(1));
+        if ((Cls->getZExtValue() & ~Mask) == 0)
+          V = Src;
+      }
+    }
+    IRBuilder<> B(C);
+    Type *NT = B.getIntNTy(W);
+    Value *Sat = B.CreateIntrinsic(
+        Signed ? Intrinsic::fptosi_sat : Intrinsic::fptoui_sat,
+        {NT, V->getType()}, {V});
+    Value *R = Signed ? B.CreateSExt(Sat, C->getType())
+                      : B.CreateZExt(Sat, C->getType());
+    R->takeName(C);
+    C->replaceAllUsesWith(R);
+    Value *Clamp = C->getOperand(0);
+    C->eraseFromParent();
+    WeakTrackingVH XH(X);
+    RecursivelyDeleteTriviallyDeadInstructions(Clamp);
+    Changed = true;
+    // select(x uno 0, 0, r): r is 0 for a NaN x now when r is made from
+    // the conversion by and / shl / lshr with constants.
+    SmallVector<SelectInst *, 4> Sels;
+    if (XH)
+      for (User *U : X->users())
+        if (auto *Cmp = dyn_cast<FCmpInst>(U);
+            Cmp && Cmp->getPredicate() == FCmpInst::FCMP_UNO &&
+            match(Cmp->getOperand(1), m_AnyZeroFP()))
+          for (User *CU : Cmp->users())
+            if (auto *S = dyn_cast<SelectInst>(CU);
+                S && S->getCondition() == Cmp &&
+                match(S->getTrueValue(), m_Zero()))
+              Sels.push_back(S);
+    for (SelectInst *S : Sels) {
+      Value *Cur = S->getFalseValue();
+      for (Value *Op; Cur != R;) {
+        if (!match(Cur, m_CombineOr(m_And(m_Value(Op), m_ConstantInt()),
+                                    m_CombineOr(m_Shl(m_Value(Op), m_ConstantInt()),
+                                                m_LShr(m_Value(Op), m_ConstantInt())))))
+          break;
+        Cur = Op;
+      }
+      if (Cur != R)
+        continue;
+      S->replaceAllUsesWith(S->getFalseValue());
+      RecursivelyDeleteTriviallyDeadInstructions(S);
+    }
+    if (XH)
+      RecursivelyDeleteTriviallyDeadInstructions(XH);
+  }
+  return Changed;
+}
+
 static cl::opt<bool> AGXSatConvertClamps(
     "agx-sat-convert-clamps", cl::init(true), cl::Hidden,
     cl::desc("a float clamped above at an 8- or 16-bit integer's maximum and "
@@ -9652,6 +9786,8 @@ bool AGXCodeGenPrepare::runOnFunction(Function &F) {
   Changed |= relativeIndexSelects(F);
   Changed |= reluZeroSelects(F);
   Changed |= conditionalSums(F);
+  // (before the dyadic sums: the conversions they fold)
+  Changed |= satConvertClampSelects(F);
   Changed |= exactDyadicSums(F);
   // (after: exactDyadicSums takes converted bytes' sums as integer ones)
   Changed |= byteFloatsALU(F);
