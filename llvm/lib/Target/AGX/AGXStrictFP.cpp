@@ -108,6 +108,11 @@ struct Term {
   Value *E;
 };
 
+static cl::opt<bool> CompareGeKeys(
+    "agx-ieee-compare-ge-keys", cl::init(true), cl::Hidden,
+    cl::desc("IEEE comparisons: an ordered < <= > >= as the hardware's <= or "
+             ">= and the integer keys' order (not a select on equality)"));
+
 static cl::opt<bool> CompareOnEqual(
     "agx-ieee-compare-on-equal", cl::init(true), cl::Hidden,
     cl::desc("IEEE comparisons of operands that may be denormal: the integer "
@@ -930,6 +935,28 @@ public:
     default:
       return HW; // ord, uno, true, false: denormals change nothing.
     }
+    // An ordered inequality: X > Y (or >=) exactly where the hardware's X >= Y
+    // holds and the keys order them so. Flushing is monotonic, so the
+    // hardware's >= holds wherever the exact comparison does; it is false
+    // for a NaN operand; and on non-NaN values the keys are an order in which
+    // -0 equals +0.
+    if (CompareGeKeys && !CompareOnEqual.getNumOccurrences())
+      switch (P) {
+      case CmpInst::FCMP_OGT:
+      case CmpInst::FCMP_OGE:
+        if (auto *BI = dyn_cast<Instruction>(Both))
+          if (BI->use_empty())
+            BI->eraseFromParent();
+        return B.CreateAnd(B.CreateFCmpOGE(X, Y), Int);
+      case CmpInst::FCMP_OLT:
+      case CmpInst::FCMP_OLE:
+        if (auto *BI = dyn_cast<Instruction>(Both))
+          if (BI->use_empty())
+            BI->eraseFromParent();
+        return B.CreateAnd(B.CreateFCmpOLE(X, Y), Int);
+      default:
+        break;
+      }
     return B.CreateSelect(Both, Int, HW);
   }
 

@@ -1,6 +1,6 @@
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -mattr=+ieee-fp32,+canonical-nan -agx-canonical-nan-at-uses=false -stop-after=agx-strict-fp < %s | FileCheck %s
+; RUN: llc -mtriple=agx -mcpu=agx-g13g -mattr=+ieee-fp32,+canonical-nan -agx-canonical-nan-at-uses=false -stop-after=agx-strict-fp -agx-ieee-compare-ge-keys=0 < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -mattr=+ieee-fp32,+canonical-nan -verify-machineinstrs < %s -o /dev/null
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s --check-prefix=DEFAULT
+; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-compare-ge-keys=0 < %s | FileCheck %s --check-prefix=DEFAULT
 
 ; ieee-fp32: additions keep the hardware instruction and recompute the result
 ; in a conditional block when both operands are below 2^-101; division is
