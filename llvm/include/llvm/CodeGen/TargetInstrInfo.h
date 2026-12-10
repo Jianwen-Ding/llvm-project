@@ -2123,10 +2123,6 @@ public:
     return 5;
   }
 
-  /// Return true if MachineCSE may hoist instructions common to two blocks
-  /// into their common dominator (simple PRE).
-  virtual bool enableMachineCSEPRE() const { return true; }
-
   /// Return the maximal number of alias checks on memory operands. For
   /// instructions with more than one memory operands, the alias check on a
   /// single MachineInstr pair has quadratic overhead and results in
