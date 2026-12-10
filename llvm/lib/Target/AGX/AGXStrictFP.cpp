@@ -2289,6 +2289,32 @@ static bool lowerIEEE(Instruction &I) {
     bool Min = ID == Intrinsic::minnum || ID == Intrinsic::minimumnum ||
                ID == Intrinsic::minimum;
     bool Propagate = ID == Intrinsic::minimum || ID == Intrinsic::maximum;
+    if (SPMode != SlowPathMode::Normal) {
+      // In a run: the hardware's (which orders zeros, normal numbers and
+      // NaNs) unless both operands are below 2^-126 or a NaN, where its
+      // compare sees two zeros (the run's exact path). Its result keeps a
+      // denormal operand: not a member's never-denormal value.
+      replaceWithSlowPath(
+          I,
+          [&](SoftFloat &SF, IRBuilderBase &B) {
+            Value *R = B.CreateBinaryIntrinsic(ID, X, Y, &I);
+            Value *T = SF.fconst(0x1p-126f);
+            Value *TX = B.CreateFCmpOGE(B.CreateUnaryIntrinsic(Intrinsic::fabs, X), T);
+            Value *TY = B.CreateFCmpOGE(B.CreateUnaryIntrinsic(Intrinsic::fabs, Y), T);
+            // (both below 2^-126 or NaN; as selects falling back to the
+            // run's condition so far where it chains)
+            Value *Bad;
+            if (Value *P = chainPrev())
+              Bad = B.CreateSelect(TX, P, B.CreateSelect(TY, P, B.getTrue()));
+            else
+              Bad = B.CreateNot(B.CreateOr(TX, TY));
+            return std::pair<Value *, Value *>(R, B.CreateNot(Bad));
+          },
+          [&](SoftFloat &SF, IRBuilderBase &) {
+            return SF.minMax(X, Y, Min, Propagate);
+          });
+      return true;
+    }
     replace(I, [&](SoftFloat &SF, IRBuilderBase &) {
       return SF.minMax(X, Y, Min, Propagate);
     });
@@ -2852,6 +2878,13 @@ static cl::opt<bool> GroupExp2(
     cl::desc("IEEE runs checked together take exp2 (its exponent add, the "
              "run's exact path for a denormal result)"));
 
+static cl::opt<bool> GroupMinMax(
+    "agx-ieee-group-minmax", cl::init(true), cl::Hidden,
+    cl::desc("IEEE runs checked together take minnum / maxnum (and the "
+             "*imumnum forms): the "
+             "hardware's, the run's exact path where both operands are below "
+             "2^-126 or NaN"));
+
 /// Operations whose IEEE lowering is a fast hardware result with a validity
 /// check (lowerWithSlowPath / replaceWithSlowPath): they can share one check.
 static bool groupableIEEE(const Instruction &I) {
@@ -2868,6 +2901,10 @@ static bool groupableIEEE(const Instruction &I) {
   Intrinsic::ID ID = getIntrinsicID(I);
   if ((ID == Intrinsic::exp2 || ID == Intrinsic::agx_exp2) && Exp2FastScale &&
       GroupExp2)
+    return true;
+  if ((ID == Intrinsic::maxnum || ID == Intrinsic::minnum ||
+       ID == Intrinsic::maximumnum || ID == Intrinsic::minimumnum) &&
+      GroupMinMax)
     return true;
   return ID == Intrinsic::fma || ID == Intrinsic::fmuladd;
 }
