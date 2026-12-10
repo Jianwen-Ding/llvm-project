@@ -1,5 +1,6 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-tg-store-tests=0 < %s | FileCheck %s --check-prefix=OFF
+; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-tg-flag-after-barrier=0 < %s | FileCheck %s --check-prefix=NOHOIST
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
 
 ; Threadgroup arrays written only with stores of floats and read only with
@@ -21,17 +22,24 @@
 ; CHECK-NEXT:    [[P:%[0-9]+]] = getelementptr inbounds [2 x i32], ptr addrspace(3) @tile.agx_tiny_stored, i32 0, i32 [[I]]
 ; CHECK-NEXT:    store i32 1, ptr addrspace(3) [[P]]
 ; CHECK-NEXT:    store float %v, ptr addrspace(3) %pa
-; CHECK:         %a = load <4 x float>
+; CHECK:         store float %v, ptr addrspace(3) %pb
+; CHECK-NEXT:    call void @llvm.agx.threadgroup.barrier()
+; CHECK-NEXT:    [[F:%[0-9]+]] = load i32, ptr addrspace(3) @tile.agx_tiny_stored
+; CHECK-NEXT:    icmp ne i32 [[F]], 0
+; CHECK-NEXT:    %a = load <4 x float>
 ; CHECK:         %b = load <4 x float>
 ; CHECK-NOT:     call i32 @llvm.umax.i32
-; CHECK:         [[F:%[0-9]+]] = load i32, ptr addrspace(3) @tile.agx_tiny_stored
-; CHECK-NEXT:    icmp ne i32 [[F]], 0
-; CHECK-NOT:     call i32 @llvm.umax.i32
+; CHECK-NOT:     load i32, ptr addrspace(3) @tile.agx_tiny_stored
 ; CHECK:         ret void
 ; CHECK-LABEL: define agx_kernel void @reduce(
 ; CHECK-NOT:     agx_tiny_stored
 ; CHECK:         ret void
 ; OFF-NOT:       agx_tiny_stored
+; Without -agx-ieee-tg-flag-after-barrier the group loads the flag itself.
+; NOHOIST-LABEL: define agx_kernel void @tile(
+; NOHOIST:         %b = load <4 x float>
+; NOHOIST:         [[F:%[0-9]+]] = load i32, ptr addrspace(3) @tile.agx_tiny_stored
+; NOHOIST-NEXT:    icmp ne i32 [[F]], 0
 
 @A = internal addrspace(3) global [256 x float] undef, align 16
 @B = internal addrspace(3) global [256 x float] undef, align 16

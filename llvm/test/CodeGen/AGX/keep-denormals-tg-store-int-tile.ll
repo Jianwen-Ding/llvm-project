@@ -14,9 +14,9 @@
 ; CHECK:         icmp ugt i32 {{.*}}, -1459617790
 ; CHECK:         store i32 1, ptr addrspace(3)
 ; CHECK-NEXT:    store <2 x i64> [[V]], ptr addrspace(3) %p
+; CHECK:         load i32, ptr addrspace(3) @nbody.agx_tiny_stored
 ; CHECK:         %q = load <4 x float>
 ; CHECK-NOT:     call i32 @llvm.umax.i32
-; CHECK:         load i32, ptr addrspace(3) @nbody.agx_tiny_stored
 ; CHECK-NOT:     call i32 @llvm.umax.i32
 ; CHECK:         ret void
 ; NOINT-NOT:     agx_tiny_stored

@@ -3517,6 +3517,93 @@ static thread_local GlobalVariable *StoreTestedFlag = nullptr;
 /// group reads the flag).
 static thread_local SmallVector<Instruction *, 8> StoreTestCode;
 
+static cl::opt<bool> TGFlagAfterBarrier(
+    "agx-ieee-tg-flag-after-barrier", cl::init(true), cl::Hidden,
+    cl::desc("IEEE load groups reading the threadgroup store-test flag: one "
+             "load of it right after the barrier that dominates the group, "
+             "where no other barrier or flag store reaches the group without "
+             "passing that barrier again (the flag changes only before a "
+             "barrier), not a load per group in the loop"));
+
+/// The flag's loads after barriers (TGFlagAfterBarrier).
+static thread_local DenseMap<Instruction *, WeakTrackingVH> FlagAfter;
+
+/// From P (excluded), control reaches U without passing Bar.
+static bool reachesAvoiding(Instruction *P, Instruction *U, Instruction *Bar) {
+  BasicBlock *PB = P->getParent();
+  for (auto It = std::next(P->getIterator()); It != PB->end(); ++It) {
+    if (&*It == Bar)
+      return false;
+    if (&*It == U)
+      return true;
+  }
+  SmallVector<BasicBlock *, 16> Work(successors(PB));
+  SmallPtrSet<BasicBlock *, 32> Seen;
+  while (!Work.empty()) {
+    BasicBlock *BB = Work.pop_back_val();
+    if (!Seen.insert(BB).second)
+      continue;
+    bool Blocked = false;
+    for (Instruction &I : *BB) {
+      if (&I == U)
+        return true;
+      if (&I == Bar) {
+        Blocked = true;
+        break;
+      }
+    }
+    if (!Blocked)
+      append_range(Work, successors(BB));
+  }
+  return false;
+}
+
+/// The store-test flag's value for a load group at U: a load after the
+/// nearest barrier that dominates U and stands for every path to U, or one
+/// at U.
+static Value *storeTestFlagAt(IRBuilderBase &B, Instruction *U) {
+  Function &F = *U->getFunction();
+  if (TGFlagAfterBarrier) {
+    SmallVector<Instruction *, 8> Writers, Barriers;
+    for (Instruction &I : instructions(F)) {
+      if (getIntrinsicID(I) == Intrinsic::agx_threadgroup_barrier)
+        Barriers.push_back(&I);
+      else if (auto *St = dyn_cast<StoreInst>(&I);
+               St && getUnderlyingObject(St->getPointerOperand()) == StoreTestedFlag)
+        Writers.push_back(&I);
+    }
+    DominatorTree DT(F);
+    Instruction *Best = nullptr;
+    for (Instruction *Bar : Barriers) {
+      if (!DT.dominates(Bar, U) ||
+          (Best && !DT.dominates(Best, Bar)))
+        continue;
+      bool OK = true;
+      for (Instruction *X : concat<Instruction *>(Barriers, Writers))
+        if (X != Bar && reachesAvoiding(X, U, Bar)) {
+          OK = false;
+          break;
+        }
+      if (OK)
+        Best = Bar;
+    }
+    if (Best) {
+      WeakTrackingVH &L = FlagAfter[Best];
+      if (!L) {
+        Instruction *At = Best->getNextNode();
+        while (isa<FenceInst>(At))
+          At = At->getNextNode();
+        IRBuilder<> LB(At);
+        L = LB.CreateICmpNE(LB.CreateLoad(LB.getInt32Ty(), StoreTestedFlag),
+                            LB.getInt32(0));
+      }
+      return (Value *)L;
+    }
+  }
+  return B.CreateICmpNE(B.CreateLoad(B.getInt32Ty(), StoreTestedFlag),
+                        B.getInt32(0));
+}
+
 /// The largest key 1 - (bits << 1) of V's float lanes (see groupLoadTests).
 static Value *maxTinyKey(IRBuilderBase &B, Value *V) {
   SmallVector<Value *, 4> S;
@@ -3613,6 +3700,7 @@ static void testThreadgroupStores(Function &F) {
   StoreTestedFlag->setAlignment(Align(4));
   IRBuilder<> EB(&*F.getEntryBlock().getFirstInsertionPt());
   StoreTestCode.clear();
+  FlagAfter.clear();
   StoreTestCode.push_back(EB.CreateStore(EB.getInt32(0), StoreTestedFlag));
   StoreTestCode.push_back(
       cast<Instruction>(EB.CreateIntrinsic(Intrinsic::agx_threadgroup_barrier, {})));
@@ -3637,6 +3725,11 @@ static void testThreadgroupStores(Function &F) {
 static void dropUnusedStoreTests() {
   if (!StoreTestedFlag)
     return;
+  // (a load after a barrier that no group kept)
+  for (auto &[Bar, L] : FlagAfter)
+    if (auto *LI = dyn_cast_or_null<Instruction>((Value *)L))
+      RecursivelyDeleteTriviallyDeadInstructions(LI);
+  FlagAfter.clear();
   for (User *U : StoreTestedFlag->users())
     if (isa<LoadInst>(U))
       return;
@@ -3776,8 +3869,7 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
         if (FromStores) {
           // (the values were tested where they were stored: the flag stands
           // for both tests, a tiny value's as well as a denormal's)
-          Flag = B.CreateICmpNE(
-              B.CreateLoad(B.getInt32Ty(), StoreTestedFlag), B.getInt32(0));
+          Flag = storeTestFlagAt(B, &*B.GetInsertPoint());
           if (!Taint) {
             IRBuilder<> EB(&*F.getEntryBlock().getFirstInsertionPt());
             Taint = EB.CreateAlloca(EB.getInt1Ty());
@@ -4100,6 +4192,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
   StoreTested.clear();
   StoreTestedFlag = nullptr;
   StoreTestCode.clear();
+  FlagAfter.clear();
   RunTaint = false;
   if (Taint) {
     DominatorTree DT(F);
