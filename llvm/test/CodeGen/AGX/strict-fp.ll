@@ -9,7 +9,7 @@
 
 ; CHECK-LABEL: define agx_kernel void @ops(
 ; CHECK:         %add = fadd float %a, %b
-; CHECK:         fcmp olt float {{.*}}, f0x0D000000
+; CHECK:         icmp ugt i32 {{.*}}, -536870911
 ; CHECK:         br i1 {{.*}}, label %[[SLOW:[0-9]+]], label %[[JOIN:[0-9]+]]
 ; Two zero operands (a sum of zeros) take the hardware result
 ; (-agx-ieee-add-zeros-hardware): (a | b) << 1 == 0 skips the software sum.

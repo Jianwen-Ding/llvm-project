@@ -14,6 +14,7 @@
 ; CHECK:         call i32 @llvm.umax.i32
 ; CHECK-NOT:     f0x01000000
 ; CHECK-NOT:     f0x0D000000
+; CHECK-NOT:     -536870911
 ; CHECK:         br i1 {{.*}}, !prof
 ; OFF-LABEL: define agx_kernel void @dequant(
 ; OFF:         f0x01000000
@@ -41,12 +42,13 @@ define agx_kernel void @dequant(ptr addrspace(1) %px, ptr addrspace(1) %out, hal
 ; (-agx-ieee-gran-shuffles, L16-E245, E246).
 ; CHECK-LABEL: define agx_kernel void @reduce_halves(
 ; CHECK-NOT:     f0x0D000000
+; CHECK-NOT:     -536870911
 ; CHECK-NOT:     br i1
 ; CHECK:         ret void
 ; NOSHUF-LABEL: define agx_kernel void @reduce_halves(
 ; NOSHUF:         %r = fadd float %s, %t, !agx.keep-denormals
 ; OFF-LABEL: define agx_kernel void @reduce_halves(
-; OFF:         f0x0D000000
+; OFF:         -536870911
 
 define agx_kernel void @reduce_halves(ptr addrspace(1) %out, half %a, half %b) #0 {
   %x = fpext half %a to float

@@ -3,12 +3,13 @@
 
 ; !agx.keep-denormals: a float operation that keeps denormals in a function
 ; that flushes them, without ieee-fp32. It gets the IEEE lowering (the hardware
-; instruction, recomputed with integers when both operands are below 2^-101);
+; instruction, recomputed with integers when both operands are below 2^-95 and
+; not both zero, -agx-ieee-add-small-or);
 ; the untagged addition stays a hardware addition.
 
 ; CHECK-LABEL: define agx_kernel void @tagged(
 ; CHECK:         %keep = fadd float %a, %b
-; CHECK:         fcmp olt float {{.*}}, f0x0D000000
+; CHECK:         icmp ugt i32 {{.*}}, -536870911
 ; CHECK:         br i1 {{.*}}, label %{{[0-9]+}}, label %[[JOIN:[0-9]+]]
 ; CHECK:       [[JOIN]]:
 ; CHECK-NEXT:    %[[SUM:[0-9]+]] = phi float [ %keep, %0 ], [ %{{[0-9]+}}, %{{[0-9]+}} ]

@@ -20,7 +20,8 @@
 
 ; OFF-LABEL: @inv(
 ; OFF: loop:
-; OFF: call float @llvm.fabs.f32(float %y)
+; OFF: bitcast float %y to i32
+; OFF: icmp ugt i32 {{.*}}, -536870911
 define void @inv(ptr addrspace(1) %p, float %y, i32 %n) {
 entry:
   br label %loop
@@ -37,13 +38,16 @@ exit:
   ret void
 }
 
-; Both operands defined in the loop: the two tests as before.
+; Both operands defined in the loop: one test of both (-agx-ieee-add-small-or).
 ; CHECK-LABEL: @var(
 ; CHECK: loop:
 ; CHECK: fadd float [[A:%.*]], [[B:%.*]]
-; CHECK-NEXT: call float @llvm.fabs.f32(float [[A]])
-; CHECK-NEXT: fcmp olt float {{.*}}, f0x0D000000
-; CHECK-NEXT: call float @llvm.fabs.f32(float [[B]])
+; CHECK-NEXT: [[BA:%.*]] = bitcast float [[A]] to i32
+; CHECK-NEXT: [[BB:%.*]] = bitcast float [[B]] to i32
+; CHECK-NEXT: [[OR:%.*]] = or i32 [[BA]], [[BB]]
+; CHECK-NEXT: [[SH:%.*]] = shl i32 [[OR]], 1
+; CHECK-NEXT: [[K:%.*]] = sub i32 1, [[SH]]
+; CHECK-NEXT: icmp ugt i32 [[K]], -536870911
 define void @var(ptr addrspace(1) %p, i32 %n) {
 entry:
   br label %loop

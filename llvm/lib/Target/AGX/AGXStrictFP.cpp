@@ -1873,6 +1873,14 @@ static cl::opt<bool> AddExactTests(
              "denormal test a zero sum with x != -y (no false alarms for "
              "zeros and tiny normal operands)"));
 
+static cl::opt<bool> AddSmallOr(
+    "agx-ieee-add-small-or", cl::init(true), cl::Hidden,
+    cl::desc("IEEE additions: the test of both operands small as "
+             "1 - ((x | y) << 1) >u 2^32 - 2^29 + 1 (both below 2^-95, not both "
+             "zero), so sums of zeros (a SIMD-group reduction's idle lanes, "
+             "padding) stay on the fast path instead of a far jump to the "
+             "slow path's zero test"));
+
 static cl::opt<bool> AddZeroSelect(
     "agx-ieee-add-zero-select", cl::init(true), cl::Hidden,
     cl::desc("IEEE x + 0: x with -0 made +0 (a select), not the hardware "
@@ -1977,6 +1985,19 @@ static bool lowerIEEE(Instruction &I) {
             if (Value *P = chainPrev())
               return B.CreateSelect(Zero, B.CreateSelect(Ne, B.getTrue(), P), P);
             return B.CreateAnd(Zero, Ne);
+          }
+          if (AddSmallOr) {
+            // (2^-95 > 2^-101: more false alarms only for two operands
+            // below 2^-95. k = 1 - ((x | y) << 1), one isub of a shifted
+            // operand: two zeros' is 1, and v = (x | y) << 1 in [2, 2^29)
+            // gives 2^32 + 1 - v, above 2^32 - 2^29 + 1)
+            Value *T = B.CreateICmpUGT(
+                B.CreateSub(SF.c32(1),
+                            B.CreateShl(B.CreateOr(SF.bits(X), SF.bits(Y)), 1)),
+                SF.c32(0xE0000001));
+            if (Value *P = chainPrev())
+              return B.CreateSelect(T, B.getTrue(), P);
+            return T;
           }
           if (Value *P = chainPrev())
             return B.CreateSelect(Small(X),
