@@ -4365,6 +4365,12 @@ static cl::opt<bool> MaxNumZeroSelect(
     cl::desc("maximumnum(x, +0) as one select on x > 0"), cl::init(true),
     cl::Hidden);
 
+static cl::opt<bool> MinMaxCompareNoZeroFix(
+    "agx-minmax-compare-no-zero-fix",
+    cl::desc("minimumnum / maximumnum read only by compares: no fix for "
+             "zeros of two signs"),
+    cl::init(true), cl::Hidden);
+
 SDValue AGXTargetLowering::lowerFMinMaxNum(SDValue Op,
                                            SelectionDAG &DAG) const {
   SDLoc DL(Op);
@@ -4401,8 +4407,14 @@ SDValue AGXTargetLowering::lowerFMinMaxNum(SDValue Op,
     auto *C = dyn_cast<ConstantFPSDNode>(V);
     return C && !C->isZero();
   };
+  // (nor where only compares read the result, which order zeros of two
+  // signs alike: the DAG's or of x <= c, y <= c as min(x, y) <= c)
+  bool OnlyCompared =
+      MinMaxCompareNoZeroFix && !Op->use_empty() &&
+      all_of(Op->users(),
+             [](const SDNode *U) { return U->getOpcode() == ISD::SETCC; });
   if (!Op->getFlags().hasNoSignedZeros() && !NonZeroConst(A) &&
-      !NonZeroConst(B)) {
+      !NonZeroConst(B) && !OnlyCompared) {
     EVT IntVT = VT.changeTypeToInteger();
     SDValue Bits = DAG.getNode(Max ? ISD::AND : ISD::OR, DL, IntVT,
                                DAG.getBitcast(IntVT, A),
