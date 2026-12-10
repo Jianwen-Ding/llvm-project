@@ -2801,6 +2801,12 @@ static cl::opt<bool> GroupCheckedExact(
              "computations the scheduler interleaves, raising the register "
              "count)"));
 
+static cl::opt<bool> GroupPreBranch(
+    "agx-ieee-group-prebranch", cl::init(false), cl::Hidden,
+    cl::desc("IEEE runs checked together whose condition depends on nothing "
+             "in the run (the taint): the branch ahead of the run, the run "
+             "and its exact copy on either side"));
+
 /// Lowers the IEEE operations Members of one basic block (in order) with one
 /// check: Region holds them and the pure instructions between them that
 /// depend on them (in order), which the exact path recomputes. The copies of
@@ -2895,12 +2901,91 @@ static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
     IRBuilder<> B(Next);
     Bad = B.CreateOr(Bad, B.getFalse());
   }
-  Instruction *ThenTerm = SplitBlockAndInsertIfThen(
-      Bad, Next->getIterator(), false,
-      MDBuilder(Next->getContext()).createUnlikelyBranchWeights());
-  BasicBlock *Then = ThenTerm->getParent();
-  BasicBlock *Head = Then->getSinglePredecessor();
-  BasicBlock *Join = Next->getParent();
+  // (a condition known before the run, the taint say: the branch goes
+  // ahead of the run, which the exact path then need not follow, so the
+  // run's operands die in it)
+  bool Pre = false;
+  if (GroupPreBranch) {
+    SmallPtrSet<const Instruction *, 32> InRegion(Region.begin(), Region.end());
+    BasicBlock *BB = Region.front()->getParent();
+    Pre = true;
+    // (no instruction outside the run between its start and end uses it)
+    for (Instruction *I = Region.front(); Pre && I != Next;
+         I = I->getNextNode())
+      if (!InRegion.contains(I))
+        for (Value *Op : I->operands())
+          if (auto *OI = dyn_cast<Instruction>(Op); OI && InRegion.contains(OI))
+            Pre = false;
+    // (the condition depends on nothing in the run)
+    SmallVector<Instruction *, 16> Work;
+    SmallPtrSet<Instruction *, 16> Seen;
+    if (auto *BI = dyn_cast<Instruction>(Bad))
+      Work.push_back(BI);
+    while (Pre && !Work.empty()) {
+      Instruction *I = Work.pop_back_val();
+      if (I->getParent() != BB || !Seen.insert(I).second)
+        continue;
+      if (InRegion.contains(I) || isa<PHINode>(I)) {
+        Pre = isa<PHINode>(I) && !InRegion.contains(I);
+        continue;
+      }
+      for (Value *Op : I->operands())
+        if (auto *OI = dyn_cast<Instruction>(Op))
+          Work.push_back(OI);
+    }
+  }
+  BasicBlock *Then, *Head, *Join;
+  if (Pre) {
+    BasicBlock *BB = Region.front()->getParent();
+    SmallPtrSet<const Instruction *, 32> InRegion(Region.begin(), Region.end());
+    // the condition's instructions built at Next (the taint's load, the or)
+    SmallVector<Instruction *, 4> AtNext;
+    for (Instruction *I = Next; I && !I->isTerminator(); I = I->getNextNode()) {
+      bool Cond = false;
+      SmallVector<Value *, 8> W{Bad};
+      SmallPtrSet<Value *, 8> S;
+      while (!W.empty() && !Cond) {
+        Value *V = W.pop_back_val();
+        if (V == I) {
+          Cond = true;
+          break;
+        }
+        if (auto *VI = dyn_cast<Instruction>(V);
+            VI && VI->getParent() == BB && S.insert(VI).second &&
+            !VI->comesBefore(Next))
+          append_range(W, VI->operands());
+      }
+      if (Cond)
+        AtNext.push_back(I);
+    }
+    Join = BB->splitBasicBlock(Next, BB->getName() + ".run.join");
+    Head = BB->splitBasicBlock(Region.front(), BB->getName() + ".run.fast");
+    // (the instructions between that are not the run's go back ahead of it)
+    SmallVector<Instruction *, 16> Others;
+    for (Instruction &I : *Head)
+      if (!I.isTerminator() && !InRegion.contains(&I))
+        Others.push_back(&I);
+    for (Instruction *I : Others)
+      I->moveBefore(BB->getTerminator()->getIterator());
+    for (Instruction *I : AtNext)
+      I->moveBefore(BB->getTerminator()->getIterator());
+    LLVMContext &Ctx = BB->getContext();
+    Then = BasicBlock::Create(Ctx, BB->getName() + ".run.exact",
+                              BB->getParent(), Join);
+    IRBuilder<>(Then).CreateBr(Join);
+    Instruction *OldTerm = BB->getTerminator();
+    IRBuilder<>(OldTerm).CreateCondBr(
+        Bad, Then, Head, MDBuilder(Ctx).createUnlikelyBranchWeights());
+    OldTerm->eraseFromParent();
+  } else {
+    Instruction *ThenTerm = SplitBlockAndInsertIfThen(
+        Bad, Next->getIterator(), false,
+        MDBuilder(Next->getContext()).createUnlikelyBranchWeights());
+    Then = ThenTerm->getParent();
+    Head = Then->getSinglePredecessor();
+    Join = Next->getParent();
+  }
+  Instruction *ThenTerm = Then->getTerminator();
   for (auto &[V, At] : GroupFast)
     if (At == Last)
       At = Head->getTerminator();

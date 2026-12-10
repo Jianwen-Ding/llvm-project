@@ -66,6 +66,11 @@ static cl::opt<int>
     CSUsesThreshold("csuses-threshold", cl::Hidden, cl::init(1024),
                     cl::desc("Threshold for the size of CSUses"));
 
+static cl::opt<bool> MachineCSEPRE(
+    "machine-cse-pre", cl::Hidden, cl::init(true),
+    cl::desc("Hoist instructions common to two blocks into their common "
+             "dominator (simple PRE)"));
+
 static cl::opt<bool> AggressiveMachineCSE(
     "aggressive-machine-cse", cl::Hidden, cl::init(false),
     cl::desc("Override the profitability heuristics for Machine CSE"));
@@ -996,7 +1001,7 @@ bool MachineCSEImpl::run(MachineFunction &MF) {
   MRI = &MF.getRegInfo();
   LookAheadLimit = TII->getMachineCSELookAheadLimit();
   bool ChangedPRE, ChangedCSE;
-  ChangedPRE = PerformSimplePRE(DT);
+  ChangedPRE = MachineCSEPRE && TII->enableMachineCSEPRE() && PerformSimplePRE(DT);
   ChangedCSE = PerformCSE(DT->getRootNode());
   for (Register Reg : ClearKillFlags)
     MRI->clearKillFlags(Reg);
