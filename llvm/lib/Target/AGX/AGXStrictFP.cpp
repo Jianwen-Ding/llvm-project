@@ -1651,6 +1651,52 @@ static bool rarelyZero(const Value *V, unsigned Depth = 0) {
   }
 }
 
+static cl::opt<bool> GeometricMiddle(
+    "agx-ieee-geometric-middle", cl::init(true), cl::Hidden,
+    cl::desc("IEEE runs: no tiny test for the middle product p2 = b * p1 of "
+             "p1 = b * a, p2, p3 = b * p2 (b rarely zero, all three in the "
+             "run): |p2| is about the geometric mean of |p1| and |p3|, so it "
+             "is tiny only where one of them is; p3's zero test of p2 tests "
+             "p1 instead (a flushed p2 is zero where p1 is not)"));
+
+/// The members of the run being collected (lowerIEEEGroup).
+static thread_local const SmallPtrSetImpl<Instruction *> *RunMembers = nullptr;
+
+/// P = fmul(B, Z) or fmul(Z, B), Z != B: Z.
+static Value *mulBy(Value *P, Value *B) {
+  auto *PI = dyn_cast<BinaryOperator>(P);
+  if (!PI || PI->getOpcode() != Instruction::FMul ||
+      PI->getOperand(0) == PI->getOperand(1))
+    return nullptr;
+  if (PI->getOperand(0) == B)
+    return PI->getOperand(1);
+  if (PI->getOperand(1) == B)
+    return PI->getOperand(0);
+  return nullptr;
+}
+
+/// P2 is the middle of p1 = b * a, p2 = b * p1, p3 = b * p2 in the run
+/// being collected (a not itself b * something, so p1 is tested): p1.
+static Instruction *geometricMiddle(Instruction *P2) {
+  if (!GeometricMiddle || SPMode != SlowPathMode::Collect || !RunMembers ||
+      !RunMembers->contains(P2))
+    return nullptr;
+  for (unsigned K : {0u, 1u}) {
+    Value *Bv = P2->getOperand(K);
+    auto *P1 = dyn_cast<Instruction>(P2->getOperand(1 - K));
+    if (!P1 || !rarelyZero(Bv) || !RunMembers->contains(P1))
+      continue;
+    Value *A = mulBy(P1, Bv);
+    if (!A || mulBy(A, Bv) || mulBy(P2, Bv) != P1)
+      continue;
+    for (User *U : P2->users())
+      if (auto *P3 = dyn_cast<Instruction>(U);
+          P3 && RunMembers->contains(P3) && mulBy(P3, Bv) == P2)
+        return P1;
+  }
+  return nullptr;
+}
+
 /// The zero tests of the factors of a product I (operands 0 and 1), and,
 /// where both may be denormal, Den set to whether either is: on the minimum
 /// of their class keys, one zero test for both (which is "a factor is zero"
@@ -1672,10 +1718,18 @@ static bool factorTests(Instruction &I, SoftFloat &SF, IRBuilderBase &B,
   }
   // (a factor that is rarely zero: no test, a zero product of it is checked
   // like any other tiny result, conservatively)
-  ZX = RareZeroFactors && rarelyZero(X) ? B.getFalse() : zeroTest(I, 0, SF, B);
-  ZY = Y == X ? ZX
-              : RareZeroFactors && rarelyZero(Y) ? B.getFalse()
-                                                 : zeroTest(I, 1, SF, B);
+  // (a geometric middle factor, untested: zero where its tested factor is)
+  auto Zero = [&](unsigned K) -> Value * {
+    Value *V = I.getOperand(K);
+    if (RareZeroFactors && rarelyZero(V))
+      return B.getFalse();
+    if (auto *VI = dyn_cast<Instruction>(V))
+      if (Instruction *P1 = geometricMiddle(VI); P1 && mulBy(&I, VI))
+        return B.CreateFCmpOEQ(P1, ConstantFP::get(P1->getType(), 0.0));
+    return zeroTest(I, K, SF, B);
+  };
+  ZX = Zero(0);
+  ZY = Y == X ? ZX : Zero(1);
   if (Den)
     *Den = nullptr;
   return false;
@@ -2061,6 +2115,12 @@ static bool lowerIEEE(Instruction &I) {
             if (Value *P = chainPrev())
               return chainTiny(B, TinyL, ZV, ZV, P);
             return B.CreateAnd(TinyL, B.CreateNot(ZV));
+          }
+          // (the middle of a geometric run: tested by its neighbours)
+          if (geometricMiddle(&I)) {
+            if (Value *P = chainPrev())
+              return P;
+            return (Value *)B.getFalse();
           }
           // (a multiple of 2^-126 while no tested load was tiny, as are
           // its operands: the taint stands for all the tests)
@@ -2893,6 +2953,7 @@ static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
         FlagRuns.insert(R);
   }
   Value *Bad = nullptr;
+  RunMembers = &Members;
   for (auto [I, FV] : zip(Region, FastVals)) {
     if (!Members.contains(I))
       continue;
@@ -2918,6 +2979,7 @@ static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
     SPInvalid.clear();
   }
   SPMode = SlowPathMode::Normal;
+  RunMembers = nullptr;
   if (RunTaint) {
     IRBuilder<> TB(Next);
     Value *T = TB.CreateLoad(TB.getInt1Ty(), Taint);
