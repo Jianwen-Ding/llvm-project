@@ -3179,6 +3179,17 @@ static cl::opt<unsigned> IEEEGroupLiveIns(
              "together that would otherwise die inside it (the exact path "
              "keeps them live to its end)"));
 
+static cl::opt<unsigned> IEEEGroupLiveInsLowPressure(
+    "agx-ieee-group-live-ins-low-pressure", cl::init(24), cl::Hidden,
+    cl::desc("-agx-ieee-group-live-ins in a block whose loop carries few float "
+             "values (-agx-ieee-group-low-pressure-phis): nbody's pair loop, "
+             "not sgemm's register tile"));
+
+static cl::opt<unsigned> IEEEGroupLowPressurePhis(
+    "agx-ieee-group-low-pressure-phis", cl::init(8), cl::Hidden,
+    cl::desc("Most float phis of the innermost loop's header for "
+             "-agx-ieee-group-live-ins-low-pressure"));
+
 static cl::opt<unsigned> IEEEGroupDeviceLoadLiveIns(
     "agx-ieee-group-device-load-live-ins", cl::init(3), cl::Hidden,
     cl::desc("Of -agx-ieee-group-live-ins, most that are device memory "
@@ -3199,7 +3210,17 @@ static bool lowerIEEEGroups(Function &F, SmallVectorImpl<Instruction *> &Ops,
   bool Changed = false;
   SmallVector<SmallVector<Instruction *, 32>, 8> Regions;
   SmallVector<SmallPtrSet<Instruction *, 32>, 8> MemberSets;
+  DominatorTree LDT(F);
+  LoopInfo LI(LDT);
   for (BasicBlock &BB : F) {
+    unsigned LiveInLimit = IEEEGroupLiveIns;
+    if (Loop *L = LI.getLoopFor(&BB)) {
+      unsigned FP = 0;
+      for (PHINode &Phi : L->getHeader()->phis())
+        FP += Phi.getType()->getScalarType()->isFloatingPointTy();
+      if (FP <= IEEEGroupLowPressurePhis)
+        LiveInLimit = std::max<unsigned>(LiveInLimit, IEEEGroupLiveInsLowPressure);
+    }
     DenseMap<const Instruction *, unsigned> Pos;
     unsigned N = 0;
     for (Instruction &I : BB)
@@ -3261,7 +3282,7 @@ static bool lowerIEEEGroups(Function &F, SmallVectorImpl<Instruction *> &Ops,
           unsigned Loads = 0;
           unsigned K = Extended(Pos[&I], &Loads);
           Inputs = Saved;
-          if (K > IEEEGroupLiveIns || Loads > IEEEGroupDeviceLoadLiveIns)
+          if (K > LiveInLimit || Loads > IEEEGroupDeviceLoadLiveIns)
             Close();
         }
         AddInputs(I, Inputs);
