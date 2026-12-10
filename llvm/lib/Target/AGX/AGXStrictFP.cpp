@@ -1901,6 +1901,11 @@ static cl::opt<bool> Exp2Absorbed(
     cl::desc("IEEE exp2 whose users all add a constant of magnitude >= "
              "2^-100: +0 below the normal range, no slow path"));
 
+static cl::opt<bool> MinMaxResultTest(
+    "agx-ieee-minmax-result-test", cl::Hidden, cl::init(true),
+    cl::desc("In a keep-denormals run, check a hardware min / max of two "
+             "non-constant operands by its result's magnitude"));
+
 static cl::opt<bool> Exp2FastScale(
     "agx-ieee-exp2-fast-scale", cl::init(true), cl::Hidden,
     cl::desc("IEEE exp2: the exponent add where the result is normal, the "
@@ -2299,11 +2304,23 @@ static bool lowerIEEE(Instruction &I) {
           [&](SoftFloat &SF, IRBuilderBase &B) {
             Value *R = B.CreateBinaryIntrinsic(ID, X, Y, &I);
             Value *T = SF.fconst(0x1p-126f);
+            Value *Bad;
+            if (MinMaxResultTest && !isa<Constant>(X) && !isa<Constant>(Y)) {
+              // |R| >= 2^-126 means an operand was a normal number, so the
+              // hardware's order was right, and R is that operand. (A
+              // constant operand folds its own test instead, so that
+              // max(x, 0) is not sent to the exact path for every x <= 0.)
+              Value *TR = B.CreateFCmpOGE(B.CreateUnaryIntrinsic(Intrinsic::fabs, R), T);
+              if (Value *P = chainPrev())
+                Bad = B.CreateSelect(TR, P, B.getTrue());
+              else
+                Bad = B.CreateNot(TR);
+              return std::pair<Value *, Value *>(R, B.CreateNot(Bad));
+            }
             Value *TX = B.CreateFCmpOGE(B.CreateUnaryIntrinsic(Intrinsic::fabs, X), T);
             Value *TY = B.CreateFCmpOGE(B.CreateUnaryIntrinsic(Intrinsic::fabs, Y), T);
             // (both below 2^-126 or NaN; as selects falling back to the
             // run's condition so far where it chains)
-            Value *Bad;
             if (Value *P = chainPrev())
               Bad = B.CreateSelect(TX, P, B.CreateSelect(TY, P, B.getTrue()));
             else
