@@ -1203,6 +1203,12 @@ static cl::opt<bool> Exp2RunNormal(
              "instructions in softmax_online and attn_decode, 0.3-0.5% "
              "longer in the simulator)"));
 
+static cl::opt<bool> Exp2ZeroWindow(
+    "agx-ieee-exp2-zero-window", cl::init(true), cl::Hidden,
+    cl::desc("Approximate 2^x: only -150 <= x <= -126 takes the exact path, "
+             "x below -150 (2^x rounds to +0, the hardware's result) stays on "
+             "the fast path"));
+
 /// Approximate 2^x results (their bias fix) of runs checked together whose
 /// check fails for x <= -125: where it passes, at least 2^-126.
 static thread_local SmallPtrSet<const Value *, 8> Exp2RunFixed;
@@ -2359,18 +2365,36 @@ static bool lowerIEEE(Instruction &I) {
         SetUses(Fixed);
         return true;
       }
+      // (x <= Hi to the exact path; with -agx-ieee-exp2-zero-window only
+      // -150 <= x <= Hi, as |x + (Hi - 150) / 2| <= (Hi + 150) / 2, exact
+      // there: below -150 2^x rounds to +0, the hardware's result and its
+      // fix, so a softmax's -inf or -3e38 seeds stay on the fast path)
+      auto DenTest = [&](float Hi, bool Window) -> Value * {
+        if (!Window)
+          return B.CreateFCmpOLE(X, SF.fconst(Hi));
+        Value *C = B.CreateFAdd(X, SF.fconst(-(Hi - 150.0f) / 2));
+        return B.CreateFCmpOLE(B.CreateUnaryIntrinsic(Intrinsic::fabs, C),
+                               SF.fconst((Hi + 150.0f) / 2));
+      };
       if (SPMode == SlowPathMode::Collect) {
         // (x <= -125 with -agx-ieee-exp2-run-normal: where the run's check
         // passes 2^x >= 2^-125, the hardware's result and its fix at least
-        // 2^-126, nonzero: see fmaAddendDominates)
-        SPInvalid.push_back(B.CreateFCmpOLE(
-            X, SF.fconst(Exp2RunNormal ? -125.0f : -126.0f)));
-        if (Exp2RunNormal)
+        // 2^-126, nonzero: see fmaAddendDominates; the window's +0 is not,
+        // so not for a result some fma adds)
+        bool Addend = Exp2RunNormal && any_of(I.users(), [&](const User *U) {
+          auto *F = dyn_cast<IntrinsicInst>(U);
+          return F && (F->getIntrinsicID() == Intrinsic::fma ||
+                       F->getIntrinsicID() == Intrinsic::fmuladd) &&
+                 F->getArgOperand(2) == &I;
+        });
+        SPInvalid.push_back(DenTest(Exp2RunNormal ? -125.0f : -126.0f,
+                                    Exp2ZeroWindow && !Addend));
+        if (Exp2RunNormal && !(Exp2ZeroWindow && !Addend))
           Exp2RunFixed.insert(Fixed);
         SetUses(Fixed);
         return true;
       }
-      Value *Den = B.CreateFCmpOLE(X, SF.fconst(-126.0f));
+      Value *Den = DenTest(-126.0f, Exp2ZeroWindow);
       BasicBlock *Head = I.getParent();
       Instruction *Br = SplitBlockAndInsertIfThen(
           Den, &*B.GetInsertPoint(), false,
