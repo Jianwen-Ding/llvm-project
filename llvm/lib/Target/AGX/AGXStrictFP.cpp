@@ -1190,6 +1190,76 @@ static cl::opt<bool> GroupNormal(
     cl::desc("IEEE runs checked together: no denormal tests of the run's "
              "results in the run"));
 
+static cl::opt<bool> Exp2FixNormal(
+    "agx-ieee-exp2-fix-normal", cl::init(true), cl::Hidden,
+    cl::desc("IEEE runs checked together: an approximate 2^x's bias fix "
+             "(fma(r, c, r)) of a run's result is not denormal in the run"));
+
+static cl::opt<bool> Exp2RunNormal(
+    "agx-ieee-exp2-run-normal", cl::init(false), cl::Hidden,
+    cl::desc("IEEE runs checked together: an approximate 2^x takes the run's "
+             "exact path for x <= -125, and an fma adding such a value to a "
+             "product of its sign has no result test (off: 2-4% fewer "
+             "instructions in softmax_online and attn_decode, 0.3-0.5% "
+             "longer in the simulator)"));
+
+/// Approximate 2^x results (their bias fix) of runs checked together whose
+/// check fails for x <= -125: where it passes, at least 2^-126.
+static thread_local SmallPtrSet<const Value *, 8> Exp2RunFixed;
+
+/// V is never negative (NaN aside): sign-preserving operations of
+/// nonnegative values; a phi's cycle assumes it (each value of the cycle
+/// then nonnegative by induction).
+static bool knownNonNegative(const Value *V,
+                             SmallPtrSetImpl<const Value *> &Visiting,
+                             unsigned Depth = 0) {
+  if (auto *C = dyn_cast<ConstantFP>(V))
+    return !C->isNegative();
+  auto *I = dyn_cast<Instruction>(V);
+  if (!I || Depth > 8 || !I->getType()->isFloatTy())
+    return false;
+  if (auto *P = dyn_cast<PHINode>(I)) {
+    if (!Visiting.insert(P).second)
+      return true;
+    return all_of(P->incoming_values(), [&](const Value *In) {
+      return knownNonNegative(In, Visiting, Depth + 1);
+    });
+  }
+  if (auto *S = dyn_cast<SelectInst>(I))
+    return knownNonNegative(S->getTrueValue(), Visiting, Depth + 1) &&
+           knownNonNegative(S->getFalseValue(), Visiting, Depth + 1);
+  switch (I->getOpcode()) {
+  case Instruction::UIToFP:
+    return true;
+  case Instruction::FMul:
+  case Instruction::FAdd:
+    return knownNonNegative(I->getOperand(0), Visiting, Depth + 1) &&
+           knownNonNegative(I->getOperand(1), Visiting, Depth + 1);
+  default:
+    break;
+  }
+  switch (getIntrinsicID(*I)) {
+  case Intrinsic::exp2:
+  case Intrinsic::agx_exp2:
+  case Intrinsic::exp:
+  case Intrinsic::fabs:
+  case Intrinsic::sqrt:
+  case Intrinsic::agx_rsqrt:
+    return true;
+  case Intrinsic::fma:
+  case Intrinsic::fmuladd:
+    return knownNonNegative(I->getOperand(0), Visiting, Depth + 1) &&
+           knownNonNegative(I->getOperand(1), Visiting, Depth + 1) &&
+           knownNonNegative(I->getOperand(2), Visiting, Depth + 1);
+  case Intrinsic::maxnum:
+  case Intrinsic::maximum:
+    return knownNonNegative(I->getOperand(0), Visiting, Depth + 1) ||
+           knownNonNegative(I->getOperand(1), Visiting, Depth + 1);
+  default:
+    return false;
+  }
+}
+
 /// V is not denormal where an operation in block At uses it.
 static bool knownNotDenormal(Value *V, const BasicBlock *At) {
   for (unsigned D = 0; D < 4; ++D) {
@@ -1201,6 +1271,16 @@ static bool knownNotDenormal(Value *V, const BasicBlock *At) {
     if (match(V, PatternMatch::m_FNeg(PatternMatch::m_Value(A))) ||
         match(V, PatternMatch::m_FAbs(PatternMatch::m_Value(A)))) {
       V = A;
+      continue;
+    }
+    // (an approximate 2^x's bias fix r + r c, c >= 0: the hardware's fma,
+    // flushed, of a run's result)
+    if (auto *F = dyn_cast<IntrinsicInst>(V);
+        Exp2FixNormal && F && F->getIntrinsicID() == Intrinsic::fma &&
+        F->getArgOperand(0) == F->getArgOperand(2) &&
+        !F->hasMetadata("agx.keep-denormals") && !F->hasMetadata("agx.ieee") &&
+        !F->hasMetadata("agx.exact")) {
+      V = F->getArgOperand(0);
       continue;
     }
     // (the canonical NaN of a value)
@@ -2069,6 +2149,17 @@ static bool lowerIEEE(Instruction &I) {
               return B.CreateSelect(Den, B.getTrue(), P);
             return Den;
           }
+          // (an addend of at least 2^-126 in the run and a product of its
+          // sign, zero included: |x y + z| >= |z|, never below the normal
+          // range)
+          SmallPtrSet<const Value *, 8> VX, VY;
+          if (Exp2RunNormal && Exp2RunFixed.contains(Z) &&
+              knownNotDenormal(Z, I.getParent()) &&
+              knownNonNegative(X, VX) && knownNonNegative(Y, VY)) {
+            if (Value *P = chainPrev())
+              return B.CreateSelect(Den, B.getTrue(), P);
+            return Den;
+          }
           Value *Tiny = B.CreateFCmpULE(
               B.CreateUnaryIntrinsic(Intrinsic::fabs, &I), SF.fconst(0x1p-125f));
           if (Value *P = chainPrev())
@@ -2247,12 +2338,18 @@ static bool lowerIEEE(Instruction &I) {
         SetUses(Fixed);
         return true;
       }
-      Value *Den = B.CreateFCmpOLE(X, SF.fconst(-126.0f));
       if (SPMode == SlowPathMode::Collect) {
-        SPInvalid.push_back(Den);
+        // (x <= -125 with -agx-ieee-exp2-run-normal: where the run's check
+        // passes 2^x >= 2^-125, the hardware's result and its fix at least
+        // 2^-126, nonzero: see fmaAddendDominates)
+        SPInvalid.push_back(B.CreateFCmpOLE(
+            X, SF.fconst(Exp2RunNormal ? -125.0f : -126.0f)));
+        if (Exp2RunNormal)
+          Exp2RunFixed.insert(Fixed);
         SetUses(Fixed);
         return true;
       }
+      Value *Den = B.CreateFCmpOLE(X, SF.fconst(-126.0f));
       BasicBlock *Head = I.getParent();
       Instruction *Br = SplitBlockAndInsertIfThen(
           Den, &*B.GetInsertPoint(), false,
@@ -3860,6 +3957,8 @@ bool AGXStrictFP::runOnFunction(Function &F) {
     SmallPtrSet<Instruction *, 32> Work(Worklist.begin(), Worklist.end());
     SmallVector<Instruction *, 16> NewWork;
     GroupFast.clear();
+  Exp2RunFixed.clear();
+    Exp2RunFixed.clear();
     if (lowerIEEEGroups(F, Left, Work, NewWork)) {
       Changed = true;
       SmallPtrSet<Instruction *, 32> Keep(Left.begin(), Left.end());
@@ -3881,6 +3980,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
       Changed |= lowerFlushing(*I);
   }
   GroupFast.clear();
+  Exp2RunFixed.clear();
   OperandNotDenormal.clear();
   GroupFlagOf.clear();
   InvariantAddOperand.clear();
