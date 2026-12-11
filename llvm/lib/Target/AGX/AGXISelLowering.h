@@ -88,6 +88,8 @@ public:
   bool allowsMisalignedMemoryAccesses(EVT VT, unsigned AS, Align Alignment,
                                       MachineMemOperand::Flags Flags,
                                       unsigned *Fast) const override;
+  MachineMemOperand::Flags
+  getTargetMMOFlags(const Instruction &I) const override;
 
   // Ordered atomics are monotonic accesses between fences, so that fences
   // carry the measured barrier sequences (see lowerATOMIC_FENCE).

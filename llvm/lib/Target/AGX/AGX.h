@@ -17,6 +17,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/ValueHandle.h"
@@ -73,6 +74,12 @@ FunctionPass *createAGXSplitWideAccumulatorsPass();
 FunctionPass *createAGXWordCounterVersioningPass();
 FunctionPass *createAGXWordIndicesPass();
 FunctionPass *createAGXSpecialRegisterRangesPass();
+namespace AGX {
+/// MachineMemOperand flag of a device load whose lanes are at least 32 bytes
+/// apart (each lane its own sector: AGXISelLowering's laneByteStride)
+constexpr MachineMemOperand::Flags MOScattered = MachineMemOperand::MOTargetFlag1;
+} // namespace AGX
+
 namespace AGX {
 /// Whether wide constants go to preloaded uniforms (-agx-uniform-constants):
 /// then they hold no general purpose registers.

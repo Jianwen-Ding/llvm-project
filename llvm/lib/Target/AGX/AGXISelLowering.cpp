@@ -38,6 +38,7 @@
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/IntrinsicsAGX.h"
@@ -4930,4 +4931,185 @@ SDValue AGXTargetLowering::lowerFP_TO_INT64(SDValue Op,
                     DAG.getNode(ISD::XOR, DL, MVT::i64, R, S64), S64);
   }
   return R;
+}
+
+static cl::opt<bool> AGXScatteredLoads(
+    "agx-scattered-loads", cl::init(false), cl::Hidden,
+    cl::desc("Mark device loads whose lanes are 32 bytes or more apart "
+             "(AGXInsertWaits counts them twice against its outstanding "
+             "requests)"));
+
+/// The coefficient of the SIMD-group lane in integer V (V = c lane + a value
+/// the same across the SIMD group), or none where V is not of that form as
+/// far as a walk of its operations shows. A heuristic for the wait inserter
+/// only: thread_position_in_threadgroup.x / in_grid.x are taken as lane +
+/// uniform, and their shifts right by 5 or more as uniform.
+static std::optional<int64_t> laneCoef(const Value *V, unsigned Depth,
+                                       SmallPtrSetImpl<const PHINode *> &Phis) {
+  if (isa<Constant>(V) || isa<Argument>(V))
+    return 0;
+  auto *I = dyn_cast<Instruction>(V);
+  if (!I || Depth > 12)
+    return std::nullopt;
+  if (auto *II = dyn_cast<IntrinsicInst>(I)) {
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::agx_thread_position_in_threadgroup_x:
+    case Intrinsic::agx_thread_position_in_grid_x:
+    case Intrinsic::agx_thread_index_in_simdgroup:
+      return 1;
+    case Intrinsic::agx_threadgroup_position_in_grid_x:
+    case Intrinsic::agx_threadgroup_position_in_grid_y:
+    case Intrinsic::agx_threadgroup_position_in_grid_z:
+    case Intrinsic::agx_threads_per_threadgroup_x:
+    case Intrinsic::agx_threads_per_threadgroup_y:
+    case Intrinsic::agx_threads_per_threadgroup_z:
+    case Intrinsic::agx_threadgroups_per_grid_x:
+    case Intrinsic::agx_threadgroups_per_grid_y:
+    case Intrinsic::agx_threadgroups_per_grid_z:
+      return 0;
+    default:
+      return std::nullopt;
+    }
+  }
+  auto Op = [&](unsigned K) { return laneCoef(I->getOperand(K), Depth + 1, Phis); };
+  switch (I->getOpcode()) {
+  case Instruction::ZExt:
+  case Instruction::SExt:
+  case Instruction::Trunc:
+  case Instruction::Freeze:
+  case Instruction::IntToPtr:
+  case Instruction::PtrToInt:
+  case Instruction::AddrSpaceCast:
+  case Instruction::BitCast:
+    return Op(0);
+  case Instruction::Add:
+  case Instruction::Sub: {
+    auto A = Op(0), B = Op(1);
+    if (!A || !B)
+      return std::nullopt;
+    return I->getOpcode() == Instruction::Add ? *A + *B : *A - *B;
+  }
+  case Instruction::Or: {
+    // (a disjoint or is an add)
+    auto A = Op(0), B = Op(1);
+    if (!A || !B || (*A && *B) || !cast<PossiblyDisjointInst>(I)->isDisjoint())
+      return (A && B && !*A && !*B) ? std::optional<int64_t>(0) : std::nullopt;
+    return *A + *B;
+  }
+  case Instruction::Mul:
+  case Instruction::Shl: {
+    auto *C = dyn_cast<ConstantInt>(I->getOperand(1));
+    auto A = Op(0);
+    if (!A)
+      return std::nullopt;
+    if (!*A)
+      return Op(1) == std::optional<int64_t>(0) ? std::optional<int64_t>(0)
+                                                 : std::nullopt;
+    if (!C || C->getValue().getActiveBits() > 20)
+      return std::nullopt;
+    int64_t K = C->getSExtValue();
+    return I->getOpcode() == Instruction::Mul ? *A * K : *A << K;
+  }
+  case Instruction::And: {
+    auto A = Op(0), B = Op(1);
+    if (A && B && !*A && !*B)
+      return 0;
+    // (x & m, m keeping the lane's 5 bits: the lane)
+    auto *C = dyn_cast<ConstantInt>(I->getOperand(1));
+    if (A && *A == 1 && C && (C->getZExtValue() & 31) == 31)
+      return 1;
+    return std::nullopt;
+  }
+  case Instruction::LShr:
+  case Instruction::AShr:
+  case Instruction::UDiv: {
+    auto A = Op(0), B = Op(1);
+    if (A && B && !*A && !*B)
+      return 0;
+    auto *C = dyn_cast<ConstantInt>(I->getOperand(1));
+    if (A && *A == 1 && C &&
+        (I->getOpcode() == Instruction::UDiv ? C->getZExtValue() % 32 == 0 &&
+                                                   C->getZExtValue()
+                                             : C->getZExtValue() >= 5))
+      return 0;
+    return std::nullopt;
+  }
+  case Instruction::PHI: {
+    auto *P = cast<PHINode>(I);
+    if (!Phis.insert(P).second)
+      return std::nullopt;
+    std::optional<int64_t> R;
+    for (const Value *In : P->incoming_values()) {
+      // (a recurrence p + uniform keeps the coefficient)
+      if (auto *BO = dyn_cast<BinaryOperator>(In);
+          BO && (BO->getOpcode() == Instruction::Add ||
+                 BO->getOpcode() == Instruction::Sub) &&
+          (BO->getOperand(0) == P ||
+           (BO->getOpcode() == Instruction::Add && BO->getOperand(1) == P))) {
+        const Value *X = BO->getOperand(0) == P ? BO->getOperand(1)
+                                                : BO->getOperand(0);
+        if (laneCoef(X, Depth + 1, Phis) == std::optional<int64_t>(0))
+          continue;
+        R = std::nullopt;
+        Phis.erase(P);
+        return std::nullopt;
+      }
+      // (a pointer recurrence: gep p, uniform offsets)
+      if (auto *G = dyn_cast<GetElementPtrInst>(In);
+          G && G->getPointerOperand() == P) {
+        bool Uniform = all_of(G->indices(), [&](const Use &U) {
+          return laneCoef(U.get(), Depth + 1, Phis) ==
+                 std::optional<int64_t>(0);
+        });
+        if (Uniform)
+          continue;
+        Phis.erase(P);
+        return std::nullopt;
+      }
+      auto A = laneCoef(In, Depth + 1, Phis);
+      if (!A || (R && *R != *A)) {
+        Phis.erase(P);
+        return std::nullopt;
+      }
+      R = A;
+    }
+    Phis.erase(P);
+    return R;
+  }
+  case Instruction::GetElementPtr: {
+    auto *G = cast<GetElementPtrInst>(I);
+    auto B = Op(0);
+    if (!B)
+      return std::nullopt;
+    int64_t Sum = *B;
+    const DataLayout &DL = I->getDataLayout();
+    for (gep_type_iterator GI = gep_type_begin(G), GE = gep_type_end(G);
+         GI != GE; ++GI) {
+      const Value *Idx = GI.getOperand();
+      if (GI.isStruct())
+        continue;
+      auto A = laneCoef(Idx, Depth + 1, Phis);
+      if (!A)
+        return std::nullopt;
+      Sum += *A * (int64_t)GI.getSequentialElementStride(DL);
+    }
+    return Sum;
+  }
+  default:
+    return std::nullopt;
+  }
+}
+
+MachineMemOperand::Flags
+AGXTargetLowering::getTargetMMOFlags(const Instruction &I) const {
+  if (!AGXScatteredLoads)
+    return MachineMemOperand::MONone;
+  auto *LI = dyn_cast<LoadInst>(&I);
+  if (!LI || LI->getPointerAddressSpace() != AGX::DEVICE_ADDRESS)
+    return MachineMemOperand::MONone;
+  SmallPtrSet<const PHINode *, 4> Phis;
+  std::optional<int64_t> C = laneCoef(LI->getPointerOperand(), 0, Phis);
+  if (C && (*C >= 32 || *C <= -32))
+    return AGX::MOScattered;
+  return MachineMemOperand::MONone;
 }

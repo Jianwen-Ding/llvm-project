@@ -84,6 +84,11 @@ static cl::opt<unsigned> MaxPending(
     "agx-max-pending-loads", cl::init(16), cl::Hidden,
     cl::desc("Most load requests kept outstanding before a wait"));
 
+static cl::opt<unsigned> ScatteredWeight(
+    "agx-scattered-load-weight", cl::init(2), cl::Hidden,
+    cl::desc("Requests a scattered device load (MOScattered) counts for "
+             "against agx-max-pending-loads"));
+
 static bool isBarrier(const MachineInstr &MI) {
   return MI.getOpcode() == AGX::THREADGROUP_BARRIER ||
          MI.getOpcode() == AGX::BLOCK_BARRIER ||
@@ -285,7 +290,17 @@ bool AGXInsertWaits::runOnMachineFunction(MachineFunction &MF) {
           G = Groups[1].Needed > Groups[0].Needed ? 1 : 0;
         MI.getOperand(GIdx).setImm(G);
       }
-      if (Groups[0].Count + Groups[1].Count >= MaxPending) {
+      // (a load whose lanes are each in their own sector counts twice:
+      // AGXISelLowering's MOScattered)
+      unsigned Weight =
+          ScatteredWeight > 1 &&
+                  any_of(MI.memoperands(),
+                         [](const MachineMemOperand *MMO) {
+                           return MMO->getFlags() & AGX::MOScattered;
+                         })
+              ? ScatteredWeight
+              : 1;
+      if (Groups[0].Count + Groups[1].Count + Weight > MaxPending) {
         // Make room: wait for the group needed first.
         unsigned E = Groups[1].Count && (!Groups[0].Count ||
                                          Groups[1].Needed < Groups[0].Needed)
@@ -297,7 +312,7 @@ bool AGXInsertWaits::runOnMachineFunction(MachineFunction &MF) {
         if (!isPartialWriteBookkeeping(MI, MO, TRI))
           for (MCRegUnit U : TRI.regunits(MO.getReg().asMCReg()))
             Groups[G].Pending.set(static_cast<unsigned>(U));
-      ++Groups[G].Count;
+      Groups[G].Count += Weight;
       Groups[G].Needed = std::min(Groups[G].Needed, Use);
       Changed = true;
     }
