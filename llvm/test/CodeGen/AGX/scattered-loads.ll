@@ -1,7 +1,7 @@
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs -agx-scattered-loads < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s | FileCheck %s --check-prefix=OFF
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s | FileCheck %s
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs -agx-scattered-loads=false < %s | FileCheck %s --check-prefix=OFF
 
-; With -agx-scattered-loads, a device load whose address steps by at least 32
+; By default (-agx-scattered-loads), a device load whose address steps by at least 32
 ; bytes per lane touches a separate segment per lane and counts as two of the
 ; sixteen outstanding load requests (L16-E286).  Eight such loads fill the cap;
 ; loads one float apart per lane still issue twelve before waiting.

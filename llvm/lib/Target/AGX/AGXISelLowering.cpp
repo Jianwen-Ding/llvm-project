@@ -4934,7 +4934,7 @@ SDValue AGXTargetLowering::lowerFP_TO_INT64(SDValue Op,
 }
 
 static cl::opt<bool> AGXScatteredLoads(
-    "agx-scattered-loads", cl::init(false), cl::Hidden,
+    "agx-scattered-loads", cl::init(true), cl::Hidden,
     cl::desc("Mark device loads whose lanes are 32 bytes or more apart "
              "(AGXInsertWaits counts them twice against its outstanding "
              "requests)"));
