@@ -104,7 +104,9 @@ static cl::opt<bool> AGXUniformConstants16(
 /// The uniform file is 256 32-bit registers (512 halves).
 static constexpr unsigned UniformHalves = 512;
 /// At most this many constants per kernel.
-static constexpr unsigned MaxConstants = 128;
+static cl::opt<unsigned> MaxConstants(
+    "agx-uniform-constants-max", cl::init(128), cl::Hidden,
+    cl::desc("At most this many -agx-uniform-constants constants a kernel"));
 
 namespace {
 
