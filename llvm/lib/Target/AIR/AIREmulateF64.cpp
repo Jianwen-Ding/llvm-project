@@ -870,6 +870,16 @@ static StringRef ieeeF32Op(const Instruction &I) {
       return "";
     }
   }
+  // the AIR functions a front end may already have written (air.fma.f32,
+  // air.sqrt.f32; not the fast_ forms)
+  if (auto *CI = dyn_cast<CallInst>(&I); CI && !isa<IntrinsicInst>(CI))
+    if (Function *Callee = CI->getCalledFunction()) {
+      if (Callee->getName() == "air.fma.f32")
+        return "fma";
+      if (Callee->getName() == "air.sqrt.f32")
+        return "sqrt";
+      return "";
+    }
   if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
     if (II->getIntrinsicID() == Intrinsic::fma ||
         II->getIntrinsicID() == Intrinsic::fmuladd)
@@ -1266,7 +1276,7 @@ void EmulateF64::replaceOperations(Function &F) {
     if (StringRef Name = ieeeF32Op(I); !Name.empty() && ieeeF32(F)) {
       // "ieee32:<op>" (before the calls below: fma and sqrt are intrinsic calls): the f32 operation with denormal operands and results
       SmallVector<Value *, 3> Ops;
-      if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+      if (auto *II = dyn_cast<CallInst>(&I)) {
         for (Value *A : II->args())
           if (!isa<MetadataAsValue>(A)) // (a constrained form's rounding)
             Ops.push_back(A);

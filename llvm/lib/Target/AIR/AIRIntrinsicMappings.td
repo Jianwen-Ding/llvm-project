@@ -96,6 +96,6 @@ def : AIRFunction<"llvm.umin", "min", 2>;
 def : AIRFunction<"llvm.umax", "max", 2>;
 def : AIRFunction<"llvm.abs", "abs", 1, 0, 1>;
 def : AIRFunction<"llvm.ctpop", "popcount">;
-def : AIRFunction<"llvm.ctlz", "clz">;
-def : AIRFunction<"llvm.cttz", "ctz">;
+def : AIRFunction<"llvm.ctlz", "clz", 0, 0, 1>; // (not the is-zero-poison flag: air.clz has one operand)
+def : AIRFunction<"llvm.cttz", "ctz", 0, 0, 1>; // (likewise)
 def : AIRFunction<"llvm.bitreverse", "reverse_bits">;
