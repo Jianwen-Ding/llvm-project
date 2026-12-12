@@ -17,7 +17,7 @@
 ; CHECK: call i32 @air.max.u.i32(i32
 ; CHECK: call i32 @air.abs.s.i32(i32 %{{[^,)]*}})
 ; CHECK: call i32 @air.popcount.i32(i32
-; CHECK: call i32 @air.clz.i32(i32 %{{[^,]*}}, i1 false)
+; CHECK: call i32 @air.clz.i32(i32 %{{[^,)]*}})
 ; CHECK: sext i32 {{.*}} to i64
 ; CHECK: mul i64
 ; CHECK: lshr i64 {{.*}}, 32
