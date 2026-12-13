@@ -1986,6 +1986,104 @@ static cl::opt<bool> AddZeroSelect(
     cl::desc("IEEE x + 0: x with -0 made +0 (a select), not the hardware "
              "addition and its check"));
 
+static cl::opt<bool> AddScaledSlow(
+    "agx-ieee-add-scaled-slow", cl::init(true), cl::Hidden,
+    cl::desc("IEEE additions: the slow path scales two operands below 2^-62 "
+             "by 2^64 (exactly, denormals through an integer conversion), "
+             "adds them in hardware and scales the sum back (a denormal one "
+             "through an integer conversion), not the software addition; "
+             "other operands take the hardware's sum"));
+
+/// x + y (x - y) to nearest with denormals: the hardware's sum unless both
+/// operands are below 2^-62; for those x 2^64 + y 2^64 (all multiples of
+/// 2^-85, normal or zero), whose sum is exact where x + y is below 2^-62 (a
+/// multiple of 2^-85 below 2^-62 has at most 23 significant bits) and else
+/// rounded once to a normal value, then times 2^-64: exact, a denormal one
+/// as the integer |s| 2^85.
+static Value *scaledAdd(SoftFloat &SF, IRBuilderBase &B, Instruction &I,
+                        Value *X, Value *Y, bool Sub) {
+  // (the hardware's sum: I itself, or a new one where I is replaced)
+  Value *HW = SPMode != SlowPathMode::Exact ? &I
+              : Sub                         ? B.CreateFSub(X, Y)
+                                            : B.CreateFAdd(X, Y);
+  Value *Lim = SF.fconst(0x1p-62f);
+  auto Small = [&](Value *V) {
+    return B.CreateFCmpOLT(B.CreateUnaryIntrinsic(Intrinsic::fabs, V), Lim);
+  };
+  Value *SX = SF.scaleUp64(X), *SY = SF.scaleUp64(Y);
+  Value *S = Sub ? B.CreateFSub(SX, SY) : B.CreateFAdd(SX, SY);
+  Value *SB = SF.bits(S);
+  Value *AbsS = B.CreateUnaryIntrinsic(Intrinsic::fabs, S);
+  Value *Den = B.CreateOr(
+      B.CreateAnd(SB, SF.c32(0x80000000)),
+      B.CreateFPToUI(B.CreateFMul(AbsS, SF.fconst(0x1p85f)), B.getInt32Ty()));
+  Value *R = B.CreateSelect(B.CreateFCmpOLT(AbsS, Lim), SF.flt(Den),
+                            B.CreateFMul(S, SF.fconst(0x1p-64f)));
+  return B.CreateSelect(B.CreateAnd(Small(X), Small(Y)), R, HW);
+}
+
+static cl::opt<bool> MulScaledSlow(
+    "agx-ieee-mul-scaled-slow", cl::init(true), cl::Hidden,
+    cl::desc("IEEE multiplications: the slow path multiplies the operands' "
+             "significands in [1, 2) in hardware (a denormal's through its "
+             "fraction's exact conversion), with the product's rounding "
+             "error from an fma, and scales the product by the exponents' "
+             "sum (a denormal result as the integer rounded to nearest even, "
+             "a tie settled by the error), not the software multiplication"));
+
+/// x * y to nearest with denormals, for every x and y: |x| = mx 2^ex and |y| =
+/// my 2^ey with mx, my in [1, 2), p = mx my rounded (in [1, 4]) and its error
+/// l = mx my - p (an fma, exact). A normal result is p 2^(ex + ey) (two exact
+/// scalings); a denormal one the integer p 2^(ex + ey + 149) rounded to
+/// nearest even (to its neighbour on l's side where p 2^.. is a tie and l is
+/// not zero: the half-integers are binary32 values there, so p is on the
+/// exact product's side of each), times 2^-149.
+static Value *scaledMul(SoftFloat &SF, IRBuilderBase &B, Value *X, Value *Y) {
+  Type *F32 = B.getFloatTy();
+  Value *XB = SF.bits(X), *YB = SF.bits(Y);
+  auto Norm = [&](Value *Bits, Value *&E) -> Value * {
+    Value *Den = SF.isDenormal(Bits);
+    Value *F = SF.bits(B.CreateUIToFP(B.CreateAnd(Bits, SF.c32(0x7fffff)), F32));
+    Value *NB = B.CreateSelect(Den, F, Bits);
+    Value *Biased = B.CreateLShr(B.CreateShl(NB, 1), 24);
+    E = B.CreateSub(Biased, B.CreateSelect(Den, SF.c32(127 + 149), SF.c32(127)));
+    return SF.flt(B.CreateOr(B.CreateAnd(NB, SF.c32(0x7fffff)), SF.c32(0x3f800000)));
+  };
+  auto Clamp = [&](Value *V, int Lo, int Hi) {
+    V = B.CreateBinaryIntrinsic(Intrinsic::smin, V, SF.c32(Hi));
+    return B.CreateBinaryIntrinsic(Intrinsic::smax, V, SF.c32(Lo));
+  };
+  auto Pow2 = [&](Value *E) { // 2^e for -126 <= e <= 127
+    return SF.flt(B.CreateShl(B.CreateAdd(E, SF.c32(127)), 23));
+  };
+  Value *EX, *EY;
+  Value *MX = Norm(XB, EX), *MY = Norm(YB, EY);
+  Value *P = B.CreateFMul(MX, MY);
+  Value *L = SF.fma(MX, MY, B.CreateFNeg(P));
+  Value *E = B.CreateAdd(EX, EY);
+  Value *E1 = Clamp(E, -126, 127);
+  Value *N = B.CreateFMul(B.CreateFMul(P, Pow2(E1)),
+                          Pow2(Clamp(B.CreateSub(E, E1), -126, 127)));
+  Value *V = B.CreateFMul(P, Pow2(Clamp(B.CreateAdd(E, SF.c32(149)), -3, 24)));
+  Value *R = B.CreateUnaryIntrinsic(Intrinsic::roundeven, V);
+  Value *D = B.CreateFSub(V, R);
+  Value *Up = B.CreateAnd(B.CreateFCmpOEQ(D, SF.fconst(0.5f)),
+                          B.CreateFCmpOGT(L, SF.fconst(0.0f)));
+  Value *Down = B.CreateAnd(B.CreateFCmpOEQ(D, SF.fconst(-0.5f)),
+                            B.CreateFCmpOLT(L, SF.fconst(0.0f)));
+  Value *RI = B.CreateSub(
+      B.CreateAdd(B.CreateFPToUI(R, B.getInt32Ty()), B.CreateZExt(Up, B.getInt32Ty())),
+      B.CreateZExt(Down, B.getInt32Ty()));
+  Value *Sign = B.CreateAnd(B.CreateXor(XB, YB), SF.c32(0x80000000));
+  Value *Normal = B.CreateFCmpOGE(N, SF.fconst(0x1p-126f));
+  Value *Mag = B.CreateSelect(Normal, SF.bits(N), RI);
+  Value *Zero = B.CreateOr(SF.isZero(XB), SF.isZero(YB));
+  Value *Res = SF.flt(B.CreateOr(Sign, B.CreateSelect(Zero, SF.c32(0), Mag)));
+  Value *Special = B.CreateFMul(SF.nonzeroNormal(X), SF.nonzeroNormal(Y));
+  return B.CreateSelect(B.CreateOr(SF.isInfOrNaN(XB), SF.isInfOrNaN(YB)),
+                        Special, Res);
+}
+
 static bool lowerIEEE(Instruction &I) {
   Intrinsic::ID ID = getIntrinsicID(I);
   bool Approx = isa<FPMathOperator>(I) &&
@@ -2105,13 +2203,15 @@ static bool lowerIEEE(Instruction &I) {
           return B.CreateAnd(Small(X), Small(Y));
         },
         [&](SoftFloat &SF, IRBuilderBase &B) {
+          if (AddScaledSlow)
+            return scaledAdd(SF, B, I, X, Y, Sub);
           Term TX = SF.unpack(SF.bits(X), false);
           Term TY = SF.unpack(SF.bits(Y), false);
           if (Sub)
             TY.Sign = B.CreateNot(TY.Sign);
           return SF.flt(SF.convert(SF.add(TX, TY)));
         },
-        AddZerosHardware
+        AddZerosHardware && !AddScaledSlow
             ? RightFn([&](SoftFloat &SF, IRBuilderBase &B) -> Value * {
                 // (both operands +-0: (x | y) << 1 == 0)
                 return B.CreateICmpEQ(
@@ -2190,6 +2290,8 @@ static bool lowerIEEE(Instruction &I) {
           return Den ? B.CreateOr(Den, C) : C;
         },
         [&](SoftFloat &SF, IRBuilderBase &B) {
+          if (MulScaledSlow)
+            return scaledMul(SF, B, X, Y);
           Value *XB = SF.bits(X), *YB = SF.bits(Y);
           Value *Exact = SF.flt(SF.convert(
               SF.mul(SF.unpack(XB, false), SF.unpack(YB, false))));

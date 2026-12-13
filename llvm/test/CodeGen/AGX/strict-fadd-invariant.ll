@@ -15,7 +15,7 @@
 ; CHECK: fsub float %x, %y
 ; CHECK: [[X:%.*]] = call float @llvm.fabs.f32(float %x)
 ; CHECK-NEXT: fcmp olt float [[X]], [[L]]
-; CHECK-NOT: call float @llvm.fabs.f32(float %y)
+; CHECK-NEXT: br i1
 ; CHECK: ret void
 
 ; OFF-LABEL: @inv(

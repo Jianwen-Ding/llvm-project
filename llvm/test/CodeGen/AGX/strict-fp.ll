@@ -11,18 +11,19 @@
 ; CHECK:         %add = fadd float %a, %b
 ; CHECK:         icmp ugt i32 {{.*}}, -536870911
 ; CHECK:         br i1 {{.*}}, label %[[SLOW:[0-9]+]], label %[[JOIN:[0-9]+]]
-; Two zero operands (a sum of zeros) take the hardware result
-; (-agx-ieee-add-zeros-hardware): (a | b) << 1 == 0 skips the software sum.
+; The slow path (-agx-ieee-add-scaled-slow): operands below 2^-62 scaled by
+; 2^64 (a denormal through its fraction's conversion), added in hardware and
+; scaled back (a denormal sum through an integer conversion); others keep the
+; hardware's sum.
 ; CHECK:       [[SLOW]]:
-; CHECK:         [[OR:%[0-9]+]] = or i32
-; CHECK-NEXT:    [[SHL:%[0-9]+]] = shl i32 [[OR]], 1
-; CHECK-NEXT:    [[ZEROS:%[0-9]+]] = icmp eq i32 [[SHL]], 0
-; CHECK-NEXT:    [[NZ:%[0-9]+]] = xor i1 [[ZEROS]], true
-; CHECK-NEXT:    br i1 [[NZ]], label %{{[0-9]+}}, label %[[END:[0-9]+]]
-; CHECK:       [[END]]:
-; CHECK-NEXT:    phi float [ %add, %[[SLOW]] ], [ %{{[0-9]+}}, %{{[0-9]+}} ]
+; CHECK:         fmul float %a, f0x5F800000
+; CHECK:         fmul float %b, f0x5F800000
+; CHECK:         [[S:%[0-9]+]] = fadd float
+; CHECK:         fptoui float
+; CHECK:         fmul float [[S]], f0x1F800000
+; CHECK:         [[R:%[0-9]+]] = select i1 {{.*}}, float {{.*}}, float %add
 ; CHECK:       [[JOIN]]:
-; CHECK-NEXT:    %[[SUM:[0-9]+]] = phi float [ %add, %0 ], [ %{{[0-9]+}}, %[[END]] ]
+; CHECK-NEXT:    %[[SUM:[0-9]+]] = phi float [ %add, %0 ], [ [[R]], %[[SLOW]] ]
 ; CHECK-NEXT:    %[[NAN:[0-9]+]] = fcmp uno float %[[SUM]], %[[SUM]]
 ; CHECK-NEXT:    select i1 %[[NAN]], float +nan(0x3FFFFF), float %[[SUM]]
 ; CHECK:         fdiv float %{{[0-9]+}}, %c, !agx.exact
