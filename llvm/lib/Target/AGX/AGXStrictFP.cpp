@@ -2811,6 +2811,11 @@ static constexpr const char *IEEETag = "agx.ieee";
 /// front end needs in otherwise flushing code.
 static constexpr const char *KeepDenormalsTag = "agx.keep-denormals";
 
+static cl::opt<bool> IgnoreKeepDenormals(
+    "agx-ignore-keep-denormals", cl::init(false), cl::Hidden,
+    cl::desc("For measurements: drop every !agx.keep-denormals tag (the "
+             "hardware's flushing operations; wrong for subnormal values)"));
+
 static cl::opt<bool> Exp2Absorbs(
     "agx-ieee-exp2-absorbs", cl::init(true), cl::Hidden,
     cl::desc("IEEE binary32: exp2((a - b) * c) with |c| <= 2 keeps no "
@@ -4190,6 +4195,10 @@ bool AGXStrictFP::runOnFunction(Function &F) {
                           DenormalMode::IEEE &&
                       !IEEEFP32NoDenormals;
   bool CanonicalNaN = ST.hasCanonicalNaN();
+  // (measurements only: what the keep-denormals operations cost)
+  if (IgnoreKeepDenormals)
+    for (Instruction &I : instructions(F))
+      I.setMetadata(KeepDenormalsTag, nullptr);
   bool KeepDenormals = any_of(instructions(F), [](const Instruction &I) {
     return I.hasMetadata(KeepDenormalsTag);
   });
