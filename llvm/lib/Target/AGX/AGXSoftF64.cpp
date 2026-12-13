@@ -39,6 +39,7 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/IntegerDivision.h"
+#include <array>
 #include <cmath>
 #include <functional>
 
@@ -146,6 +147,11 @@ static cl::opt<bool> AGXSoftF64SlowRuns(
 static cl::opt<unsigned> AGXSoftF64SlowRunsMax(
     "agx-soft-f64-slow-runs-max", cl::init(64), cl::Hidden,
     cl::desc("Most operations in a run of agx-soft-f64-slow-runs"));
+static cl::opt<bool> AGXSoftF64AddSubPairs(
+    "agx-soft-f64-add-sub-pairs", cl::init(true), cl::Hidden,
+    cl::desc("In a run of agx-soft-f64-slow-runs, x + y and x - y (a "
+             "butterfly's) share their short paths' operand order, "
+             "alignment and checks"));
 static cl::opt<unsigned> AGXSoftF64SlowRunsInputs(
     "agx-soft-f64-slow-runs-inputs", cl::init(0), cl::Hidden,
     cl::desc("Most values from outside a run of agx-soft-f64-slow-runs that "
@@ -726,6 +732,67 @@ public:
     Value *Ok = B.CreateAnd(B.CreateOr(NormalField(FB), BigZero),
                             B.CreateOr(NormalField(FS), SmallZero));
     return {Bits, B.CreateAnd(Valid, Ok)};
+  }
+
+  /// X + Y and X - Y as addFast3's two short paths, sharing what does not
+  /// depend on the operation (the operands by magnitude, their fields and
+  /// aligned significands, the checks): {X + Y, valid, X - Y, valid}. X - Y
+  /// is X + (-Y): the bigger by magnitude the same, the effective operation
+  /// the other one, the sign of a nonzero result Big's flipped where Y is
+  /// the bigger, and two zeros -0 where X is -0 and Y +0.
+  std::array<Value *, 4> addSubFast(Value *X, Value *Y, bool BothOk = false) {
+    Value *YBigger = B.CreateICmpUGT(magnitude(Y, F64), magnitude(X, F64));
+    Value *Big = select(YBigger, Y, X), *Small = select(YBigger, X, Y);
+    auto FieldUp = [&](Value *V) {
+      return B.CreateAnd(B.CreateTrunc(B.CreateLShr(V, 32), I32), c32(0x7ff00000));
+    };
+    Value *FB = FieldUp(Big), *FS = FieldUp(Small);
+    Value *SmallZero = isZero(Small, F64);
+    Value *D = select(SmallZero, c32(64), B.CreateLShr(B.CreateSub(FB, FS), 20));
+    auto Sig3 = [&](Value *V) {
+      return B.CreateShl(B.CreateAnd(V, c64(F64.fracMask())), 3);
+    };
+    Value *MB = B.CreateOr(Sig3(Big), c64((F64.fracMask() + 1) << 3));
+    Value *MS = B.CreateOr(Sig3(Small), c64((F64.fracMask() + 1) << 3));
+    MS = B.CreateOr(lshrTopClear(MS, D), B.CreateZExt(lostBelow(MS, D), I64));
+    Value *Same = B.CreateICmpSGE(B.CreateXor(X, Y), c64(0));
+    Value *Plus = B.CreateAdd(MB, MS), *Minus = B.CreateSub(MB, MS);
+    Value *BigZero = isZero(Big, F64);
+    auto NormalField = [&](Value *F) {
+      return B.CreateICmpULT(B.CreateSub(F, c32(0x100000)), c32(0x7fe00000));
+    };
+    Value *Ok = BothOk ? nullptr
+                       : B.CreateAnd(B.CreateOr(NormalField(FB), BigZero),
+                                     B.CreateOr(NormalField(FS), SmallZero));
+    Value *Sign = c64(F64.signBit());
+    auto Finish = [&](Value *S, Value *SignBits,
+                      Value *Zeros) -> std::pair<Value *, Value *> {
+      Value *Lz = umin64(B.CreateBinaryIntrinsic(Intrinsic::ctlz, S, B.getFalse()), 63);
+      Value *N = B.CreateShl(S, Lz);
+      Value *Lz32 = B.CreateTrunc(Lz, I32);
+      Value *HiAdd = B.CreateSub(B.CreateAdd(FB, c32(7 << 20)), B.CreateShl(Lz32, 20));
+      Value *Sig = B.CreateLShr(N, 11);
+      Value *Guard = B.CreateTrunc(B.CreateLShr(N, 10), I1);
+      Value *Rest = B.CreateICmpNE(B.CreateAnd(N, c64(0x3ff)), c64(0));
+      Value *Inc = B.CreateAnd(Guard, B.CreateOr(Rest, B.CreateTrunc(Sig, I1)));
+      Sig = B.CreateAdd(Sig, B.CreateZExt(Inc, I64));
+      Value *Bits = B.CreateAdd(Sig, B.CreateShl(B.CreateZExt(HiAdd, I64), 32));
+      Value *Valid = B.CreateICmpULT(HiAdd, c32(2045u << 20));
+      Bits = B.CreateOr(Bits, SignBits);
+      Value *SZero = B.CreateICmpEQ(S, c64(0));
+      Bits = select(SZero, c64(0), Bits);
+      Bits = select(BigZero, Zeros, Bits);
+      Valid = B.CreateOr(B.CreateOr(SZero, BigZero), Valid);
+      return {Bits, Ok ? B.CreateAnd(Valid, Ok) : Valid};
+    };
+    Value *BigSign = B.CreateAnd(Big, Sign);
+    auto [A, AV] = Finish(select(Same, Plus, Minus), BigSign,
+                          B.CreateAnd(B.CreateAnd(X, Y), Sign));
+    auto [Su, SV] = Finish(
+        select(Same, Minus, Plus),
+        B.CreateXor(BigSign, B.CreateShl(B.CreateZExt(YBigger, I64), 63)),
+        B.CreateAnd(B.CreateAnd(X, B.CreateNot(Y)), Sign));
+    return {A, AV, Su, SV};
   }
 
   /// X * Y + Z rounded to nearest even where all three are normal or zero
@@ -2392,14 +2459,53 @@ static bool lowerDoubleRuns(Function &F, bool CanonicalNaN) {
       return VI->getOpcode() == Instruction::FNeg && Tainted.count(VI) &&
              KnownOk(VI->getOperand(0));
     };
+    // x + y and x - y (or y + x) of the same operands: one short path
+    // for both, at the first
+    DenseMap<Instruction *, Instruction *> Partner;
+    if (AGXSoftF64AddSubPairs)
+      for (unsigned A = 0; A < Span.size(); ++A) {
+        Instruction *I = Span[A];
+        if (!MemberSet.count(I) || I->getOpcode() == Instruction::FMul ||
+            Partner.count(I))
+          continue;
+        for (unsigned K = A + 1; K < Span.size(); ++K) {
+          Instruction *J = Span[K];
+          if (!MemberSet.count(J) || Partner.count(J) ||
+              J->getOpcode() == Instruction::FMul ||
+              J->getOpcode() == I->getOpcode())
+            continue;
+          Instruction *Sub = I->getOpcode() == Instruction::FSub ? I : J;
+          Instruction *Add = Sub == I ? J : I;
+          Value *X = Sub->getOperand(0), *Y = Sub->getOperand(1);
+          if ((Add->getOperand(0) == X && Add->getOperand(1) == Y) ||
+              (Add->getOperand(0) == Y && Add->getOperand(1) == X)) {
+            Partner[I] = J;
+            Partner[J] = I;
+            break;
+          }
+        }
+      }
     // the short paths
     DenseMap<Instruction *, Value *> FastV;
     Value *AllValid = nullptr;
     for (Instruction *I : Span) {
-      if (!MemberSet.count(I))
+      if (!MemberSet.count(I) || FastV.count(I))
         continue;
       IRBuilder<> B(I);
       SoftDouble SD(B, Nearest, CanonicalNaN);
+      if (auto It = Partner.find(I); It != Partner.end()) {
+        Instruction *Sub = I->getOpcode() == Instruction::FSub ? I : It->second;
+        Instruction *Add = Sub == I ? It->second : I;
+        Value *X = B.CreateBitCast(Sub->getOperand(0), I64);
+        Value *Y = B.CreateBitCast(Sub->getOperand(1), I64);
+        auto R = SD.addSubFast(X, Y, KnownOk(Sub->getOperand(0)) &&
+                                         KnownOk(Sub->getOperand(1)));
+        FastV[Add] = B.CreateBitCast(R[0], Dbl);
+        FastV[Sub] = B.CreateBitCast(R[2], Dbl);
+        Value *Valid = B.CreateAnd(R[1], R[3]);
+        AllValid = AllValid ? B.CreateAnd(AllValid, Valid) : Valid;
+        continue;
+      }
       Value *X = B.CreateBitCast(I->getOperand(0), I64);
       Value *Y = B.CreateBitCast(I->getOperand(1), I64);
       auto [Fast, Valid] = fastArith(*I, SD, B, X, Y,
