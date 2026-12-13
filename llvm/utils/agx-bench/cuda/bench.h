@@ -12,6 +12,8 @@ typedef unsigned char uchar;
 // f16 as storage, converted with cvt (as cuda_fp16.hpp does).
 typedef unsigned short half;
 struct __attribute__((aligned(4))) half2 { half x, y; };
+// bf16 as storage (the upper half of a binary32)
+typedef unsigned short bf16;
 struct __attribute__((aligned(16))) f4 { float x, y, z, w; };
 struct __attribute__((aligned(4))) uc4 { uchar x, y, z, w; };
 
