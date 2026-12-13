@@ -1554,6 +1554,16 @@ static thread_local AllocaInst *Taint = nullptr;
 static thread_local SmallPtrSet<const Instruction *, 32> GranSafeOps;
 /// Those whose granularity holds without the taint (recordGranSafe).
 static thread_local SmallPtrSet<const Instruction *, 32> GranAlwaysOps;
+/// The exact copies of -agx-ieee-taint-spans (run only with the taint set):
+/// lowered one at a time, not in runs (whose hardware results the copy would
+/// compute for nothing).
+static thread_local SmallPtrSet<const Instruction *, 32> TaintExactOps;
+
+static cl::opt<bool> TaintSpanExactBlocks(
+    "agx-ieee-taint-span-exact-blocks", cl::init(true), cl::Hidden,
+    cl::desc("-agx-ieee-taint-spans: each of the exact copy's taint-only "
+             "operations is its slow path in a block of its own under the "
+             "taint (its operations not interleaved with the others')"));
 /// Whether the run being collected has an operation whose result test the
 /// taint stands for (loaded once, where the run's check is: after the taint
 /// stores of every load group its operations use, which may come between
@@ -1831,6 +1841,30 @@ static void lowerWithSlowPath(Instruction &I, CondFn BuildCond,
     Value *Slow = BuildSlow(SF, B);
     I.replaceAllUsesWith(Slow); // (value handles follow)
     I.eraseFromParent();
+    return;
+  }
+  if (TaintSpanExactBlocks && Taint && TaintExactOps.contains(&I)) {
+    // (an exact copy of -agx-ieee-taint-spans, which runs with the taint
+    // set: the slow path in a block of its own under the taint, so that the
+    // scheduler does not interleave the copy's software operations, and no
+    // hardware result, which a fast copy's equal one would be hoisted with)
+    Instruction *ThenTerm = SplitBlockAndInsertIfThen(
+        B.CreateLoad(B.getInt1Ty(), Taint), Next->getIterator(), false);
+    BasicBlock *Then = ThenTerm->getParent();
+    BasicBlock *Head = Then->getSinglePredecessor();
+    B.SetInsertPoint(ThenTerm);
+    SlowPathMode Old = SPMode;
+    SPMode = SlowPathMode::Exact;
+    Value *Slow = BuildSlow(SF, B);
+    SPMode = Old;
+    B.SetInsertPoint(Next->getParent(), Next->getParent()->begin());
+    PHINode *Phi = B.CreatePHI(I.getType(), 2);
+    Phi->addIncoming(PoisonValue::get(I.getType()), Head);
+    Phi->addIncoming(Slow, ThenTerm->getParent());
+    for (Use *U : Uses)
+      U->set(Phi);
+    if (I.use_empty())
+      I.eraseFromParent();
     return;
   }
   Value *Cond = BuildCond(SF, B);
@@ -3048,7 +3082,7 @@ static cl::opt<bool> GroupMinMax(
 /// Operations whose IEEE lowering is a fast hardware result with a validity
 /// check (lowerWithSlowPath / replaceWithSlowPath): they can share one check.
 static bool groupableIEEE(const Instruction &I) {
-  if (!isF32(&I))
+  if (!isF32(&I) || TaintExactOps.contains(&I))
     return false;
   switch (I.getOpcode()) {
   case Instruction::FAdd:
@@ -3668,6 +3702,139 @@ static void recordGranSafe(Function &F) {
   }
   if (Taint)
     granularities(F, true, GranSafeOps);
+}
+
+static cl::opt<bool> TaintSpans(
+    "agx-ieee-taint-spans", cl::init(false), cl::Hidden,
+    cl::desc("Operations whose only test is the load-group taint (multiples of "
+             "2^-126 while it is clear): a span of them in a block, and what "
+             "lies between, branches on the taint once before it, to a copy "
+             "with the hardware's operations or to one lowered with each "
+             "operation's own tests, not one check after each run of them"));
+
+static cl::opt<unsigned> TaintSpanMin(
+    "agx-ieee-taint-span-min", cl::init(4), cl::Hidden,
+    cl::desc("Fewest taint-only operations of a span for -agx-ieee-taint-spans"));
+
+static cl::opt<bool> TaintSpanExactTaint(
+    "agx-ieee-taint-span-exact-taint", cl::init(true), cl::Hidden,
+    cl::desc("-agx-ieee-taint-spans: the exact copy's operations still test "
+             "the taint (set there: their slow paths), not their own tests, "
+             "whose register pressure sets the kernel's"));
+
+static cl::opt<bool> TaintSpanExactSlow(
+    "agx-ieee-taint-span-exact-slow", cl::init(true), cl::Hidden,
+    cl::desc("-agx-ieee-taint-spans: the exact copy's taint-only operations "
+             "are their slow paths alone (the copy runs with the taint set)"));
+
+/// Whether a span of -agx-ieee-taint-spans may not include I: the taint's
+/// stores (the span's branch reads it once), phis, terminators and
+/// convergent calls (the branch is per thread: a barrier or a lane shuffle in
+/// one of its copies would see the other copy's threads inactive).
+static bool breaksTaintSpan(const Instruction &I) {
+  if (isa<PHINode>(I) || I.isTerminator() || I.isEHPad() || isa<AllocaInst>(I))
+    return true;
+  if (auto *S = dyn_cast<StoreInst>(&I); S && S->getPointerOperand() == Taint)
+    return true;
+  if (auto *CB = dyn_cast<CallBase>(&I))
+    return CB->isConvergent() || CB->isInlineAsm();
+  return false;
+}
+
+/// -agx-ieee-taint-spans. The operations of GranSafeOps test nothing but the
+/// taint, which only the load groups' stores change. A span of them between
+/// two such stores becomes
+///   head: br taint, exact, fast
+///   fast: the span, those operations the hardware's (untagged)
+///   exact: a copy of the span, those operations lowered as without the
+///          taint (their own tests and slow paths)
+///   join: phis of the span's values used after it
+/// so that the fast copy has no check at all, where runs of them checked
+/// together had one branch each (a run being cut at -agx-ieee-group-live-ins
+/// operands kept live by its exact recomputation: sgemm's register tile is
+/// some two dozen of them per tile step). The copies are added to Worklist.
+static bool splitTaintSpans(Function &F, SmallVectorImpl<Instruction *> &Worklist) {
+  if (!TaintSpans || !Taint || GranSafeOps.empty())
+    return false;
+  SmallVector<std::pair<Instruction *, Instruction *>, 8> Spans;
+  for (BasicBlock &BB : F) {
+    Instruction *First = nullptr, *Last = nullptr;
+    unsigned N = 0;
+    auto Close = [&]() {
+      if (First && N >= TaintSpanMin)
+        Spans.push_back({First, Last});
+      First = Last = nullptr;
+      N = 0;
+    };
+    for (Instruction &I : BB) {
+      if (breaksTaintSpan(I)) {
+        Close();
+        continue;
+      }
+      if (GranSafeOps.contains(&I) && I.hasMetadata(KeepDenormalsTag)) {
+        if (!First)
+          First = &I;
+        Last = &I;
+        ++N;
+      }
+    }
+    Close();
+  }
+  if (Spans.empty())
+    return false;
+  Type *I1 = Type::getInt1Ty(F.getContext());
+  for (auto [First, Last] : Spans) {
+    BasicBlock *Head = First->getParent();
+    BasicBlock *Join = Head->splitBasicBlock(Last->getNextNode(), Head->getName() + ".taint.join");
+    BasicBlock *Fast = Head->splitBasicBlock(First, Head->getName() + ".taint.fast");
+    ValueToValueMapTy VM;
+    BasicBlock *Exact = CloneBasicBlock(Fast, VM, ".exact", &F);
+    Exact->moveAfter(Fast);
+    for (Instruction &I : *Exact)
+      RemapInstruction(&I, VM, RF_IgnoreMissingLocals | RF_NoModuleLevelChanges);
+    Head->getTerminator()->eraseFromParent();
+    IRBuilder<> B(Head);
+    B.CreateCondBr(B.CreateLoad(I1, Taint), Exact, Fast,
+                   MDBuilder(F.getContext()).createUnlikelyBranchWeights());
+    IRBuilder<> JB(Join, Join->begin());
+    for (Instruction &I : *Fast) {
+      if (I.getType()->isVoidTy() || I.use_empty())
+        continue;
+      bool Outside = any_of(I.uses(), [&](Use &U) {
+        return cast<Instruction>(U.getUser())->getParent() != Fast;
+      });
+      if (!Outside)
+        continue;
+      PHINode *Phi = JB.CreatePHI(I.getType(), 2, I.getName());
+      Phi->addIncoming(&I, Fast);
+      Phi->addIncoming(VM[&I], Exact);
+      I.replaceUsesWithIf(Phi, [&](Use &U) {
+        auto *UI = cast<Instruction>(U.getUser());
+        return UI != Phi && UI->getParent() != Fast;
+      });
+    }
+    for (Instruction &I : *Fast)
+      if (GranSafeOps.contains(&I)) {
+        if (TaintSpanExactTaint)
+          GranSafeOps.insert(cast<Instruction>(VM[&I]));
+        TaintExactOps.insert(cast<Instruction>(VM[&I]));
+        // (the hardware's: multiples of 2^-126 with the taint clear)
+        I.setMetadata(KeepDenormalsTag, nullptr);
+        GranAlwaysOps.insert(&I);
+      }
+    // (a tested load group's values in the span: their copies keep the flag)
+    for (Instruction &I : *Fast)
+      if (auto It = GroupFlagOf.find(&I); It != GroupFlagOf.end()) {
+        Value *Flag = It->second;
+        if (Value *M = VM.lookup(Flag))
+          Flag = M;
+        GroupFlagOf[VM[&I]] = Flag;
+      }
+    for (Instruction &I : *Exact)
+      if (!I.hasMetadata(ExactTag))
+        Worklist.push_back(&I);
+  }
+  return true;
 }
 
 static cl::opt<bool> LoadGroupTests(
@@ -4341,6 +4508,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
   } else {
     recordGranSafe(F);
   }
+  Changed |= splitTaintSpans(F, Worklist);
 
   recordOperandRanges(Worklist);
   recordInvariantAddOperands(F, Worklist);
@@ -4395,8 +4563,13 @@ bool AGXStrictFP::runOnFunction(Function &F) {
     if (I->hasMetadata("air.flush.harmless"))
       continue;
     if (I->hasMetadata(KeepDenormalsTag) ||
-        (ST.hasIEEEFP32() && (FunctionIEEE || I->hasMetadata(IEEETag))))
+        (ST.hasIEEEFP32() && (FunctionIEEE || I->hasMetadata(IEEETag)))) {
+      // (an exact copy's operation: its slow path alone)
+      if (TaintSpanExactSlow && !TaintSpanExactBlocks && TaintExactOps.contains(I))
+        SPMode = SlowPathMode::Exact;
       Changed |= lowerIEEE(*I);
+      SPMode = SlowPathMode::Normal;
+    }
     else if (ST.hasIEEEFP32() && isCorrectlyRounded(*I))
       Changed |= lowerFlushing(*I);
   }
@@ -4411,6 +4584,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
   RunJoins.clear();
   GranSafeOps.clear();
   GranAlwaysOps.clear();
+  TaintExactOps.clear();
   StoreTested.clear();
   StoreTestedFlag = nullptr;
   StoreTestCode.clear();

@@ -1,5 +1,5 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-load-group-tiny=0 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-load-group-one-key=0 < %s | FileCheck %s --check-prefix=TINY
+; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-load-group-one-key=0 -agx-ieee-taint-spans=false < %s | FileCheck %s --check-prefix=TINY
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s --check-prefix=ONEKEY
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-load-group-tests=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
@@ -24,7 +24,9 @@
 ; With -agx-ieee-load-group-tiny (the default) the group's flag also catches
 ; nonzero values below 2^-40, the thread's taint keeps it, and the fmas, whose
 ; results are then multiples of 2^-126 (products of two loaded values, and
-; their sums), test the taint, not their results.
+; their sums), test the taint, not their results (one run checked after
+; it; with -agx-ieee-taint-spans a span branching on the taint before it,
+; see keep-denormals-taint-spans.ll).
 ; TINY-LABEL: define agx_kernel void @tile(
 ; TINY:         icmp ult i32 [[MIN:%[0-9]+]], 16777214
 ; TINY:         [[FLAG:%[0-9]+]] = icmp ult i32 [[MIN]], 1459617790
