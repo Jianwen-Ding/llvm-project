@@ -6,14 +6,16 @@
 ; zero. A reciprocal square root is zero only for +inf: with
 ; -agx-ieee-rare-zero-factors (the default) it gets no zero test, and such a
 ; zero product takes the exact path like any other tiny result. The other
-; factor, and the product's use as a factor, keep theirs.
+; factor keeps its test, and the product's use as a factor takes that test
+; (-agx-ieee-run-product-zeros: where the check passes, m is zero only
+; where w is).
 
 ; CHECK-LABEL: define agx_kernel void @scale(
 ; CHECK:         %m = fmul float %w, %r
 ; CHECK-NOT:     fcmp oeq float %r, 0.0
 ; CHECK:         sub i32 16777214,
 ; CHECK:         %n = fmul float %m, %z
-; CHECK:         fcmp oeq float %m, 0.000000e+00
+; CHECK-NOT:     fcmp oeq float %m, 0.000000e+00
 ; CHECK:         br i1
 ; OFF-LABEL: define agx_kernel void @scale(
 ; OFF:         %m = fmul float %w, %r

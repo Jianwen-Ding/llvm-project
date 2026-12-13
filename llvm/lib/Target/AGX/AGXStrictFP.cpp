@@ -49,6 +49,7 @@
 #include "llvm/IR/IntrinsicsAGX.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/PatternMatch.h"
+#include "llvm/IR/ValueMap.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
@@ -1707,6 +1708,70 @@ static cl::opt<bool> GeometricMiddle(
 /// The members of the run being collected (lowerIEEEGroup).
 static thread_local const SmallPtrSetImpl<Instruction *> *RunMembers = nullptr;
 
+static cl::opt<bool> RunProductZeros(
+    "agx-ieee-run-product-zeros", cl::init(true), cl::Hidden,
+    cl::desc("IEEE runs: the zero test of a product p = x * y of the run, "
+             "as a factor of a later product of the run, is p's own factor "
+             "test (x's where y is rarely zero): where the run's check "
+             "passes, p is zero only where that test says a factor is "
+             "(p's tiny test), and where it says so, p is zero or a NaN, "
+             "whose products are NaNs either way"));
+
+/// Products of the run being collected: their factors' zero test (one
+/// value, no instruction of its own), built where their check was.
+static thread_local DenseMap<const Value *, Value *> RunZeroOf;
+
+static cl::opt<bool> ZeroLimits(
+    "agx-ieee-zero-limits", cl::init(false), cl::Hidden,
+    cl::desc("IEEE products (fmul, fma): the tiny result test against a "
+             "limit, -1 where a factor is zero (no result passes as tiny) "
+             "and 2^-125 otherwise, not a zero test chained through the "
+             "run's condition: one factor's limit, built once in a run, "
+             "serves all its products (a force's factor in three "
+             "accumulators). A NaN product of a zero factor takes the exact "
+             "path. Off: fewer instructions, but the compare waits on the "
+             "limit's select and the simulator times nbody, conv3x3 and "
+             "rmsnorm slower"));
+
+/// The run's limits of one zero test, select(Z, -1, 2^-125).
+static thread_local DenseMap<Value *, Value *> ZeroLimitOf;
+
+/// The tiny limit of a product of factors with zero tests ZX and ZY.
+static Value *zeroLimit(IRBuilderBase &B, SoftFloat &SF, Value *ZX, Value *ZY) {
+  auto IsFalse = [](Value *V) {
+    auto *C = dyn_cast<Constant>(V);
+    return C && C->isNullValue();
+  };
+  Value *Neg = ConstantFP::get(B.getFloatTy(), -1.0);
+  bool Memo = SPMode == SlowPathMode::Collect && RunMembers;
+  auto One = [&](Value *Z) -> Value * {
+    if (IsFalse(Z))
+      return SF.fconst(0x1p-125f);
+    if (Memo)
+      if (Value *L = ZeroLimitOf.lookup(Z))
+        return L;
+    Value *L = B.CreateSelect(Z, Neg, SF.fconst(0x1p-125f));
+    if (Memo)
+      ZeroLimitOf[Z] = L;
+    return L;
+  };
+  if (ZX == ZY || IsFalse(ZY))
+    return One(ZX);
+  if (IsFalse(ZX))
+    return One(ZY);
+  // (the factor whose limit the run has already, else y's, inside)
+  if (Memo && ZeroLimitOf.count(ZX) && !ZeroLimitOf.count(ZY))
+    std::swap(ZX, ZY);
+  return B.CreateSelect(ZX, Neg, One(ZY));
+}
+
+static Value *runProductZero(const Value *V) {
+  if (!RunProductZeros || SPMode != SlowPathMode::Collect || !RunMembers)
+    return nullptr;
+  auto It = RunZeroOf.find(V);
+  return It == RunZeroOf.end() ? nullptr : It->second;
+}
+
 /// P = fmul(B, Z) or fmul(Z, B), Z != B: Z.
 static Value *mulBy(Value *P, Value *B) {
   auto *PI = dyn_cast<BinaryOperator>(P);
@@ -1768,9 +1833,14 @@ static bool factorTests(Instruction &I, SoftFloat &SF, IRBuilderBase &B,
     Value *V = I.getOperand(K);
     if (RareZeroFactors && rarelyZero(V))
       return B.getFalse();
+    if (Value *Z = runProductZero(V))
+      return Z;
     if (auto *VI = dyn_cast<Instruction>(V))
-      if (Instruction *P1 = geometricMiddle(VI); P1 && mulBy(&I, VI))
+      if (Instruction *P1 = geometricMiddle(VI); P1 && mulBy(&I, VI)) {
+        if (Value *Z = runProductZero(P1))
+          return Z;
         return B.CreateFCmpOEQ(P1, ConstantFP::get(P1->getType(), 0.0));
+      }
     return zeroTest(I, K, SF, B);
   };
   ZX = Zero(0);
@@ -1810,10 +1880,206 @@ static cl::opt<unsigned> RunDenormalFlagsMin(
              "condition to stand for their denormal tests (one operand's "
              "test merges with the others' as a minimum of keys)"));
 
+static cl::opt<bool> PhiDenormalFlags(
+    "agx-ieee-phi-denormal-flags", cl::init(true), cl::Hidden,
+    cl::desc("IEEE runs: the denormal test of a phi (a loop's accumulator) "
+             "is one i1 phi for the block's phis, of their incoming values' "
+             "flags: false for a normal constant, for a run's result (or a "
+             "single operation's) false from its hardware value and the "
+             "test of the exact path's value there; where some incoming "
+             "value is neither, the phis' own tests after all. Not for a "
+             "product's factor (its zero test shares the denormal test's "
+             "key)"));
+
+namespace {
+/// A block's phis whose denormal tests a run took as one flag phi, which
+/// patchPhiFlags fills in.
+struct PhiFlag {
+  PHINode *Flag = nullptr;
+  SmallVector<PHINode *, 4> Phis;
+};
+} // namespace
+
+static thread_local DenseMap<BasicBlock *, PhiFlag> PhiFlags;
+/// The phis of single operations' slow paths (lowerWithSlowPath), of the
+/// hardware value (never denormal) first and the slow path's.
+static thread_local ValueMap<const Value *, bool> SlowJoinBad;
+/// The blocks whose flag the run being collected tests already.
+static thread_local SmallPtrSet<BasicBlock *, 4> PhiFlagsInRun;
+
+/// A float phi's denormal test in a run: its block's flag, once per run
+/// (nullptr: tested already).
+static std::optional<Value *> phiDenormal(Value *V) {
+  auto *PN = dyn_cast<PHINode>(V);
+  if (!PhiDenormalFlags || !PN || !isF32(PN) ||
+      SPMode != SlowPathMode::Collect || JoinOf.count(PN) || SlowJoinBad.count(PN))
+    return std::nullopt;
+  // (not a product's factor, whose zero test shares the bits' key with the
+  // denormal test: the flag would only add its phi)
+  for (const Use &U : PN->uses()) {
+    auto *UI = dyn_cast<Instruction>(U.getUser());
+    if (!UI)
+      continue;
+    Intrinsic::ID ID = getIntrinsicID(*UI);
+    if (UI->getOpcode() == Instruction::FMul ||
+        ((ID == Intrinsic::fma || ID == Intrinsic::fmuladd) && U.getOperandNo() < 2))
+      return std::nullopt;
+  }
+  BasicBlock *H = PN->getParent();
+  PhiFlag &E = PhiFlags[H];
+  if (!E.Flag) {
+    IRBuilder<> HB(H, H->begin());
+    E.Flag = HB.CreatePHI(HB.getInt1Ty(), PN->getNumIncomingValues(), "denflag");
+    for (BasicBlock *P : PN->blocks())
+      E.Flag->addIncoming(PoisonValue::get(HB.getInt1Ty()), P);
+  }
+  if (!is_contained(E.Phis, PN))
+    E.Phis.push_back(PN);
+  if (!PhiFlagsInRun.insert(H).second)
+    return nullptr;
+  return E.Flag;
+}
+
+/// The flag phis' incoming values (before the runs' joins are forgotten):
+/// for each incoming block, the or of its values' flags, a constant's, a
+/// run's condition for the run's result, or another block's flag for one of
+/// that block's phis (outer loops'), which then gets its own flag phi.
+static void patchPhiFlags(Function &F) {
+  if (PhiFlags.empty())
+    return;
+  LLVMContext &Ctx = F.getContext();
+  // (a join's flag, for the joins of one run (the same block and the same
+  // exact path): an i1 phi of false from the hardware values and the exact
+  // values' tests at the end of the exact path)
+  using JoinKey = std::pair<BasicBlock *, BasicBlock *>;
+  auto KeyOf = [](PHINode *J) {
+    return JoinKey(J->getParent(), J->getIncomingBlock(1));
+  };
+  DenseMap<JoinKey, PHINode *> JoinFlag;
+  DenseMap<JoinKey, SmallVector<PHINode *, 4>> JoinsOf;
+  auto JoinFlagOf = [&](PHINode *J) -> Value * {
+    JoinKey Key = KeyOf(J);
+    auto &Js = JoinsOf[Key];
+    if (!is_contained(Js, J))
+      Js.push_back(J);
+    PHINode *&FP = JoinFlag[Key];
+    if (!FP) {
+      IRBuilder<> JB(J->getParent(), J->getParent()->begin());
+      FP = JB.CreatePHI(JB.getInt1Ty(), 2, "denjoin");
+      FP->addIncoming(ConstantInt::getFalse(Ctx), J->getIncomingBlock(0));
+      FP->addIncoming(PoisonValue::get(JB.getInt1Ty()), J->getIncomingBlock(1));
+    }
+    return FP;
+  };
+  // (where X, the value of a phi from P, is known: its flag, or nullptr
+  // for a phi to follow; false where it is not known)
+  auto Known = [&](Value *X, Value *&Flag) {
+    Flag = nullptr;
+    if (auto *C = dyn_cast<ConstantFP>(X)) {
+      Flag = ConstantInt::getBool(Ctx, C->getValueAPF().isDenormal());
+      return true;
+    }
+    if (isa<UndefValue>(X)) {
+      Flag = ConstantInt::getFalse(Ctx);
+      return true;
+    }
+    auto *J = dyn_cast<PHINode>(X);
+    if (!J || !isF32(J))
+      return false;
+    if ((JoinOf.count(J) || SlowJoinBad.count(J)) && J->getNumIncomingValues() == 2 &&
+        J->getIncomingBlock(0) != J->getIncomingBlock(1)) {
+      Flag = JoinFlagOf(J);
+      return true;
+    }
+    return true; // (a phi to follow)
+  };
+  for (auto &[H, E] : PhiFlags) {
+    // the phis that the flag stands for, by block, closed under incoming
+    // phis (an outer loop's)
+    MapVector<BasicBlock *, SmallVector<PHINode *, 4>> Blocks;
+    SmallVector<PHINode *, 16> Stack(E.Phis.begin(), E.Phis.end());
+    SmallPtrSet<PHINode *, 16> Seen(E.Phis.begin(), E.Phis.end());
+    bool OK = true;
+    while (OK && !Stack.empty()) {
+      PHINode *PN = Stack.pop_back_val();
+      Blocks[PN->getParent()].push_back(PN);
+      for (unsigned K = 0; OK && K < PN->getNumIncomingValues(); ++K) {
+        Value *X = PN->getIncomingValue(K), *Flag;
+        if (!Known(X, Flag))
+          OK = false;
+        else if (!Flag && Seen.insert(cast<PHINode>(X)).second)
+          Stack.push_back(cast<PHINode>(X));
+      }
+    }
+    if (!OK) {
+      // (the phis' own tests, after the phis)
+      IRBuilder<> B(H, H->getFirstInsertionPt());
+      SoftFloat SF(B);
+      Value *Any = nullptr;
+      for (PHINode *PN : E.Phis) {
+        Value *D = SF.isDenormal(SF.bits(PN));
+        Any = Any ? B.CreateOr(Any, D) : D;
+      }
+      E.Flag->replaceAllUsesWith(Any);
+      E.Flag->eraseFromParent();
+      continue;
+    }
+    DenseMap<BasicBlock *, PHINode *> FlagOf;
+    for (auto &[BB, Phis] : Blocks) {
+      if (BB == H) {
+        FlagOf[BB] = E.Flag;
+        continue;
+      }
+      IRBuilder<> HB(BB, BB->begin());
+      PHINode *Flag = HB.CreatePHI(HB.getInt1Ty(),
+                                   Phis.front()->getNumIncomingValues(), "denflag");
+      for (BasicBlock *P : Phis.front()->blocks())
+        Flag->addIncoming(PoisonValue::get(HB.getInt1Ty()), P);
+      FlagOf[BB] = Flag;
+    }
+    for (auto &[BB, Phis] : Blocks) {
+      PHINode *Flag = FlagOf[BB];
+      for (unsigned K = 0; K < Flag->getNumIncomingValues(); ++K) {
+        BasicBlock *P = Flag->getIncomingBlock(K);
+        SmallVector<Value *, 4> Flags;
+        for (PHINode *PN : Phis) {
+          Value *X = PN->getIncomingValueForBlock(P), *V;
+          Known(X, V);
+          if (!V)
+            V = FlagOf.lookup(cast<PHINode>(X)->getParent());
+          if (auto *CI = dyn_cast<ConstantInt>(V); CI && CI->isZero())
+            continue;
+          if (!is_contained(Flags, V))
+            Flags.push_back(V);
+        }
+        IRBuilder<> B(P->getTerminator());
+        Value *Any = nullptr;
+        for (Value *V : Flags)
+          Any = Any ? B.CreateOr(Any, V) : V;
+        Flag->setIncomingValue(K, Any ? Any : ConstantInt::getFalse(Ctx));
+      }
+    }
+  }
+  // the joins' flags: their exact values' tests
+  for (auto &[Key, FP] : JoinFlag) {
+    IRBuilder<> TB(Key.second->getTerminator());
+    SoftFloat SF(TB);
+    Value *Any = nullptr;
+    for (PHINode *J : JoinsOf[Key]) {
+      Value *D = SF.isDenormal(SF.bits(J->getIncomingValue(1)));
+      Any = Any ? TB.CreateOr(Any, D) : D;
+    }
+    FP->setIncomingValue(1, Any);
+  }
+  PhiFlags.clear();
+}
+
 /// Operand V's denormal test in a run being collected: an earlier run's
 /// result is that run's flag, once per run (nullptr: no test needed, the
 /// run tests the flag already); else the test of its bits.
 static Value *operandDenormal(Value *V, Value *VB, SoftFloat &SF) {
+  if (std::optional<Value *> D = phiDenormal(V))
+    return *D;
   if (RunDenormalFlags && SPMode == SlowPathMode::Collect)
     if (auto It = JoinOf.find(V);
         It != JoinOf.end() && FlagRuns.contains(It->second)) {
@@ -1903,6 +2169,8 @@ static void lowerWithSlowPath(Instruction &I, CondFn BuildCond,
   Phi->addIncoming(Slow, Then);
   for (Use *U : Uses)
     U->set(Phi);
+  if (isF32(Phi))
+    SlowJoinBad[Phi] = true;
 }
 
 static cl::opt<bool> AddZerosHardware(
@@ -2309,6 +2577,19 @@ static bool lowerIEEE(Instruction &I) {
               SF.fconst(0x1p-125f));
           Value *ZX, *ZY;
           factorTests(I, SF, B, ZX, ZY, nullptr);
+          // (one test of no instruction of its own: p's zero test for the
+          // later products of the run)
+          if (RunProductZeros && SPMode == SlowPathMode::Collect &&
+              RunMembers && RunMembers->contains(&I)) {
+            auto IsFalse = [](Value *V) {
+              auto *C = dyn_cast<Constant>(V);
+              return C && C->isNullValue();
+            };
+            if (ZX == ZY || IsFalse(ZY))
+              RunZeroOf[&I] = ZX;
+            else if (IsFalse(ZX))
+              RunZeroOf[&I] = ZY;
+          }
           // (a tested group's value: its zero test is a comparison, which
           // says zero for a denormal one, so the group's flag decides)
           Value *Den = nullptr;
@@ -2316,6 +2597,17 @@ static bool lowerIEEE(Instruction &I) {
             if (Value *F = groupFlag(I, K))
               if (Value *D = useGroupFlag(F); D && D != Den)
                 Den = Den ? B.CreateOr(Den, D) : D;
+          if (ZeroLimits) {
+            auto *TI = cast<Instruction>(Tiny);
+            Value *Abs = TI->getOperand(0);
+            TI->eraseFromParent();
+            Tiny = B.CreateFCmpULE(Abs, zeroLimit(B, SF, ZX, ZY));
+            if (Value *P = chainPrev()) {
+              Value *C = B.CreateSelect(Tiny, B.getTrue(), P);
+              return Den ? B.CreateSelect(Den, B.getTrue(), C) : C;
+            }
+            return Den ? B.CreateOr(Den, Tiny) : Tiny;
+          }
           if (Value *P = chainPrev()) {
             Value *C = chainTiny(B, Tiny, ZX, ZY, P);
             return Den ? B.CreateSelect(Den, B.getTrue(), C) : C;
@@ -2422,6 +2714,15 @@ static bool lowerIEEE(Instruction &I) {
             if (Value *P = chainPrev())
               return B.CreateSelect(Den, B.getTrue(), P);
             return Den;
+          }
+          if (ZeroLimits) {
+            Value *Tiny = B.CreateFCmpULE(
+                B.CreateUnaryIntrinsic(Intrinsic::fabs, &I),
+                zeroLimit(B, SF, ZX, ZY));
+            if (Value *P = chainPrev())
+              return B.CreateSelect(Den, B.getTrue(),
+                                    B.CreateSelect(Tiny, B.getTrue(), P));
+            return B.CreateOr(Den, Tiny);
           }
           Value *Tiny = B.CreateFCmpULE(
               B.CreateUnaryIntrinsic(Intrinsic::fabs, &I), SF.fconst(0x1p-125f));
@@ -3142,6 +3443,11 @@ static cl::opt<bool> GroupCheckedExact(
 /// depend on them (in order), which the exact path recomputes. The copies of
 /// the region's other operations of Worklist (an IEEE comparison, say) are
 /// added to NewWork, which lowers them like the originals.
+static cl::opt<unsigned> RunChains(
+    "agx-ieee-run-chains", cl::init(1), cl::Hidden,
+    cl::desc("IEEE runs: the run's condition built as this many independent "
+             "or-chains (members taking turns), or-ed at the end"));
+
 static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
                            const SmallPtrSetImpl<Instruction *> &Members,
                            const SmallPtrSetImpl<Instruction *> &Work,
@@ -3168,6 +3474,7 @@ static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
   SPMode = SlowPathMode::Collect;
   SPInvalid.clear();
   FlagsInRun.clear();
+  PhiFlagsInRun.clear();
   FlagRuns.clear();
   GroupFlagsInRun.clear();
   RunTaint = false;
@@ -3185,10 +3492,17 @@ static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
   }
   Value *Bad = nullptr;
   RunMembers = &Members;
+  RunZeroOf.clear();
+  ZeroLimitOf.clear();
+  // (the condition in RunChains independent chains, members taking turns,
+  // or-ed at the end: shorter dependence chains)
+  SmallVector<Value *, 4> Bads(std::max(1u, unsigned(RunChains)), nullptr);
+  unsigned Turn = 0;
   for (auto [I, FV] : zip(Region, FastVals)) {
     if (!Members.contains(I))
       continue;
-    SPPrev = Bad;
+    Value *&ChainBad = Bads[Turn];
+    SPPrev = ChainBad;
     SPChained = false;
     lowerIEEE(*I);
     SPPrev = nullptr;
@@ -3197,20 +3511,34 @@ static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
     // its lowering replaced, x + 0 say)
     if (GroupNormal && FV == I && SPInvalid.size())
       GroupFast[I] = Last;
+    if (!SPInvalid.empty())
+      Turn = (Turn + 1) % Bads.size();
     for (Value *C : SPInvalid) {
-      if (!Bad || SPChained) {
+      if (!ChainBad || SPChained) {
         // (a chained condition includes the run's so far)
-        Bad = C;
+        ChainBad = C;
         continue;
       }
       auto *CI = dyn_cast<Instruction>(C);
       IRBuilder<> OB(CI ? CI->getNextNode() : Next);
-      Bad = OB.CreateOr(Bad, C);
+      ChainBad = OB.CreateOr(ChainBad, C);
     }
     SPInvalid.clear();
   }
+  for (Value *B : Bads) {
+    if (!B)
+      continue;
+    if (!Bad) {
+      Bad = B;
+      continue;
+    }
+    IRBuilder<> OB(Next);
+    Bad = OB.CreateOr(Bad, B);
+  }
   SPMode = SlowPathMode::Normal;
   RunMembers = nullptr;
+  RunZeroOf.clear();
+  ZeroLimitOf.clear();
   if (RunTaint) {
     IRBuilder<> TB(Next);
     Value *T = TB.CreateLoad(TB.getInt1Ty(), Taint);
@@ -4573,6 +4901,8 @@ bool AGXStrictFP::runOnFunction(Function &F) {
     else if (ST.hasIEEEFP32() && isCorrectlyRounded(*I))
       Changed |= lowerFlushing(*I);
   }
+  patchPhiFlags(F);
+  SlowJoinBad.clear();
   GroupFast.clear();
   Exp2RunFixed.clear();
   OperandNotDenormal.clear();
