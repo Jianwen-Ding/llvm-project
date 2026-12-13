@@ -2243,6 +2243,14 @@ static cl::opt<unsigned> FreezeTruthChainLinks(
              "d, true, p), p) under a frozen one pushed into"),
     cl::Hidden);
 
+static cl::opt<unsigned> FreezeTruthBudget(
+    "agx-freeze-truth-budget", cl::init(1),
+    cl::desc("with -agx-freeze-truth-logic, most freezes pushed per IR "
+             "instruction of a function (then no more): a truth-value DAG "
+             "whose operands are shared can make the generic combine undo "
+             "and redo the pushes forever"),
+    cl::Hidden);
+
 static cl::opt<bool> HalfCompares(
     "agx-half-compares", cl::init(true), cl::Hidden,
     cl::desc("a select between two registers on a comparison of values with "
@@ -2940,6 +2948,27 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     };
     if (ChainLinks(V) > FreezeTruthChainLinks)
       return SDValue();
+    // A budget per function: with operands shared across the truth-value DAG
+    // (an or / select web of the NaN and rounding tests of a bf16 mma) a push
+    // leaves frozen copies beside the originals; the generic combine makes
+    // every user take the frozen one, folds the freezes of the leaves away and
+    // rebuilds the nodes, which are pushed into again, forever. Past the
+    // budget the push stops, as with -agx-freeze-truth-logic=0.
+    {
+      struct Budget {
+        const Function *F = nullptr;
+        unsigned Left = 0;
+      };
+      static thread_local Budget B;
+      const Function &F = DAG.getMachineFunction().getFunction();
+      if (B.F != &F) {
+        B.F = &F;
+        B.Left = FreezeTruthBudget * (F.getInstructionCount() + 64);
+      }
+      if (B.Left == 0)
+        return SDValue();
+      --B.Left;
+    }
     SmallVector<SDValue, 3> Ops;
     for (SDValue Op : V->op_values())
       Ops.push_back(DAG.getFreeze(Op));
