@@ -4,12 +4,14 @@
 
 ; An online-softmax step s' = s 2^(m - m') + 2^(x - m') checked as one run:
 ; the approximate 2^x's results reach the fma through their bias fix
-; fma(r, c, r), the hardware's (flushed) fma of a run result, so the fma
+; x < 0 ? fma(r, c, r) : r, the hardware's (flushed) fma of a run result, so the fma
 ; tests neither for a denormal (-agx-ieee-exp2-fix-normal); s it tests.
 
 ; CHECK-LABEL: define agx_kernel void @step(
-; CHECK:         [[F1:%[0-9]+]] = call float @llvm.fma.f32(float %e1, float {{%[0-9]+}}, float %e1)
-; CHECK:         [[F2:%[0-9]+]] = call float @llvm.fma.f32(float %e2, float {{%[0-9]+}}, float %e2)
+; CHECK:         [[G1:%[0-9]+]] = call float @llvm.fma.f32(float %e1, float f0x33B17218, float %e1)
+; CHECK-NEXT:    [[F1:%[0-9]+]] = select i1 {{%[0-9]+}}, float [[G1]], float %e1
+; CHECK:         [[G2:%[0-9]+]] = call float @llvm.fma.f32(float %e2, float f0x33B17218, float %e2)
+; CHECK-NEXT:    [[F2:%[0-9]+]] = select i1 {{%[0-9]+}}, float [[G2]], float %e2
 ; CHECK:         %r = tail call float @llvm.fma.f32(float %s, float [[F1]], float [[F2]])
 ; CHECK-NOT:     call i32 @llvm.umin.i32
 ; CHECK:         br i1

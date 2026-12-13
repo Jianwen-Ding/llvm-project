@@ -1307,7 +1307,15 @@ static bool knownNotDenormal(Value *V, const BasicBlock *At) {
       continue;
     }
     // (an approximate 2^x's bias fix r + r c, c >= 0: the hardware's fma,
-    // flushed, of a run's result)
+    // flushed, of a run's result; for x >= 0 the result itself, selected)
+    if (auto *S = dyn_cast<SelectInst>(V); Exp2FixNormal && S) {
+      auto *F = dyn_cast<IntrinsicInst>(S->getTrueValue());
+      if (F && F->getIntrinsicID() == Intrinsic::fma &&
+          S->getFalseValue() == F->getArgOperand(0)) {
+        V = F;
+        continue;
+      }
+    }
     if (auto *F = dyn_cast<IntrinsicInst>(V);
         Exp2FixNormal && F && F->getIntrinsicID() == Intrinsic::fma &&
         F->getArgOperand(0) == F->getArgOperand(2) &&
@@ -2481,12 +2489,13 @@ static bool lowerIEEE(Instruction &I) {
       // one unit low: 2^x (1 - ln2 2^-23) before the table's rounding. The
       // fma r + r (ln2 2^-23) for x < 0 takes the bias out (at most 1.53 ulp
       // from 2^x over [-126, 128), against 2.25 without it and 2.04 for
-      // 2^f 2^n).
-      Value *Bias = B.CreateSelect(B.CreateFCmpOLT(X, SF.fconst(0.0f)),
-                                   SF.fconst(0x1.62e43p-24f),
-                                   SF.fconst(0.0f));
-      Value *Fixed = B.CreateIntrinsic(Intrinsic::fma, {B.getFloatTy()},
-                                       {&I, Bias, &I});
+      // 2^f 2^n). (The select after the fma: a bias of 0 for x >= 0 would
+      // make the hardware's +inf for x >= 128 inf * 0 + inf, a NaN.)
+      Value *Fixed = B.CreateSelect(
+          B.CreateFCmpOLT(X, SF.fconst(0.0f)),
+          B.CreateIntrinsic(Intrinsic::fma, {B.getFloatTy()},
+                            {&I, SF.fconst(0x1.62e43p-24f), &I}),
+          &I);
       auto SetUses = [&](Value *V) {
         for (Use *U : Uses)
           U->set(V);

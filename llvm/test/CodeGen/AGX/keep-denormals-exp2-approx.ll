@@ -13,8 +13,8 @@
 ; CHECK-LABEL: define agx_kernel void @approx(
 ; CHECK:         %r = tail call afn float @llvm.exp2.f32(float %x)
 ; CHECK-NEXT:    [[N:%[0-9]+]] = fcmp olt float %x, 0.000000e+00
-; CHECK-NEXT:    [[C:%[0-9]+]] = select i1 [[N]], float f0x33B17218, float 0.000000e+00
-; CHECK-NEXT:    [[F:%[0-9]+]] = call float @llvm.fma.f32(float %r, float [[C]], float %r)
+; CHECK-NEXT:    [[G:%[0-9]+]] = call float @llvm.fma.f32(float %r, float f0x33B17218, float %r)
+; CHECK-NEXT:    [[F:%[0-9]+]] = select i1 [[N]], float [[G]], float %r
 ; CHECK-NEXT:    [[A:%[0-9]+]] = fadd float %x, 1.380000e+02
 ; CHECK-NEXT:    [[M:%[0-9]+]] = call float @llvm.fabs.f32(float [[A]])
 ; CHECK-NEXT:    [[D:%[0-9]+]] = fcmp ole float [[M]], 1.200000e+01
