@@ -101,8 +101,13 @@ static cl::opt<bool> AGXUniformConstants16(
     cl::desc("With -agx-uniform-constants, 16-bit constants too: the low "
              "half of a preloaded 32-bit uniform"));
 
-/// The uniform file is 256 32-bit registers (512 halves).
-static constexpr unsigned UniformHalves = 512;
+/// The uniform file is 256 32-bit registers (512 halves), but constants are
+/// kept in u0-u127 (halves below 256): placed at u128 and above, some of a
+/// kernel's reads returned other values on the simulator (ZLUDA's cuRAND
+/// Sobol f64 normals, 149 uniforms: quantiles wrong from about 1e-6 to 6%;
+/// capped, exact to 1e-15), and the operand form at fault is not yet found.
+/// Every other ZLUDA library's object is the same either way.
+static constexpr unsigned UniformHalves = 256;
 /// At most this many constants per kernel.
 static cl::opt<unsigned> MaxConstants(
     "agx-uniform-constants-max", cl::init(128), cl::Hidden,
