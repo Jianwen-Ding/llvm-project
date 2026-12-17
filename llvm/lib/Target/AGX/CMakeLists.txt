@@ -46,6 +46,7 @@ add_llvm_target(AGXCodeGen
   AGXStrideLoopVersioning.cpp
   AGXWrapExitLoops.cpp
   AGXClusterLoopLoads.cpp
+  AGXPipelineLoopLoads.cpp
   AGXAtomicLoadVersioning.cpp
   AGXBatchGuardedLoads.cpp
   AGXWideIndexVersioning.cpp

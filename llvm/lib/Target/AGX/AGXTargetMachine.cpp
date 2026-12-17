@@ -85,6 +85,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAGXTarget() {
   initializeAGXAliasVersioningPass(PR);
   initializeAGXWideIndexVersioningPass(PR);
   initializeAGXClusterLoopLoadsPass(PR);
+  initializeAGXPipelineLoopLoadsPass(PR);
   initializeAGXAtomicLoadVersioningPass(PR);
   initializeAGXBatchGuardedLoadsPass(PR);
   initializeAGXAlignmentVersioningPass(PR);
@@ -1252,6 +1253,9 @@ void AGXPassConfig::addIRPasses() {
     addPass(createAGXVectorAccessesPass(/*BeforeVectorizer=*/true));
     addPass(createLoadStoreVectorizerPass());
     addPass(createAGXVectorAccessesPass(/*BeforeVectorizer=*/false));
+    // A loop of double arithmetic (not unrolled): each trip's device loads
+    // issued the trip before, which its software arithmetic hides.
+    addPass(createAGXPipelineLoopLoadsPass());
   }
   // Vector arithmetic is scalar code (as in instruction selection), which the
   // software floating point lowerings below then see.

@@ -66,6 +66,7 @@ FunctionPass *createAGXHoistGuardedLoadsPass();
 FunctionPass *createAGXAliasVersioningPass();
 FunctionPass *createAGXWideIndexVersioningPass();
 FunctionPass *createAGXClusterLoopLoadsPass();
+FunctionPass *createAGXPipelineLoopLoadsPass();
 FunctionPass *createAGXAtomicLoadVersioningPass();
 FunctionPass *createAGXBatchGuardedLoadsPass();
 FunctionPass *createAGXAlignmentVersioningPass();
@@ -78,6 +79,10 @@ namespace AGX {
 /// MachineMemOperand flag of a device load whose lanes are at least 32 bytes
 /// apart (each lane its own sector: AGXISelLowering's laneByteStride)
 constexpr MachineMemOperand::Flags MOScattered = MachineMemOperand::MOTargetFlag1;
+/// MachineMemOperand flag of a device load issued a loop trip ahead of its
+/// readers (AGXPipelineLoopLoads' !agx.load.ahead), which the scheduler keeps
+/// ahead of the trip's work
+constexpr MachineMemOperand::Flags MOAhead = MachineMemOperand::MOTargetFlag2;
 } // namespace AGX
 
 namespace AGX {
@@ -185,6 +190,7 @@ void initializeAGXHoistGuardedLoadsPass(PassRegistry &);
 void initializeAGXAliasVersioningPass(PassRegistry &);
 void initializeAGXWideIndexVersioningPass(PassRegistry &);
 void initializeAGXClusterLoopLoadsPass(PassRegistry &);
+void initializeAGXPipelineLoopLoadsPass(PassRegistry &);
 void initializeAGXAtomicLoadVersioningPass(PassRegistry &);
 void initializeAGXBatchGuardedLoadsPass(PassRegistry &);
 void initializeAGXAlignmentVersioningPass(PassRegistry &);

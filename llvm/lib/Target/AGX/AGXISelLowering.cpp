@@ -5131,14 +5131,17 @@ static std::optional<int64_t> laneCoef(const Value *V, unsigned Depth,
 
 MachineMemOperand::Flags
 AGXTargetLowering::getTargetMMOFlags(const Instruction &I) const {
-  if (!AGXScatteredLoads)
-    return MachineMemOperand::MONone;
   auto *LI = dyn_cast<LoadInst>(&I);
   if (!LI || LI->getPointerAddressSpace() != AGX::DEVICE_ADDRESS)
     return MachineMemOperand::MONone;
+  MachineMemOperand::Flags F = MachineMemOperand::MONone;
+  if (LI->getMetadata("agx.load.ahead"))
+    F |= AGX::MOAhead;
+  if (!AGXScatteredLoads)
+    return F;
   SmallPtrSet<const PHINode *, 4> Phis;
   std::optional<int64_t> C = laneCoef(LI->getPointerOperand(), 0, Phis);
   if (C && (*C >= 32 || *C <= -32))
-    return AGX::MOScattered;
-  return MachineMemOperand::MONone;
+    F |= AGX::MOScattered;
+  return F;
 }
