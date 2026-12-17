@@ -293,10 +293,12 @@ void AGXDAGToDAGISel::Select(SDNode *N) {
   case ISD::SRL:
   case ISD::SRA:
     // Shifts of extended 32-bit values by up to 4 are selected as iadd by
-    // the generated matcher.
+    // the generated matcher (its patterns take only i32 sources: an extended
+    // i16 is split like any other 64-bit value).
     if (N->getOpcode() == ISD::SHL &&
         (N->getOperand(0).getOpcode() == ISD::ZERO_EXTEND ||
          N->getOperand(0).getOpcode() == ISD::SIGN_EXTEND) &&
+        N->getOperand(0).getOperand(0).getValueType() == MVT::i32 &&
         isa<ConstantSDNode>(N->getOperand(1)) &&
         N->getConstantOperandVal(1) <= 4)
       break;
