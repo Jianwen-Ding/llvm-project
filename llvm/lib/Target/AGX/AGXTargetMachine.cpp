@@ -242,10 +242,12 @@ void AGXTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
               createModuleToFunctionPassAdaptor(AGXAliasVersioningPass()));
       });
   // The exps below another loop's maximum marked before the unroller
-  // (L15-E731).
+  // (L15-E731); lane-strided loops' wrap exits as sign tests, which the
+  // unroller can count (L16-E362).
   PB.registerVectorizerStartEPCallback(
       [](FunctionPassManager &FPM, OptimizationLevel Level) {
         if (Level != OptimizationLevel::O0) {
+          FPM.addPass(AGXWrapExitLoopsPass());
           FPM.addPass(AGXMarkExpsBelowMaxPass());
           FPM.addPass(AGXStrideLoopVersioningPass());
           FPM.addPass(AGXAliasVersioningLoopsPass());
@@ -257,6 +259,14 @@ void AGXTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
         if (Name != "agx-stride-loop-versioning")
           return false;
         FPM.addPass(AGXStrideLoopVersioningPass());
+        return true;
+      });
+  PB.registerPipelineParsingCallback(
+      [](StringRef Name, FunctionPassManager &FPM,
+         ArrayRef<PassBuilder::PipelineElement>) {
+        if (Name != "agx-wrap-exit-loops")
+          return false;
+        FPM.addPass(AGXWrapExitLoopsPass());
         return true;
       });
   PB.registerPipelineParsingCallback(

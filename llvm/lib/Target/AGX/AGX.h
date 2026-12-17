@@ -256,6 +256,15 @@ public:
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 };
 
+/// Loop exits on an increasing index's unsigned wrap as sign tests, which
+/// scalar evolution counts, in opt before the loop unroller
+/// (AGXWrapExitLoops.cpp).
+class AGXWrapExitLoopsPass
+    : public OptionalPassInfoMixin<AGXWrapExitLoopsPass> {
+public:
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+};
+
 class AGXLowerAIRPass : public RequiredPassInfoMixin<AGXLowerAIRPass> {
   const TargetMachine &TM;
 
