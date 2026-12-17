@@ -86,6 +86,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAGXTarget() {
   initializeAGXWideIndexVersioningPass(PR);
   initializeAGXClusterLoopLoadsPass(PR);
   initializeAGXPipelineLoopLoadsPass(PR);
+  initializeAGXRerollDoubleLoopsPass(PR);
   initializeAGXAtomicLoadVersioningPass(PR);
   initializeAGXBatchGuardedLoadsPass(PR);
   initializeAGXAlignmentVersioningPass(PR);
@@ -1250,6 +1251,9 @@ void AGXPassConfig::addIRPasses() {
     // constant: a copy for a value that fits 32 bits scaled, whose products
     // are 32 x 32-bit multiply-adds (L15-E670).
     addPass(createAGXWideIndexVersioningPass());
+    // A front end's unrolled copies of a reduction of double arithmetic:
+    // one copy in an inner loop (the copies are mostly code to fetch).
+    addPass(createAGXRerollDoubleLoopsPass());
     addPass(createAGXVectorAccessesPass(/*BeforeVectorizer=*/true));
     addPass(createLoadStoreVectorizerPass());
     addPass(createAGXVectorAccessesPass(/*BeforeVectorizer=*/false));
