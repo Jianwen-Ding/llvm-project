@@ -1757,6 +1757,115 @@ static bool hoistAddressOffsets(Loop &L) {
   return true;
 }
 
+/// A device access at p + ((x + ext(y)) << c) (or p[x + ext(y)]) in a loop,
+/// with p and x invariant and y a 32-bit value that is not: the PTX front
+/// end's (long)blockIdx.x * n + i. Two 64-bit additions an access (half-rate
+/// wide adds) where (p + (x << c)) + (ext(y) << c), the base computed once in
+/// the preheader, takes the access's 32-bit index register: argmax's eight
+/// unrolled loads. Exact in modular arithmetic (no wrap flags needed); the
+/// new GEPs carry no inbounds.
+static cl::opt<unsigned> AGXSplitInvariantIndices(
+    "agx-split-invariant-indices", cl::init(8), cl::Hidden,
+    cl::desc("In an innermost loop, a device address p + ((x + ext(y)) << c) "
+             "with p, x invariant as (p + (x << c)) + (ext(y) << c), for up "
+             "to this many new bases"));
+
+static bool splitInvariantIndices(Loop &L) {
+  using namespace PatternMatch;
+  BasicBlock *Pre = L.getLoopPreheader();
+  if (!Pre || !AGXSplitInvariantIndices)
+    return false;
+  // invariant, or a cast of an invariant value made in the loop
+  std::function<bool(Value *)> Inv = [&](Value *V) {
+    if (L.isLoopInvariant(V))
+      return true;
+    auto *C = dyn_cast<CastInst>(V);
+    return C && C->getParent() == L.getHeader() && Inv(C->getOperand(0));
+  };
+  struct Site {
+    GetElementPtrInst *G;
+    Value *P, *X, *Y;
+    unsigned Shift; // (gep i8 with a shifted index; 0 for a typed GEP)
+  };
+  SmallVector<Site, 8> Sites;
+  for (BasicBlock *BB : L.blocks())
+    for (Instruction &I : *BB) {
+      auto *G = dyn_cast<GetElementPtrInst>(&I);
+      if (!G || G->getNumIndices() != 1 ||
+          G->getAddressSpace() != AGX::DEVICE_ADDRESS ||
+          !Inv(G->getPointerOperand()))
+        continue;
+      Value *Idx = G->getOperand(1), *A;
+      uint64_t Sh = 0;
+      const APInt *C;
+      if (G->getSourceElementType()->isIntegerTy(8)) {
+        if (match(Idx, m_Shl(m_Value(A), m_APInt(C))) && C->ult(4))
+          Sh = C->getZExtValue();
+        else if (match(Idx, m_Mul(m_Value(A), m_APInt(C))) && C->isPowerOf2() &&
+                 C->logBase2() < 4)
+          Sh = C->logBase2();
+        else
+          continue;
+      } else {
+        A = Idx;
+      }
+      Value *X, *Y;
+      if (!A->getType()->isIntegerTy(64) ||
+          !match(A, m_Add(m_Value(X), m_Value(Y))))
+        continue;
+      if (!Inv(X))
+        std::swap(X, Y);
+      if (!Inv(X) || Inv(Y) || isa<Constant>(X) ||
+          !match(Y, m_ZExtOrSExt(m_Value())) ||
+          !cast<CastInst>(Y)->getSrcTy()->isIntegerTy(32))
+        continue;
+      if (!all_of(G->users(), [&](User *U) {
+            if (auto *Ld = dyn_cast<LoadInst>(U))
+              return Ld->getPointerOperand() == G;
+            if (auto *St = dyn_cast<StoreInst>(U))
+              return St->getPointerOperand() == G;
+            return false;
+          }))
+        continue;
+      Sites.push_back({G, G->getPointerOperand(), X, Y, unsigned(Sh)});
+    }
+  if (Sites.empty())
+    return false;
+  using Key = std::tuple<Value *, Value *, unsigned, Type *>;
+  MapVector<Key, Value *> Bases;
+  for (Site &S : Sites)
+    Bases.insert({{S.P, S.X, S.Shift, S.G->getSourceElementType()}, nullptr});
+  if (Bases.size() > AGXSplitInvariantIndices)
+    return false;
+  IRBuilder<> PB(Pre->getTerminator());
+  // the invariant value in the preheader (a cast made in the loop cloned)
+  std::function<Value *(Value *)> Hoisted = [&](Value *V) -> Value * {
+    if (L.isLoopInvariant(V))
+      return V;
+    auto *C = cast<CastInst>(V);
+    return PB.CreateCast(C->getOpcode(), Hoisted(C->getOperand(0)),
+                         C->getDestTy(), C->getName() + ".pre");
+  };
+  for (auto &[K, NB] : Bases) {
+    auto [P, X, Sh, Ty] = K;
+    Value *XO = Hoisted(X);
+    if (Sh)
+      XO = PB.CreateShl(XO, Sh);
+    NB = PB.CreateGEP(Ty, Hoisted(P), XO, "split.base");
+  }
+  for (Site &S : Sites) {
+    IRBuilder<> B(S.G);
+    Value *YO = S.Shift ? B.CreateShl(S.Y, S.Shift) : S.Y;
+    Value *NB =
+        Bases[{S.P, S.X, S.Shift, S.G->getSourceElementType()}];
+    Value *N = B.CreateGEP(S.G->getSourceElementType(), NB, YO);
+    N->takeName(S.G);
+    S.G->replaceAllUsesWith(N);
+    S.G->eraseFromParent();
+  }
+  return true;
+}
+
 static bool shareLoopIndexBases(Function &F, LoopInfo &LI,
                                 ScalarEvolution &SE) {
   if (!LoopIndexBases || LI.empty())
@@ -1981,8 +2090,10 @@ bool AGXNarrowInductions::runOnFunction(Function &F) {
   }
   Changed |= shareLoopIndexBases(F, LI, SE);
   for (Loop *L : LI.getLoopsInPreorder())
-    if (L->isInnermost())
+    if (L->isInnermost()) {
       Changed |= hoistAddressOffsets(*L);
+      Changed |= splitInvariantIndices(*L);
+    }
   // (a narrowed index's element index beside a 32-bit copy of the index)
   if (AGXMergeCongruentCounters)
     Changed |= mergeCongruentCounters(F);

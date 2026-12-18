@@ -17,6 +17,7 @@
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/ValueHandle.h"
@@ -65,6 +66,8 @@ FunctionPass *createAGXHoistGuardedLoadsPass();
 FunctionPass *createAGXAliasVersioningPass();
 FunctionPass *createAGXWideIndexVersioningPass();
 FunctionPass *createAGXClusterLoopLoadsPass();
+FunctionPass *createAGXPipelineLoopLoadsPass();
+FunctionPass *createAGXRerollDoubleLoopsPass();
 FunctionPass *createAGXAtomicLoadVersioningPass();
 FunctionPass *createAGXBatchGuardedLoadsPass();
 FunctionPass *createAGXAlignmentVersioningPass();
@@ -73,6 +76,16 @@ FunctionPass *createAGXSplitWideAccumulatorsPass();
 FunctionPass *createAGXWordCounterVersioningPass();
 FunctionPass *createAGXWordIndicesPass();
 FunctionPass *createAGXSpecialRegisterRangesPass();
+namespace AGX {
+/// MachineMemOperand flag of a device load whose lanes are at least 32 bytes
+/// apart (each lane its own sector: AGXISelLowering's laneByteStride)
+constexpr MachineMemOperand::Flags MOScattered = MachineMemOperand::MOTargetFlag1;
+/// MachineMemOperand flag of a device load issued a loop trip ahead of its
+/// readers (AGXPipelineLoopLoads' !agx.load.ahead), which the scheduler keeps
+/// ahead of the trip's work
+constexpr MachineMemOperand::Flags MOAhead = MachineMemOperand::MOTargetFlag2;
+} // namespace AGX
+
 namespace AGX {
 /// Whether wide constants go to preloaded uniforms (-agx-uniform-constants):
 /// then they hold no general purpose registers.
@@ -178,6 +191,8 @@ void initializeAGXHoistGuardedLoadsPass(PassRegistry &);
 void initializeAGXAliasVersioningPass(PassRegistry &);
 void initializeAGXWideIndexVersioningPass(PassRegistry &);
 void initializeAGXClusterLoopLoadsPass(PassRegistry &);
+void initializeAGXPipelineLoopLoadsPass(PassRegistry &);
+void initializeAGXRerollDoubleLoopsPass(PassRegistry &);
 void initializeAGXAtomicLoadVersioningPass(PassRegistry &);
 void initializeAGXBatchGuardedLoadsPass(PassRegistry &);
 void initializeAGXAlignmentVersioningPass(PassRegistry &);
@@ -224,6 +239,13 @@ public:
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 };
 
+/// AGXAliasVersioning's loops, in opt before the loop unroller.
+class AGXAliasVersioningLoopsPass
+    : public OptionalPassInfoMixin<AGXAliasVersioningLoopsPass> {
+public:
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+};
+
 /// The exps below a maximum another loop takes of the same loads
 /// (AGXCodeGenPrepare's expBelowLoopMax) marked !agx.exp.below.max, in opt
 /// before the loop unroller, whose copies keep the mark (L15-E731).
@@ -238,6 +260,15 @@ public:
 /// which can then count and unroll the copy (AGXStrideLoopVersioning.cpp).
 class AGXStrideLoopVersioningPass
     : public OptionalPassInfoMixin<AGXStrideLoopVersioningPass> {
+public:
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+};
+
+/// Loop exits on an increasing index's unsigned wrap as sign tests, which
+/// scalar evolution counts, in opt before the loop unroller
+/// (AGXWrapExitLoops.cpp).
+class AGXWrapExitLoopsPass
+    : public OptionalPassInfoMixin<AGXWrapExitLoopsPass> {
 public:
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
 };

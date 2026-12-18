@@ -66,6 +66,12 @@ static cl::opt<unsigned> AliasVersioningMaxChecks(
     "agx-alias-versioning-max-checks", cl::init(6), cl::Hidden,
     cl::desc("Runtime range checks a loop may need to be versioned"));
 
+static cl::opt<unsigned> AliasVersioningMaxPredicates(
+    "agx-alias-versioning-max-predicates", cl::init(2), cl::Hidden,
+    cl::desc("SCEV predicates (an index's add recurrence not wrapping) a "
+             "loop's version may test at run time with its range checks, in "
+             "opt before the unroller (llc's pass takes none)"));
+
 static cl::opt<unsigned> AliasVersioningMaxWords(
     "agx-alias-versioning-max-words", cl::init(48), cl::Hidden,
     cl::desc("32-bit words a loop iteration may load to be versioned (more, "
@@ -850,21 +856,49 @@ static bool versionRuns(Function &F, ScalarEvolution &SE, DominatorTree &DT,
   return Changed;
 }
 
+static bool versionLoops(Function &F, DominatorTree &DT, LoopInfo &LI,
+                         AAResults &AA, AssumptionCache &AC,
+                         TargetLibraryInfo &TLI, TargetTransformInfo &TTI,
+                         ScalarEvolution &SE, unsigned MaxPredicates);
+
 bool AGXAliasVersioning::runOnFunction(Function &F) {
   if (!EnableAliasVersioning || skipFunction(F) ||
       F.getCallingConv() != CallingConv::AGX_KERNEL)
     return false;
-  auto &DT = getAnalysis<DominatorTreeWrapperPass>().getDomTree();
-  auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
-  auto &AA = getAnalysis<AAResultsWrapperPass>().getAAResults();
-  auto &AC = getAnalysis<AssumptionCacheTracker>().getAssumptionCache(F);
-  auto &TLI = getAnalysis<TargetLibraryInfoWrapperPass>().getTLI(F);
-  auto &TTI = getAnalysis<TargetTransformInfoWrapperPass>().getTTI(F);
+  return versionLoops(
+      F, getAnalysis<DominatorTreeWrapperPass>().getDomTree(),
+      getAnalysis<LoopInfoWrapperPass>().getLoopInfo(),
+      getAnalysis<AAResultsWrapperPass>().getAAResults(),
+      getAnalysis<AssumptionCacheTracker>().getAssumptionCache(F),
+      getAnalysis<TargetLibraryInfoWrapperPass>().getTLI(F),
+      getAnalysis<TargetTransformInfoWrapperPass>().getTTI(F),
+      getAnalysis<ScalarEvolutionWrapperPass>().getSE(), /*MaxPredicates=*/0);
+}
+
+/// The innermost loops of F versioned on their accesses' ranges.
+static bool versionLoops(Function &F, DominatorTree &DT, LoopInfo &LI,
+                         AAResults &AA, AssumptionCache &AC,
+                         TargetLibraryInfo &TLI, TargetTransformInfo &TTI,
+                         ScalarEvolution &SE, unsigned MaxPredicates) {
 
   SmallVector<Loop *, 8> Loops;
   for (Loop *L : LI.getLoopsInPreorder())
     if (isCandidate(L, F.getDataLayout()))
       Loops.push_back(L);
+  // Before the unroller (MaxPredicates: opt's pass), only a loop of a trip
+  // count known at launch, the same for every thread: one of a constant
+  // count is unrolled fully and its accesses' runs versioned after
+  // (AGXAliasVersioningPass), a grid-stride loop's few trips per thread pay
+  // the checks and not the overlap (stride_loop +21%).
+  if (MaxPredicates)
+    erase_if(Loops, [&](Loop *L) {
+      const SCEV *BTC = SE.getBackedgeTakenCount(L);
+      return isa<SCEVCouldNotCompute>(BTC) || isa<SCEVConstant>(BTC) ||
+             SCEVExprContains(BTC, [](const SCEV *S) {
+               auto *U = dyn_cast<SCEVUnknown>(S);
+               return U && isa<CallInst>(U->getValue());
+             });
+    });
   if (Loops.empty())
     return false;
   bool Changed = false;
@@ -900,7 +934,9 @@ bool AGXAliasVersioning::runOnFunction(Function &F) {
       return false;
     // (predicates that its indices do not wrap, or too many checks: accesses
     // whose bounds could not be compared, each in a group of its own)
-    if (!LAI.getPSE().getPredicate().isAlwaysTrue() ||
+    const SCEVPredicate &Pred = LAI.getPSE().getPredicate();
+    if ((!Pred.isAlwaysTrue() &&
+         Pred.getComplexity() > MaxPredicates) ||
         LAI.getNumRuntimePointerChecks() > AliasVersioningMaxChecks)
       return true;
     LLVM_DEBUG(dbgs() << "agx-alias-version: " << F.getName() << " "
@@ -909,8 +945,37 @@ bool AGXAliasVersioning::runOnFunction(Function &F) {
     LoopVersioning LV(LAI, RPC->getChecks(), L, &LI, &DT, &SE);
     LV.versionLoop();
     LV.annotateLoopWithNoAlias();
-    if (AliasVersioningDiffChecks)
+    // (diffChecks would replace the condition, the predicates' test too)
+    if (AliasVersioningDiffChecks && Pred.isAlwaysTrue())
       diffChecks(LV.getNonVersionedLoop(), *RPC, SE);
+    // Where the copy runs, its predicates hold: an extended 32-bit index
+    // there is the add recurrence they make it, which the copy computes in
+    // its own width (its unrolled copies' accesses of one buffer are then
+    // apart by constants, for alias analysis, not zext(i + c)).
+    if (!Pred.isAlwaysTrue()) {
+      auto &PSE = const_cast<PredicatedScalarEvolution &>(LAI.getPSE());
+      SCEVExpander Exp(SE, "agx.alias.iv");
+      SmallVector<Instruction *, 8> Exts;
+      for (BasicBlock *BB : L->blocks())
+        for (Instruction &I : *BB)
+          if (auto *G = dyn_cast_or_null<GetElementPtrInst>(
+                  getLoadStorePointerOperand(&I));
+              G && G->getNumIndices() == 1)
+            if (auto *E = dyn_cast<CastInst>(G->getOperand(1));
+                E && (isa<ZExtInst>(E) || isa<SExtInst>(E)) &&
+                L->contains(E) && !is_contained(Exts, E))
+              Exts.push_back(E);
+      for (Instruction *E : Exts) {
+        auto *AR = dyn_cast<SCEVAddRecExpr>(PSE.getSCEV(E));
+        if (!AR || AR->getLoop() != L || !AR->isAffine())
+          continue;
+        Value *V = Exp.expandCodeFor(AR, E->getType(), E->getIterator());
+        E->replaceUsesWithIf(V, [&](Use &U) {
+          return L->contains(cast<Instruction>(U.getUser()));
+        });
+        Changed = true;
+      }
+    }
     if (AliasVersioningBlocks)
       hoistLoads(L, DT, AA);
     // (the copy for overlapping ranges, which runs only when they do:
@@ -920,7 +985,6 @@ bool AGXAliasVersioning::runOnFunction(Function &F) {
     Changed = true;
     return false;
   };
-  auto &SE = getAnalysis<ScalarEvolutionWrapperPass>().getSE();
   SmallVector<Loop *, 4> Unchecked;
   // (a runtime trip count where the loop's accesses step at most 16 bytes:
   // a row of a runtime length, not a grid-stride loop, L15-E565)
@@ -1039,4 +1103,29 @@ PreservedAnalyses AGXAliasVersioningPass::run(Function &F,
       undoRun(V);
   }
   return PreservedAnalyses::none();
+}
+
+static cl::opt<bool> AliasVersioningBeforeUnroll(
+    "agx-alias-versioning-before-unroll", cl::init(true), cl::Hidden,
+    cl::desc("In opt's pipeline, version innermost loops on their accesses' "
+             "ranges before the loop unroller (whose copies of a loop's "
+             "accesses are too many to check after it)"));
+
+PreservedAnalyses
+AGXAliasVersioningLoopsPass::run(Function &F, FunctionAnalysisManager &AM) {
+  if (!EnableAliasVersioning || !AliasVersioningBeforeUnroll ||
+      F.getCallingConv() != CallingConv::AGX_KERNEL)
+    return PreservedAnalyses::all();
+  if (!versionLoops(F, AM.getResult<DominatorTreeAnalysis>(F),
+                    AM.getResult<LoopAnalysis>(F), AM.getResult<AAManager>(F),
+                    AM.getResult<AssumptionAnalysis>(F),
+                    AM.getResult<TargetLibraryAnalysis>(F),
+                    AM.getResult<TargetIRAnalysis>(F),
+                    AM.getResult<ScalarEvolutionAnalysis>(F),
+                    AliasVersioningMaxPredicates))
+    return PreservedAnalyses::all();
+  PreservedAnalyses PA;
+  PA.preserve<DominatorTreeAnalysis>();
+  PA.preserve<LoopAnalysis>();
+  return PA;
 }

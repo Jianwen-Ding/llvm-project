@@ -1,6 +1,6 @@
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -mattr=+ieee-fp32,+canonical-nan -agx-canonical-nan-at-uses=false -stop-after=agx-strict-fp < %s | FileCheck %s
+; RUN: llc -mtriple=agx -mcpu=agx-g13g -mattr=+ieee-fp32,+canonical-nan -agx-canonical-nan-at-uses=false -stop-after=agx-strict-fp -agx-ieee-compare-ge-keys=0 < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -mattr=+ieee-fp32,+canonical-nan -verify-machineinstrs < %s -o /dev/null
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s --check-prefix=DEFAULT
+; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-compare-ge-keys=0 < %s | FileCheck %s --check-prefix=DEFAULT
 
 ; ieee-fp32: additions keep the hardware instruction and recompute the result
 ; in a conditional block when both operands are below 2^-101; division is
@@ -9,10 +9,21 @@
 
 ; CHECK-LABEL: define agx_kernel void @ops(
 ; CHECK:         %add = fadd float %a, %b
-; CHECK:         fcmp olt float {{.*}}, f0x0D000000
+; CHECK:         icmp ugt i32 {{.*}}, -536870911
 ; CHECK:         br i1 {{.*}}, label %[[SLOW:[0-9]+]], label %[[JOIN:[0-9]+]]
+; The slow path (-agx-ieee-add-scaled-slow): operands below 2^-62 scaled by
+; 2^64 (a denormal through its fraction's conversion), added in hardware and
+; scaled back (a denormal sum through an integer conversion); others keep the
+; hardware's sum.
+; CHECK:       [[SLOW]]:
+; CHECK:         fmul float %a, f0x5F800000
+; CHECK:         fmul float %b, f0x5F800000
+; CHECK:         [[S:%[0-9]+]] = fadd float
+; CHECK:         fptoui float
+; CHECK:         fmul float [[S]], f0x1F800000
+; CHECK:         [[R:%[0-9]+]] = select i1 {{.*}}, float {{.*}}, float %add
 ; CHECK:       [[JOIN]]:
-; CHECK-NEXT:    %[[SUM:[0-9]+]] = phi float [ %add, %0 ], [ %{{[0-9]+}}, %[[SLOW]] ]
+; CHECK-NEXT:    %[[SUM:[0-9]+]] = phi float [ %add, %0 ], [ [[R]], %[[SLOW]] ]
 ; CHECK-NEXT:    %[[NAN:[0-9]+]] = fcmp uno float %[[SUM]], %[[SUM]]
 ; CHECK-NEXT:    select i1 %[[NAN]], float +nan(0x3FFFFF), float %[[SUM]]
 ; CHECK:         fdiv float %{{[0-9]+}}, %c, !agx.exact

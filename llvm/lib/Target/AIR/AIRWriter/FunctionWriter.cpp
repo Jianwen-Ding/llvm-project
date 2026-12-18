@@ -289,7 +289,9 @@ void emitFunctionBlock(BitstreamWriter &W, const Function &F,
         V.push_back(GetID(BO->getOperand(1)));
         V.push_back(encodeBinop(BO->getOpcode()));
         if (BO->getType()->isFPOrFPVectorTy())
-          V.push_back(0);
+          V.push_back(encodeFastMathFlags(*BO));
+        else if (uint64_t Flags = encodeIntegerFlags(*BO))
+          V.push_back(Flags);
         W.EmitRecord(bitc::FUNC_CODE_INST_BINOP, V);
       } else if (auto *CI = dyn_cast<CastInst>(&I)) {
         V.push_back(GetID(CI->getOperand(0)));
@@ -362,6 +364,9 @@ void emitFunctionBlock(BitstreamWriter &W, const Function &F,
         V.push_back(GetID(Cmp->getOperand(0)));
         V.push_back(GetID(Cmp->getOperand(1)));
         V.push_back(Cmp->getPredicate());
+        if (isa<FCmpInst>(Cmp))
+          if (uint64_t Flags = encodeFastMathFlags(*Cmp))
+            V.push_back(Flags);
         W.EmitRecord(bitc::FUNC_CODE_INST_CMP2, V);
       } else if (auto *PN = dyn_cast<PHINode>(&I)) {
 

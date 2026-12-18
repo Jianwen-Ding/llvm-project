@@ -38,6 +38,7 @@
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/IntrinsicsAGX.h"
@@ -230,7 +231,7 @@ AGXTargetLowering::AGXTargetLowering(const TargetMachine &TM,
   setTargetDAGCombine({ISD::SHL, ISD::SUB, ISD::FP_TO_SINT, ISD::FP_TO_UINT, ISD::FP_TO_SINT_SAT,
                        ISD::FP_TO_UINT_SAT, ISD::SETCC, ISD::SELECT, ISD::BRCOND, ISD::TRUNCATE, ISD::BUILD_PAIR, ISD::SRL,
                        ISD::ZERO_EXTEND, ISD::FMINIMUMNUM, ISD::SRA,
-                       ISD::SIGN_EXTEND_INREG, ISD::OR, ISD::AND, ISD::MULHU,
+                       ISD::SIGN_EXTEND_INREG, ISD::OR, ISD::AND, ISD::MUL, ISD::MULHU,
                        ISD::MULHS, ISD::ADD, ISD::FREEZE, ISD::SINT_TO_FP,
                        ISD::UINT_TO_FP, ISD::BITCAST});
   // Vectors are not legal types; 4-byte aligned loads and stores of 2 to 4
@@ -1542,6 +1543,30 @@ SDValue AGXTargetLowering::lowerVectorStore(SDValue Op,
                                  S->getMemoryVT(), S->getMemOperand());
 }
 
+/// The register class whose pressure a value of VT adds to, for the
+/// register-pressure aware DAG schedulers (-pre-RA-sched=list-ilp,
+/// list-hybrid): types without a register class of their own (i1, vectors,
+/// untyped register tuples) count in the GPR class of their size. Without one
+/// those schedulers dereferenced a null class.
+std::pair<const TargetRegisterClass *, uint8_t>
+AGXTargetLowering::findRepresentativeClass(const TargetRegisterInfo *TRI,
+                                           MVT VT) const {
+  auto [RC, Cost] = TargetLowering::findRepresentativeClass(TRI, VT);
+  // (register tuples: pairs at least)
+  if (!RC && VT == MVT::Untyped)
+    return {&AGX::GPR64RegClass, 1};
+  if (RC || !(VT.isScalarInteger() || VT.isFloatingPoint() ||
+              VT.isFixedLengthVector()) ||
+      VT.isScalableVector())
+    return {RC, Cost};
+  uint64_t Bits = VT.getSizeInBits().getFixedValue();
+  if (Bits <= 16)
+    return {&AGX::GPR16RegClass, 1};
+  if (Bits <= 32)
+    return {&AGX::GPR32RegClass, 1};
+  return {&AGX::GPR64RegClass, (uint8_t)std::min<uint64_t>(255, (Bits + 63) / 64)};
+}
+
 SDValue AGXTargetLowering::lowerGlobalAddress(SDValue Op,
                                               SelectionDAG &DAG) const {
   SDLoc DL(Op);
@@ -2211,6 +2236,21 @@ static cl::opt<bool> FreezeTruthLogic(
              "into its operands"),
     cl::init(true), cl::Hidden);
 
+static cl::opt<unsigned> FreezeTruthChainLinks(
+    "agx-freeze-truth-chain-links", cl::init(12),
+    cl::desc("with -agx-freeze-truth-logic, most links of a chain of truth "
+             "values that each also use the previous one (select c, (select "
+             "d, true, p), p) under a frozen one pushed into"),
+    cl::Hidden);
+
+static cl::opt<unsigned> FreezeTruthBudget(
+    "agx-freeze-truth-budget", cl::init(1),
+    cl::desc("with -agx-freeze-truth-logic, most freezes pushed per IR "
+             "instruction of a function (then no more): a truth-value DAG "
+             "whose operands are shared can make the generic combine undo "
+             "and redo the pushes forever"),
+    cl::Hidden);
+
 static cl::opt<bool> HalfCompares(
     "agx-half-compares", cl::init(true), cl::Hidden,
     cl::desc("a select between two registers on a comparison of values with "
@@ -2556,6 +2596,11 @@ static SDValue narrowTruncatedOp(SDNode *N,
   return DAG.getNode(Op.getOpcode(), DL, VT, L, R);
 }
 
+static cl::opt<bool> AGXSignMaskMuls(
+    "agx-sign-mask-muls", cl::init(true), cl::Hidden,
+    cl::desc("A 64-bit multiply by a value of all sign bits (0 or -1) as the "
+             "negated and of the factors"));
+
 SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
                                              DAGCombinerInfo &DCI) const {
   switch (N->getOpcode()) {
@@ -2873,7 +2918,11 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     // `select c, true, d` -> `or c, freeze d` leaves a frozen and of two
     // compares, whose known bits (0 or 1) are lost. Each operand is frozen
     // here, without replacing its other uses; the compares then take the
-    // freezes into their own operands.
+    // freezes into their own operands. Not over a long chain of selects that
+    // each fall back to the previous one (select c, (select d, true, p), p),
+    // where one operand also feeds another: each link then gets a frozen
+    // copy beside the original, which the generic combine keeps re-freezing
+    // (nbody with 16 IEEE group live-ins: 0.4 s -> 280 s).
     SDValue V = N->getOperand(0);
     if (!FreezeTruthLogic || V.getValueType() != MVT::i1 || !V.hasOneUse())
       return SDValue();
@@ -2882,6 +2931,44 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
         Opc != ISD::SELECT)
       return SDValue();
     SelectionDAG &DAG = DCI.DAG;
+    // (the number of links of such a chain under V, up to the limit)
+    auto ChainLinks = [](SDValue X) {
+      unsigned N = 0;
+      for (; N <= FreezeTruthChainLinks; ++N) {
+        SDValue Next;
+        for (SDValue Op : X->op_values())
+          for (SDValue Other : X->op_values())
+            if (Other != Op && llvm::is_contained(Other->op_values(), Op))
+              Next = Op;
+        if (!Next || Next.getValueType() != MVT::i1)
+          break;
+        X = Next;
+      }
+      return N;
+    };
+    if (ChainLinks(V) > FreezeTruthChainLinks)
+      return SDValue();
+    // A budget per function: with operands shared across the truth-value DAG
+    // (an or / select web of the NaN and rounding tests of a bf16 mma) a push
+    // leaves frozen copies beside the originals; the generic combine makes
+    // every user take the frozen one, folds the freezes of the leaves away and
+    // rebuilds the nodes, which are pushed into again, forever. Past the
+    // budget the push stops, as with -agx-freeze-truth-logic=0.
+    {
+      struct Budget {
+        const Function *F = nullptr;
+        unsigned Left = 0;
+      };
+      static thread_local Budget B;
+      const Function &F = DAG.getMachineFunction().getFunction();
+      if (B.F != &F) {
+        B.F = &F;
+        B.Left = FreezeTruthBudget * (F.getInstructionCount() + 64);
+      }
+      if (B.Left == 0)
+        return SDValue();
+      --B.Left;
+    }
     SmallVector<SDValue, 3> Ops;
     for (SDValue Op : V->op_values())
       Ops.push_back(DAG.getFreeze(Op));
@@ -3098,6 +3185,25 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     if (!Changed)
       return SDValue();
     return SDValue(DCI.DAG.UpdateNodeOperands(N, Ops), 0);
+  }
+  case ISD::MUL: {
+    // A 64-bit product with a factor that is 0 or -1 (every bit a sign bit:
+    // ashr x, 63, the sign corrections of a signed 64-bit multiply-high made
+    // of an unsigned one, PTX's mul.hi.s64) is the negated and of the
+    // factors: two 64-bit ALU operations instead of a 64 x 64-bit multiply.
+    if (!AGXSignMaskMuls || N->getValueType(0) != MVT::i64)
+      return SDValue();
+    SelectionDAG &DAG = DCI.DAG;
+    for (unsigned K = 0; K < 2; ++K) {
+      SDValue M = N->getOperand(K), X = N->getOperand(1 - K);
+      if (isa<ConstantSDNode>(M) || DAG.ComputeNumSignBits(M) != 64)
+        continue;
+      SDLoc DL(N);
+      return DAG.getNode(ISD::SUB, DL, MVT::i64,
+                         DAG.getConstant(0, DL, MVT::i64),
+                         DAG.getNode(ISD::AND, DL, MVT::i64, M, X));
+    }
+    return SDValue();
   }
   case ISD::MULHU:
   case ISD::MULHS: {
@@ -4289,6 +4395,12 @@ static cl::opt<bool> MaxNumZeroSelect(
     cl::desc("maximumnum(x, +0) as one select on x > 0"), cl::init(true),
     cl::Hidden);
 
+static cl::opt<bool> MinMaxCompareNoZeroFix(
+    "agx-minmax-compare-no-zero-fix",
+    cl::desc("minimumnum / maximumnum read only by compares: no fix for "
+             "zeros of two signs"),
+    cl::init(true), cl::Hidden);
+
 SDValue AGXTargetLowering::lowerFMinMaxNum(SDValue Op,
                                            SelectionDAG &DAG) const {
   SDLoc DL(Op);
@@ -4325,8 +4437,14 @@ SDValue AGXTargetLowering::lowerFMinMaxNum(SDValue Op,
     auto *C = dyn_cast<ConstantFPSDNode>(V);
     return C && !C->isZero();
   };
+  // (nor where only compares read the result, which order zeros of two
+  // signs alike: the DAG's or of x <= c, y <= c as min(x, y) <= c)
+  bool OnlyCompared =
+      MinMaxCompareNoZeroFix && !Op->use_empty() &&
+      all_of(Op->users(),
+             [](const SDNode *U) { return U->getOpcode() == ISD::SETCC; });
   if (!Op->getFlags().hasNoSignedZeros() && !NonZeroConst(A) &&
-      !NonZeroConst(B)) {
+      !NonZeroConst(B) && !OnlyCompared) {
     EVT IntVT = VT.changeTypeToInteger();
     SDValue Bits = DAG.getNode(Max ? ISD::AND : ISD::OR, DL, IntVT,
                                DAG.getBitcast(IntVT, A),
@@ -4842,4 +4960,188 @@ SDValue AGXTargetLowering::lowerFP_TO_INT64(SDValue Op,
                     DAG.getNode(ISD::XOR, DL, MVT::i64, R, S64), S64);
   }
   return R;
+}
+
+static cl::opt<bool> AGXScatteredLoads(
+    "agx-scattered-loads", cl::init(true), cl::Hidden,
+    cl::desc("Mark device loads whose lanes are 32 bytes or more apart "
+             "(AGXInsertWaits counts them twice against its outstanding "
+             "requests)"));
+
+/// The coefficient of the SIMD-group lane in integer V (V = c lane + a value
+/// the same across the SIMD group), or none where V is not of that form as
+/// far as a walk of its operations shows. A heuristic for the wait inserter
+/// only: thread_position_in_threadgroup.x / in_grid.x are taken as lane +
+/// uniform, and their shifts right by 5 or more as uniform.
+static std::optional<int64_t> laneCoef(const Value *V, unsigned Depth,
+                                       SmallPtrSetImpl<const PHINode *> &Phis) {
+  if (isa<Constant>(V) || isa<Argument>(V))
+    return 0;
+  auto *I = dyn_cast<Instruction>(V);
+  if (!I || Depth > 12)
+    return std::nullopt;
+  if (auto *II = dyn_cast<IntrinsicInst>(I)) {
+    switch (II->getIntrinsicID()) {
+    case Intrinsic::agx_thread_position_in_threadgroup_x:
+    case Intrinsic::agx_thread_position_in_grid_x:
+    case Intrinsic::agx_thread_index_in_simdgroup:
+      return 1;
+    case Intrinsic::agx_threadgroup_position_in_grid_x:
+    case Intrinsic::agx_threadgroup_position_in_grid_y:
+    case Intrinsic::agx_threadgroup_position_in_grid_z:
+    case Intrinsic::agx_threads_per_threadgroup_x:
+    case Intrinsic::agx_threads_per_threadgroup_y:
+    case Intrinsic::agx_threads_per_threadgroup_z:
+    case Intrinsic::agx_threadgroups_per_grid_x:
+    case Intrinsic::agx_threadgroups_per_grid_y:
+    case Intrinsic::agx_threadgroups_per_grid_z:
+      return 0;
+    default:
+      return std::nullopt;
+    }
+  }
+  auto Op = [&](unsigned K) { return laneCoef(I->getOperand(K), Depth + 1, Phis); };
+  switch (I->getOpcode()) {
+  case Instruction::ZExt:
+  case Instruction::SExt:
+  case Instruction::Trunc:
+  case Instruction::Freeze:
+  case Instruction::IntToPtr:
+  case Instruction::PtrToInt:
+  case Instruction::AddrSpaceCast:
+  case Instruction::BitCast:
+    return Op(0);
+  case Instruction::Add:
+  case Instruction::Sub: {
+    auto A = Op(0), B = Op(1);
+    if (!A || !B)
+      return std::nullopt;
+    return I->getOpcode() == Instruction::Add ? *A + *B : *A - *B;
+  }
+  case Instruction::Or: {
+    // (a disjoint or is an add)
+    auto A = Op(0), B = Op(1);
+    if (!A || !B || (*A && *B) || !cast<PossiblyDisjointInst>(I)->isDisjoint())
+      return (A && B && !*A && !*B) ? std::optional<int64_t>(0) : std::nullopt;
+    return *A + *B;
+  }
+  case Instruction::Mul:
+  case Instruction::Shl: {
+    auto *C = dyn_cast<ConstantInt>(I->getOperand(1));
+    auto A = Op(0);
+    if (!A)
+      return std::nullopt;
+    if (!*A)
+      return Op(1) == std::optional<int64_t>(0) ? std::optional<int64_t>(0)
+                                                 : std::nullopt;
+    if (!C || C->getValue().getActiveBits() > 20)
+      return std::nullopt;
+    int64_t K = C->getSExtValue();
+    return I->getOpcode() == Instruction::Mul ? *A * K : *A << K;
+  }
+  case Instruction::And: {
+    auto A = Op(0), B = Op(1);
+    if (A && B && !*A && !*B)
+      return 0;
+    // (x & m, m keeping the lane's 5 bits: the lane)
+    auto *C = dyn_cast<ConstantInt>(I->getOperand(1));
+    if (A && *A == 1 && C && (C->getZExtValue() & 31) == 31)
+      return 1;
+    return std::nullopt;
+  }
+  case Instruction::LShr:
+  case Instruction::AShr:
+  case Instruction::UDiv: {
+    auto A = Op(0), B = Op(1);
+    if (A && B && !*A && !*B)
+      return 0;
+    auto *C = dyn_cast<ConstantInt>(I->getOperand(1));
+    if (A && *A == 1 && C &&
+        (I->getOpcode() == Instruction::UDiv ? C->getZExtValue() % 32 == 0 &&
+                                                   C->getZExtValue()
+                                             : C->getZExtValue() >= 5))
+      return 0;
+    return std::nullopt;
+  }
+  case Instruction::PHI: {
+    auto *P = cast<PHINode>(I);
+    if (!Phis.insert(P).second)
+      return std::nullopt;
+    std::optional<int64_t> R;
+    for (const Value *In : P->incoming_values()) {
+      // (a recurrence p + uniform keeps the coefficient)
+      if (auto *BO = dyn_cast<BinaryOperator>(In);
+          BO && (BO->getOpcode() == Instruction::Add ||
+                 BO->getOpcode() == Instruction::Sub) &&
+          (BO->getOperand(0) == P ||
+           (BO->getOpcode() == Instruction::Add && BO->getOperand(1) == P))) {
+        const Value *X = BO->getOperand(0) == P ? BO->getOperand(1)
+                                                : BO->getOperand(0);
+        if (laneCoef(X, Depth + 1, Phis) == std::optional<int64_t>(0))
+          continue;
+        R = std::nullopt;
+        Phis.erase(P);
+        return std::nullopt;
+      }
+      // (a pointer recurrence: gep p, uniform offsets)
+      if (auto *G = dyn_cast<GetElementPtrInst>(In);
+          G && G->getPointerOperand() == P) {
+        bool Uniform = all_of(G->indices(), [&](const Use &U) {
+          return laneCoef(U.get(), Depth + 1, Phis) ==
+                 std::optional<int64_t>(0);
+        });
+        if (Uniform)
+          continue;
+        Phis.erase(P);
+        return std::nullopt;
+      }
+      auto A = laneCoef(In, Depth + 1, Phis);
+      if (!A || (R && *R != *A)) {
+        Phis.erase(P);
+        return std::nullopt;
+      }
+      R = A;
+    }
+    Phis.erase(P);
+    return R;
+  }
+  case Instruction::GetElementPtr: {
+    auto *G = cast<GetElementPtrInst>(I);
+    auto B = Op(0);
+    if (!B)
+      return std::nullopt;
+    int64_t Sum = *B;
+    const DataLayout &DL = I->getDataLayout();
+    for (gep_type_iterator GI = gep_type_begin(G), GE = gep_type_end(G);
+         GI != GE; ++GI) {
+      const Value *Idx = GI.getOperand();
+      if (GI.isStruct())
+        continue;
+      auto A = laneCoef(Idx, Depth + 1, Phis);
+      if (!A)
+        return std::nullopt;
+      Sum += *A * (int64_t)GI.getSequentialElementStride(DL);
+    }
+    return Sum;
+  }
+  default:
+    return std::nullopt;
+  }
+}
+
+MachineMemOperand::Flags
+AGXTargetLowering::getTargetMMOFlags(const Instruction &I) const {
+  auto *LI = dyn_cast<LoadInst>(&I);
+  if (!LI || LI->getPointerAddressSpace() != AGX::DEVICE_ADDRESS)
+    return MachineMemOperand::MONone;
+  MachineMemOperand::Flags F = MachineMemOperand::MONone;
+  if (LI->getMetadata("agx.load.ahead"))
+    F |= AGX::MOAhead;
+  if (!AGXScatteredLoads)
+    return F;
+  SmallPtrSet<const PHINode *, 4> Phis;
+  std::optional<int64_t> C = laneCoef(LI->getPointerOperand(), 0, Phis);
+  if (C && (*C >= 32 || *C <= -32))
+    F |= AGX::MOScattered;
+  return F;
 }

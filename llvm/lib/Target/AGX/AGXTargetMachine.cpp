@@ -31,6 +31,7 @@
 #include "llvm/CodeGen/RegisterPressure.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
+#include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/IRBuilder.h"
@@ -84,6 +85,8 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAGXTarget() {
   initializeAGXAliasVersioningPass(PR);
   initializeAGXWideIndexVersioningPass(PR);
   initializeAGXClusterLoopLoadsPass(PR);
+  initializeAGXPipelineLoopLoadsPass(PR);
+  initializeAGXRerollDoubleLoopsPass(PR);
   initializeAGXAtomicLoadVersioningPass(PR);
   initializeAGXBatchGuardedLoadsPass(PR);
   initializeAGXAlignmentVersioningPass(PR);
@@ -241,12 +244,15 @@ void AGXTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
               createModuleToFunctionPassAdaptor(AGXAliasVersioningPass()));
       });
   // The exps below another loop's maximum marked before the unroller
-  // (L15-E731).
+  // (L15-E731); lane-strided loops' wrap exits as sign tests, which the
+  // unroller can count (L16-E362).
   PB.registerVectorizerStartEPCallback(
       [](FunctionPassManager &FPM, OptimizationLevel Level) {
         if (Level != OptimizationLevel::O0) {
+          FPM.addPass(AGXWrapExitLoopsPass());
           FPM.addPass(AGXMarkExpsBelowMaxPass());
           FPM.addPass(AGXStrideLoopVersioningPass());
+          FPM.addPass(AGXAliasVersioningLoopsPass());
         }
       });
   PB.registerPipelineParsingCallback(
@@ -255,6 +261,14 @@ void AGXTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
         if (Name != "agx-stride-loop-versioning")
           return false;
         FPM.addPass(AGXStrideLoopVersioningPass());
+        return true;
+      });
+  PB.registerPipelineParsingCallback(
+      [](StringRef Name, FunctionPassManager &FPM,
+         ArrayRef<PassBuilder::PipelineElement>) {
+        if (Name != "agx-wrap-exit-loops")
+          return false;
+        FPM.addPass(AGXWrapExitLoopsPass());
         return true;
       });
   PB.registerPipelineParsingCallback(
@@ -403,6 +417,14 @@ static cl::opt<unsigned> AGXSchedLoadsFirstLimit(
     cl::desc("Where agx-sched-original-order-loads-first's order is dropped, "
              "that order again with at most this many device loads ahead of "
              "their first reader (0: off)"));
+
+static cl::opt<unsigned> AGXSchedKeepLoadsAhead(
+    "agx-sched-keep-loads-ahead", cl::init(8), cl::Hidden,
+    cl::desc("A region of at least this many device loads (0: off) whose "
+             "original order issues them all before any reader of one, and "
+             "whose free order moves one behind such a reader, takes the "
+             "original order with its loads first (as agx-sched-original-"
+             "order-loads-first, with its occupancy checks)"));
 
 namespace {
 /// Picks the region's instructions in their order before the first
@@ -672,7 +694,41 @@ public:
               CoreGroups(After))
         Threads = Core = false;
     }
-    if (After <= Before || (!Threads && !Core))
+    // (all the loads ahead of their readers in the original order, not in
+    // the free one: a dot product's next keys behind its SIMD-group
+    // reduction, the loads then waited for one by one, L16-E246)
+    bool KeepAhead = false;
+    if (AGXSchedKeepLoadsAhead && DeviceLoads >= AGXSchedKeepLoadsAhead &&
+        !Threads) {
+      auto Ahead = [&](ArrayRef<MachineInstr *> Order) {
+        SmallSet<Register, 32> Defs;
+        for (MachineInstr *MI : Order)
+          if (isAGXDeviceLoad(*MI))
+            for (const MachineOperand &MO : MI->defs())
+              if (MO.isReg())
+                Defs.insert(MO.getReg());
+        unsigned LastLoad = 0, FirstReader = ~0u;
+        for (unsigned I = 0; I < Order.size(); ++I) {
+          if (isAGXDeviceLoad(*Order[I]))
+            LastLoad = I;
+          else if (FirstReader == ~0u &&
+                   any_of(Order[I]->uses(), [&](const MachineOperand &MO) {
+                     return MO.isReg() && Defs.count(MO.getReg());
+                   }))
+            FirstReader = I;
+        }
+        return LastLoad < FirstReader;
+      };
+      SmallVector<MachineInstr *, 64> Orig(Index.size()), Now;
+      for (auto &[MI, I] : Index)
+        Orig[I] = const_cast<MachineInstr *>(MI);
+      for (MachineInstr &MI : make_range(RegionBegin, RegionEnd))
+        Now.push_back(&MI);
+      KeepAhead = Now.size() == Orig.size() && Ahead(Orig) && !Ahead(Now);
+      LLVM_DEBUG(dbgs() << "agx-occupancy keep loads ahead " << KeepAhead
+                        << "\n");
+    }
+    if (!KeepAhead && (After <= Before || (!Threads && !Core)))
       return;
     // the original order again, through the scheduler's own moves; in a
     // region without barriers or threadgroup accesses its ready device loads
@@ -1195,9 +1251,15 @@ void AGXPassConfig::addIRPasses() {
     // constant: a copy for a value that fits 32 bits scaled, whose products
     // are 32 x 32-bit multiply-adds (L15-E670).
     addPass(createAGXWideIndexVersioningPass());
+    // A front end's unrolled copies of a reduction of double arithmetic:
+    // one copy in an inner loop (the copies are mostly code to fetch).
+    addPass(createAGXRerollDoubleLoopsPass());
     addPass(createAGXVectorAccessesPass(/*BeforeVectorizer=*/true));
     addPass(createLoadStoreVectorizerPass());
     addPass(createAGXVectorAccessesPass(/*BeforeVectorizer=*/false));
+    // A loop of double arithmetic (not unrolled): each trip's device loads
+    // issued the trip before, which its software arithmetic hides.
+    addPass(createAGXPipelineLoopLoadsPass());
   }
   // Vector arithmetic is scalar code (as in instruction selection), which the
   // software floating point lowerings below then see.

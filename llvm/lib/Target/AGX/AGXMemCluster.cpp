@@ -252,7 +252,31 @@ public:
   void apply(ScheduleDAGInstrs *DAG) override;
 };
 
+static cl::opt<bool> AGXAheadLoadsFirst(
+    "agx-sched-ahead-loads-first", cl::init(true), cl::Hidden,
+    cl::desc("A device load issued a loop trip ahead (AGXPipelineLoopLoads) "
+             "stays before the rest of its region"));
+
+static bool isAheadLoad(const MachineInstr &MI) {
+  return any_of(MI.memoperands(), [](const MachineMemOperand *MMO) {
+    return MMO->getFlags() & AGX::MOAhead;
+  });
+}
+
 void AGXMemClusterMutation::apply(ScheduleDAGInstrs *DAG) {
+  // A load of the next trip's value, read only there: the bottom-up
+  // scheduler would put it at the region's end, where the trip's work no
+  // longer hides its latency (L16-E364).
+  if (AGXAheadLoadsFirst && DAG->SUnits.size() <= 4096)
+    for (SUnit &L : DAG->SUnits) {
+      if (!L.getInstr() || !isAheadLoad(*L.getInstr()))
+        continue;
+      for (unsigned I = L.NodeNum + 1, E = DAG->SUnits.size(); I < E; ++I) {
+        SUnit &S = DAG->SUnits[I];
+        if (!isAheadLoad(*S.getInstr()))
+          DAG->addEdge(&S, SDep(&L, SDep::Artificial));
+      }
+    }
   if (AGXMemClusterSize < 2)
     return;
   bool PreRA = static_cast<ScheduleDAGMI *>(DAG)->hasVRegLiveness();

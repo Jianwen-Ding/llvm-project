@@ -403,10 +403,18 @@ void LowerAIR::checkTypes() {
       auto Bad = [&](const Twine &What) {
         error(&F, What + " in " + F.getName() + " (AIR does not have it)");
       };
-      // Only generic pointers (the address-space hint) are cast.
+      // Only generic pointers (the address-space hint) are cast, and device
+      // and constant pointers to each other: both address device memory
+      // (Metal's compiler takes such casts, which ZLUDA's AIR for Metal has
+      // for PTX's cvta of kernel parameters; on AGX they are no-ops).
+      auto IsDeviceMemory = [](unsigned AS) {
+        return AS == air::AS::Device || AS == air::AS::Constant;
+      };
       if (auto *ASC = dyn_cast<AddrSpaceCastInst>(&I);
           ASC && ASC->getSrcAddressSpace() != air::GenericHintAS &&
-          ASC->getDestAddressSpace() != air::GenericHintAS) {
+          ASC->getDestAddressSpace() != air::GenericHintAS &&
+          !(IsDeviceMemory(ASC->getSrcAddressSpace()) &&
+            IsDeviceMemory(ASC->getDestAddressSpace()))) {
         Bad("an address space cast");
         break;
       }

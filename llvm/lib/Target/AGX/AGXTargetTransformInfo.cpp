@@ -695,10 +695,51 @@ static unsigned deviceUnrollFactor(const Loop *L, ScalarEvolution &SE,
   return AGXDeviceUnroll;
 }
 
+static cl::opt<unsigned> AGXDeviceUnrollTileCopy(
+    "agx-device-unroll-tile-copy", cl::init(8), cl::Hidden,
+    cl::desc("Unroll whole a one-block loop of device loads and threadgroup "
+             "stores of at most this many trips (no constant count; 0: off)"));
+
 void AGXTTIImpl::getUnrollingPreferences(
     Loop *L, ScalarEvolution &SE, TargetTransformInfo::UnrollingPreferences &UP,
     OptimizationRemarkEmitter *ORE) const {
   BaseT::getUnrollingPreferences(L, SE, UP, ORE);
+  // A copy of a tile into threadgroup memory strided by the threads, of a
+  // few trips at most but no constant count (for (c = lane; c < 64; c +=
+  // 32)): unrolled whole, its device loads issue together instead of a wait
+  // each trip (the copies past a thread's count stay behind its exit tests).
+  if (AGXDeviceUnrollTileCopy >= 2 && L->getNumBlocks() == 1 &&
+      !SE.getSmallConstantTripCount(L)) {
+    unsigned Max = SE.getSmallConstantMaxTripCount(L);
+    if (Max >= 2 && Max <= AGXDeviceUnrollTileCopy) {
+      bool DeviceLoads = false, TGStores = false, Other = false;
+      for (const Instruction &I : *L->getHeader()) {
+        if (auto *LdI = dyn_cast<LoadInst>(&I)) {
+          if (LdI->isSimple() &&
+              LdI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS)
+            DeviceLoads = true;
+          else
+            Other = true;
+        } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+          if (SI->isSimple() &&
+              SI->getPointerAddressSpace() == AGX::THREADGROUP_ADDRESS)
+            TGStores = true;
+          else
+            Other = true;
+        } else if (isa<CallBase>(I) || I.mayReadOrWriteMemory() ||
+                   I.mayHaveSideEffects()) {
+          Other = true;
+        }
+      }
+      if (DeviceLoads && TGStores && !Other) {
+        UP.UpperBound = true;
+        UP.MaxUpperBound = std::max(UP.MaxUpperBound, Max);
+        UP.FullUnrollMaxCount = Max;
+        UP.Threshold = std::max(UP.Threshold, 600u);
+        return;
+      }
+    }
+  }
   bool ThreadgroupLoads = any_of(L->blocks(), [](const BasicBlock *BB) {
     return any_of(*BB, [](const Instruction &I) {
       auto *LI = dyn_cast<LoadInst>(&I);
