@@ -1,5 +1,5 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-pipeline-loop-loads -agx-loads-trip-ahead-multi-block-min-size=8 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-pipeline-loop-loads < %s | FileCheck %s --check-prefix=OFF
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-pipeline-loop-loads -agx-loads-trip-ahead-multi-block-min-size=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs -agx-loads-trip-ahead-multi-block-min-size=8 < %s -o /dev/null
 
 ; A guarded grid-stride loop of several blocks (an inlined helper's branch)

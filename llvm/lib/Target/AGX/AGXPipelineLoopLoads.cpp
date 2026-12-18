@@ -32,7 +32,9 @@
 // next trip, the bottom-up scheduler would put them at the trip's end.
 // ddot 20.56 -> 17.68 us (L16-E364); loops of plain heavy work were slower
 // with the extra live values (q8_matvec +33%), hence -agx-loads-trip-ahead-
-// min-size off.
+// min-size off. A loop of several blocks whose header loads (an inlined
+// strict mode helper's branches) gets the same from 100 instructions on:
+// softmax_online strict -3.1% (L16-E382).
 //
 //===----------------------------------------------------------------------===//
 
@@ -67,7 +69,7 @@ static cl::opt<unsigned> PipelineLoopLoadsMinSize(
              "arithmetic (0: only double arithmetic)"));
 
 static cl::opt<unsigned> PipelineLoopLoadsMultiMinSize(
-    "agx-loads-trip-ahead-multi-block-min-size", cl::init(0), cl::Hidden,
+    "agx-loads-trip-ahead-multi-block-min-size", cl::init(100), cl::Hidden,
     cl::desc("Also a loop of several blocks and at least this many "
              "instructions whose header loads (0: off)"));
 
