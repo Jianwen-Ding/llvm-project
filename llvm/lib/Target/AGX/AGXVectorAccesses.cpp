@@ -307,8 +307,7 @@ static bool raiseAlignments(BasicBlock &BB) {
 static bool wideLanesAs32(Instruction &I) {
   auto *LI = dyn_cast<LoadInst>(&I);
   auto *SI = dyn_cast<StoreInst>(&I);
-  Type *T = LI ? LI->getType() : SI->getValueOperand()->getType();
-  auto *VT = dyn_cast<FixedVectorType>(T);
+  auto *VT = dyn_cast<FixedVectorType>(getLoadStoreType(&I));
   if (!VT)
     return false;
   Type *E = VT->getElementType();
@@ -322,12 +321,9 @@ static bool wideLanesAs32(Instruction &I) {
   bool BF16 = E->isBFloatTy() && Bits % 32 == 0 && Bits <= 128;
   if (!Wide64 && !BF16)
     return false;
-  if ((LI ? LI->getAlign() : SI->getAlign()) < Align(4) ||
-      (LI ? LI->isVolatile() || !LI->isSimple()
-          : SI->isVolatile() || !SI->isSimple()))
-    return false;
-  unsigned AS = LI ? LI->getPointerAddressSpace() : SI->getPointerAddressSpace();
-  if (AS != AGX::DEVICE_ADDRESS)
+  if (getLoadStoreAlignment(&I) < Align(4) ||
+      !(LI ? LI->isSimple() : SI->isSimple()) ||
+      getLoadStoreAddressSpace(&I) != AGX::DEVICE_ADDRESS)
     return false;
   IRBuilder<> B(&I);
   auto *V4 = FixedVectorType::get(B.getInt32Ty(), Bits / 32);

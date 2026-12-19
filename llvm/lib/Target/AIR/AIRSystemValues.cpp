@@ -229,8 +229,9 @@ static bool airSystemValues(Module &M) {
   // below, or, pre-baked, here.
   for (auto &[F, Key, A] : Params.Added) {
     // (the keys are kSysVals' names)
+    StringRef Role = Key;
     const SysValParam *Info = find_if(
-        kSysVals, [&](const SysValParam &SV) { return SV.Name == Key; });
+        kSysVals, [&](const SysValParam &SV) { return SV.Name == Role; });
     SysValArgs[F].push_back({A->getArgNo(), Info});
     MDNode *K = KernelNode(*F);
     auto *Args = K ? dyn_cast<MDNode>(K->getOperand(2)) : nullptr;

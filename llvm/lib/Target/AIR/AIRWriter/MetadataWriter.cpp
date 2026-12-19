@@ -92,12 +92,7 @@ void MetadataEnumerator::visitNode(const MDNode *N, ValueEnumerator &E) {
     auto *Op = N->getOperand(I).get();
     if (!Op)
       continue;
-    if (auto *S = dyn_cast<MDString>(Op)) {
-      if (!stringMap.count(S)) {
-        stringMap[S] = strings.size();
-        strings.push_back(S->getString());
-      }
-    } else if (auto *VAM = dyn_cast<ValueAsMetadata>(Op)) {
+    if (auto *VAM = dyn_cast<ValueAsMetadata>(Op)) {
       if (!valueMap.count(VAM)) {
         ValEntry VE;
         VE.typeIdx = E.typeIdxForValue(VAM->getValue());
@@ -110,8 +105,8 @@ void MetadataEnumerator::visitNode(const MDNode *N, ValueEnumerator &E) {
         valueMap[VAM] = values.size();
         values.push_back(VE);
       }
-    } else if (auto *Sub = dyn_cast<MDNode>(Op)) {
-      visitNode(Sub, E);
+    } else {
+      visitOperand(Op, E);
     }
   }
   if (!N->isDistinct()) {

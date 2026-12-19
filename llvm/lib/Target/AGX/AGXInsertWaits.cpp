@@ -95,6 +95,12 @@ static bool isBarrier(const MachineInstr &MI) {
          MI.getOpcode() == AGX::MEMORY_BARRIER;
 }
 
+/// Whether every pending result is waited for before \p MI: a barrier, a
+/// call, or the end of a block that passes none on (not \p Carries).
+static bool endsRequests(const MachineInstr &MI, bool Carries) {
+  return isBarrier(MI) || MI.isCall() || (MI.isTerminator() && !Carries);
+}
+
 /// Whether \p MO is an implicit operand that only keeps the rest of a register
 /// live around \p MI's write of part of it: a super-register of one of MI's
 /// explicit definitions.
@@ -127,7 +133,7 @@ firstUses(MachineBasicBlock &MBB, const TargetRegisterInfo &TRI,
     unsigned Use = Instrs.size();
     for (unsigned J = I + 1; J < Instrs.size() && Use == Instrs.size(); ++J) {
       const MachineInstr &UI = *Instrs[J];
-      if (isBarrier(UI) || UI.isCall() || (UI.isTerminator() && !Carries)) {
+      if (endsRequests(UI, Carries)) {
         Use = J;
         break;
       }
@@ -229,7 +235,7 @@ bool AGXInsertWaits::runOnMachineFunction(MachineFunction &MF) {
       return false;
     };
     auto Ends = [&](const MachineInstr &MI) {
-      return isBarrier(MI) || MI.isCall() || (MI.isTerminator() && !Carry);
+      return endsRequests(MI, Carry);
     };
 
     // The predecessors' pending results, needed at their first touch here.

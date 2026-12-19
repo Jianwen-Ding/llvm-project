@@ -135,11 +135,10 @@ bool AGXHoistReloadsPass::runOnBlock(MachineBasicBlock &MBB) {
       Refs.push_back(refsOf(*MI, TRI));
     LiveRegUnits Live(*TRI);
     Live.addLiveOuts(MBB);
-    auto Bits = [&](BitVector &B) { B = Live.getBitVector(); };
-    Bits(LiveBefore[Instrs.size()]);
+    LiveBefore[Instrs.size()] = Live.getBitVector();
     for (unsigned I = Instrs.size(); I-- > 0;) {
       Live.stepBackward(*Instrs[I]);
-      Bits(LiveBefore[I]);
+      LiveBefore[I] = Live.getBitVector();
     }
   };
   if (MBB.size() > AGXHoistReloadsMaxBlock)
@@ -307,23 +306,23 @@ bool AGXHoistReloadsPass::runOnBlock(MachineBasicBlock &MBB) {
     std::rotate(LiveBefore.begin() + At, LiveBefore.begin() + M,
                 LiveBefore.begin() + M + 1);
     LiveBefore[At] = LiveBefore[At + 1];
-    // (each unit of the value live up to its own last read)
-    SmallVector<std::pair<unsigned, unsigned>, 8> LastRead; // unit, position
-    for (unsigned I = M + 1; I <= E && New != D.asMCReg(); ++I)
-      for (const MachineOperand &O : Instrs[I]->operands())
-        if (O.isReg() && O.readsReg() && O.getReg() &&
-            TRI->regsOverlap(O.getReg(), New))
-          for (MCRegUnit U : TRI->regunits(O.getReg().asMCReg())) {
-            auto *It = llvm::find_if(LastRead, [&](auto &P) {
-              return P.first == static_cast<unsigned>(U);
-            });
-            if (It == LastRead.end())
-              LastRead.push_back({static_cast<unsigned>(U), I});
-            else
-              It->second = I;
-          }
     BitVector NewUnits = unitsOf(New, TRI);
     if (New != D.asMCReg()) {
+      // (each unit of the value live up to its own last read)
+      SmallVector<std::pair<unsigned, unsigned>, 8> LastRead; // unit, position
+      for (unsigned I = M + 1; I <= E; ++I)
+        for (const MachineOperand &O : Instrs[I]->operands())
+          if (O.isReg() && O.readsReg() && O.getReg() &&
+              TRI->regsOverlap(O.getReg(), New))
+            for (MCRegUnit U : TRI->regunits(O.getReg().asMCReg())) {
+              auto *It = llvm::find_if(LastRead, [&](auto &P) {
+                return P.first == static_cast<unsigned>(U);
+              });
+              if (It == LastRead.end())
+                LastRead.push_back({static_cast<unsigned>(U), I});
+              else
+                It->second = I;
+            }
       for (unsigned I = M + 1; I <= E; ++I) {
         LiveBefore[I].reset(DUnits);
         Refs[I] = refsOf(*Instrs[I], TRI);
@@ -378,8 +377,7 @@ bool AGXHoistReloadsPass::runOnMachineFunction(MachineFunction &MF) {
   if (const MCPhysReg *CS = MRI->getCalleeSavedRegs())
     for (; *CS; ++CS)
       if (!MRI->isPhysRegModified(*CS))
-        for (MCRegUnit U : TRI->regunits(*CS))
-          CSR.set(static_cast<unsigned>(U));
+        CSR |= unitsOf(*CS, TRI);
   bool Changed = false;
   for (MachineBasicBlock &MBB : MF)
     Changed |= runOnBlock(MBB);

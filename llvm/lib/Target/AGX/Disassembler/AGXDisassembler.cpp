@@ -74,10 +74,21 @@ static DecodeStatus addReg(MCInst &MI, AGX::RegKind Kind, unsigned HalfIndex,
   return MCDisassembler::Success;
 }
 
-static DecodeStatus decodeImm(MCInst &MI, uint64_t Imm, uint64_t,
-                              const MCDisassembler *) {
+static DecodeStatus addImm(MCInst &MI, int64_t Imm) {
   MI.addOperand(MCOperand::createImm(Imm));
   return MCDisassembler::Success;
+}
+
+static DecodeStatus decodeImm(MCInst &MI, uint64_t Imm, uint64_t,
+                              const MCDisassembler *) {
+  return addImm(MI, Imm);
+}
+
+/// The modifier of a general register source's hint field.
+static unsigned hintMods(unsigned Hint) {
+  return Hint == 2   ? AGX::SRC_MOD_CACHE
+         : Hint == 3 ? AGX::SRC_MOD_DISCARD
+                     : 0;
 }
 
 /// Decode an ALU source in the common layout ([5:0] value, [9:6] type,
@@ -89,8 +100,7 @@ static DecodeStatus decodeALUSrc(MCInst &MI, uint64_t M, unsigned ExtraMods,
   unsigned Value = (M & 63) | (((M >> 10) & 3) << 6);
   if (Type == 0) {
     MI.addOperand(MCOperand::createImm(ExtraMods));
-    MI.addOperand(MCOperand::createImm(Value));
-    return MCDisassembler::Success;
+    return addImm(MI, Value);
   }
   if ((Type & 0b1100) == 0b0100) {
     unsigned Idx = Value | ((Type & 1) << 8);
@@ -104,9 +114,7 @@ static DecodeStatus decodeALUSrc(MCInst &MI, uint64_t M, unsigned ExtraMods,
   unsigned Hint = Type & 3;
   if (Hint == 0)
     return MCDisassembler::Fail;
-  unsigned Mods = ExtraMods | (Hint == 2   ? AGX::SRC_MOD_CACHE
-                               : Hint == 3 ? AGX::SRC_MOD_DISCARD
-                                           : 0);
+  unsigned Mods = ExtraMods | hintMods(Hint);
   AGX::RegKind Kind;
   switch (Type >> 2) {
   case 0:
@@ -148,16 +156,21 @@ static DecodeStatus decodeSrc16(MCInst &MI, uint64_t V, uint64_t,
   return decodeALUSrc(MI, V, 0, 16, D, /*Allow32BitUniform=*/true);
 }
 
+static DecodeStatus decodeSrcSXImpl(MCInst &MI, uint64_t V, unsigned MaxSize,
+                                    const MCDisassembler *D) {
+  uint64_t M = (V & 0x3ff) | (((V >> 11) & 3) << 10);
+  return decodeALUSrc(MI, M, (V & (1u << 10)) ? AGX::SRC_MOD_SX : 0, MaxSize,
+                      D);
+}
+
 static DecodeStatus decodeSrcSX(MCInst &MI, uint64_t V, uint64_t,
                                 const MCDisassembler *D) {
-  uint64_t M = (V & 0x3ff) | (((V >> 11) & 3) << 10);
-  return decodeALUSrc(MI, M, (V & (1u << 10)) ? AGX::SRC_MOD_SX : 0, 32, D);
+  return decodeSrcSXImpl(MI, V, 32, D);
 }
 
 static DecodeStatus decodeSrcSX64(MCInst &MI, uint64_t V, uint64_t,
                                   const MCDisassembler *D) {
-  uint64_t M = (V & 0x3ff) | (((V >> 11) & 3) << 10);
-  return decodeALUSrc(MI, M, (V & (1u << 10)) ? AGX::SRC_MOD_SX : 0, 64, D);
+  return decodeSrcSXImpl(MI, V, 64, D);
 }
 
 static DecodeStatus decodeSrcF(MCInst &MI, uint64_t V, uint64_t,
@@ -183,8 +196,7 @@ static DecodeStatus decodeCmpselSrc(MCInst &MI, uint64_t V, uint64_t,
   bool Is32 = Dst.getSizeInBits() >= 32;
   if (Type == 0b100) {
     MI.addOperand(MCOperand::createImm(0));
-    MI.addOperand(MCOperand::createImm(Value));
-    return MCDisassembler::Success;
+    return addImm(MI, Value);
   }
   if ((Type >> 1) == 0b11) {
     MI.addOperand(MCOperand::createImm(0));
@@ -193,10 +205,7 @@ static DecodeStatus decodeCmpselSrc(MCInst &MI, uint64_t V, uint64_t,
   }
   if (Type == 0 || (Type >> 2))
     return MCDisassembler::Fail;
-  unsigned Mods = Type == 2   ? AGX::SRC_MOD_CACHE
-                  : Type == 3 ? AGX::SRC_MOD_DISCARD
-                              : 0;
-  MI.addOperand(MCOperand::createImm(Mods));
+  MI.addOperand(MCOperand::createImm(hintMods(Type)));
   return addReg(MI, Is32 ? AGX::RegKind::GPR32 : AGX::RegKind::GPR16, Value, D);
 }
 
@@ -216,8 +225,7 @@ static DecodeStatus decodeDstImpl(MCInst &MI, uint64_t V, bool Allow64,
   }
   if (addReg(MI, Kind, Value, D) == MCDisassembler::Fail)
     return MCDisassembler::Fail;
-  MI.addOperand(MCOperand::createImm(Cache));
-  return MCDisassembler::Success;
+  return addImm(MI, Cache);
 }
 
 static DecodeStatus decodeDst(MCInst &MI, uint64_t V, uint64_t,
@@ -283,8 +291,7 @@ static DecodeStatus decodeAtomicDst(MCInst &MI, uint64_t V, uint64_t,
 // Device atomic bits 45-46; see AGXAtomicMode.
 static DecodeStatus decodeAtomicMode(MCInst &MI, uint64_t V, uint64_t,
                                      const MCDisassembler *) {
-  MI.addOperand(MCOperand::createImm((V & 1) | (((V >> 1) ^ 1) << 1)));
-  return MCDisassembler::Success;
+  return addImm(MI, (V & 1) | (((V >> 1) ^ 1) << 1));
 }
 
 // Threadgroup atomic result: [7:0] register, [8] 32-bit, [9] present.
@@ -316,15 +323,20 @@ static DecodeStatus decodeMemBase(MCInst &MI, uint64_t V, uint64_t,
                 V & 0xff, D);
 }
 
-static DecodeStatus decodeMemIndex(MCInst &MI, uint64_t V, uint64_t,
-                                   const MCDisassembler *D) {
-  if ((V >> 16) & 1) {
-    MI.addOperand(MCOperand::createImm(int16_t(V & 0xffff)));
-    return MCDisassembler::Success;
-  }
+/// A memory index: [16] immediate, then a signed 16-bit offset or a register
+/// of kind \p Kind.
+static DecodeStatus decodeIndex(MCInst &MI, uint64_t V, AGX::RegKind Kind,
+                                const MCDisassembler *D) {
+  if ((V >> 16) & 1)
+    return addImm(MI, int16_t(V & 0xffff));
   if (V & 0xff00)
     return MCDisassembler::Fail;
-  return addReg(MI, AGX::RegKind::GPR32, V & 0xff, D);
+  return addReg(MI, Kind, V & 0xff, D);
+}
+
+static DecodeStatus decodeMemIndex(MCInst &MI, uint64_t V, uint64_t,
+                                   const MCDisassembler *D) {
+  return decodeIndex(MI, V, AGX::RegKind::GPR32, D);
 }
 
 static DecodeStatus decodeLocalBase(MCInst &MI, uint64_t V, uint64_t,
@@ -336,27 +348,19 @@ static DecodeStatus decodeLocalBase(MCInst &MI, uint64_t V, uint64_t,
   if (Flags == 2) {
     if (Value)
       return MCDisassembler::Fail;
-    MI.addOperand(MCOperand::createImm(0));
-    return MCDisassembler::Success;
+    return addImm(MI, 0);
   }
   return addReg(MI, AGX::RegKind::UGPR16, Value | ((Flags >> 1) << 8), D);
 }
 
 static DecodeStatus decodeLocalIndex(MCInst &MI, uint64_t V, uint64_t,
                                      const MCDisassembler *D) {
-  if ((V >> 16) & 1) {
-    MI.addOperand(MCOperand::createImm(int16_t(V & 0xffff)));
-    return MCDisassembler::Success;
-  }
-  if (V & 0xff00)
-    return MCDisassembler::Fail;
-  return addReg(MI, AGX::RegKind::GPR16, V & 0xff, D);
+  return decodeIndex(MI, V, AGX::RegKind::GPR16, D);
 }
 
 static DecodeStatus decodeBrTarget(MCInst &MI, uint64_t V, uint64_t,
                                    const MCDisassembler *) {
-  MI.addOperand(MCOperand::createImm(SignExtend64<32>(V)));
-  return MCDisassembler::Success;
+  return addImm(MI, SignExtend64<32>(V));
 }
 
 #include "AGXGenDisassemblerTables.inc"

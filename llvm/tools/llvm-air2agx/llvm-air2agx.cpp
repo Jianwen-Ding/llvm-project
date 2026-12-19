@@ -62,6 +62,25 @@
 
 using namespace llvm;
 
+namespace {
+/// The analysis managers of one pass pipeline.
+struct AnalysisManagers {
+  LoopAnalysisManager LAM;
+  FunctionAnalysisManager FAM;
+  CGSCCAnalysisManager CGAM;
+  ModuleAnalysisManager MAM;
+  /// Registers PB's analyses (after any the caller registered itself) and
+  /// the proxies between the managers.
+  void registerWith(PassBuilder &PB) {
+    PB.registerModuleAnalyses(MAM);
+    PB.registerCGSCCAnalyses(CGAM);
+    PB.registerFunctionAnalyses(FAM);
+    PB.registerLoopAnalyses(LAM);
+    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+  }
+};
+} // namespace
+
 static cl::OptionCategory Cat("llvm-air2agx options");
 
 static cl::list<std::string> Inputs(cl::Positional, cl::OneOrMore,
@@ -480,22 +499,15 @@ static void runJob(Job &J) {
       Fail("the AIR target is needed to emulate double precision: " + AIRErr);
       return;
     }
-    LoopAnalysisManager LAM;
-    FunctionAnalysisManager FAM;
-    CGSCCAnalysisManager CGAM;
-    ModuleAnalysisManager MAM;
+    AnalysisManagers AM;
     PassBuilder PB(Ctx, ATM.get());
-    PB.registerModuleAnalyses(MAM);
-    PB.registerCGSCCAnalyses(CGAM);
-    PB.registerFunctionAnalyses(FAM);
-    PB.registerLoopAnalyses(LAM);
-    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+    AM.registerWith(PB);
     ModulePassManager MPM;
     if (auto E = PB.parsePassPipeline(MPM, "air-emulate-f64")) {
       Fail("air-emulate-f64: " + toString(std::move(E)));
       return;
     }
-    MPM.run(*M, MAM);
+    MPM.run(*M, AM.MAM);
   }
   M->setTargetTriple(TT);
   if (!IsAIR)
@@ -517,32 +529,25 @@ static void runJob(Job &J) {
   // then the optimization pipeline.
   auto OptStart = std::chrono::steady_clock::now();
   {
-    LoopAnalysisManager LAM;
-    FunctionAnalysisManager FAM;
-    CGSCCAnalysisManager CGAM;
-    ModuleAnalysisManager MAM;
+    AnalysisManagers AM;
     PipelineTuningOptions PTO;
     // -print-after-all, -print-changed, ... (as in opt): per-pass translation
     // validation (zluda_metal/tests/alive/opt_check.py --per-pass) reads them
     PassInstrumentationCallbacks PIC;
     StandardInstrumentations SI(Ctx, /*DebugLogging=*/false);
-    SI.registerCallbacks(PIC, &MAM);
+    SI.registerCallbacks(PIC, &AM.MAM);
     PassBuilder PB(Ctx, TM.get(), PTO, std::nullopt, &PIC);
     TargetLibraryInfoImpl TLII(TT);
-    FAM.registerPass([&] { return TargetLibraryAnalysis(TLII); });
-    FAM.registerPass([&] { return PB.buildDefaultAAPipeline(); });
-    PB.registerModuleAnalyses(MAM);
-    PB.registerCGSCCAnalyses(CGAM);
-    PB.registerFunctionAnalyses(FAM);
-    PB.registerLoopAnalyses(LAM);
-    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+    AM.FAM.registerPass([&] { return TargetLibraryAnalysis(TLII); });
+    AM.FAM.registerPass([&] { return PB.buildDefaultAAPipeline(); });
+    AM.registerWith(PB);
     OptimizationLevel L = optimizationLevel();
     ModulePassManager MPM = L == OptimizationLevel::O0
                                 ? PB.buildO0DefaultPipeline(L)
                                 : PB.buildPerModuleDefaultPipeline(L);
     if (!NoVerify)
       MPM.addPass(VerifierPass());
-    MPM.run(*M, MAM);
+    MPM.run(*M, AM.MAM);
   }
   J.OptMs = msSince(OptStart);
   if (J.Failed)

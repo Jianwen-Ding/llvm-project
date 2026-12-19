@@ -191,10 +191,8 @@ bool AGXHoistGuardedLoads::runOnLoop(
       continue;
     SmallVector<LoadInst *, 4> Loads;
     for (Instruction &I : *B)
-      if (auto *LI = dyn_cast<LoadInst>(&I))
-        if (LI->isSimple() &&
-            LI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS)
-          Loads.push_back(LI);
+      if (AGX::isSimpleDeviceLoad(I))
+        Loads.push_back(cast<LoadInst>(&I));
     for (LoadInst *LI : Loads) {
       Value *Ptr = LI->getPointerOperand();
       const DataLayout &DL = LI->getDataLayout();

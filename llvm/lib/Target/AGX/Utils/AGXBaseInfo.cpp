@@ -88,18 +88,21 @@ StringRef AGX::getFCondName(unsigned CC) {
   }
 }
 
-std::optional<unsigned> AGX::parseICond(StringRef Name) {
-  for (unsigned CC = 0; CC < 16; ++CC)
-    if (!getICondName(CC).empty() && getICondName(CC) == Name)
-      return CC;
+/// The value below \p Limit that \p GetName names \p Name, if any.
+static std::optional<unsigned> parseByName(StringRef Name, unsigned Limit,
+                                           StringRef (*GetName)(unsigned)) {
+  for (unsigned V = 0; V < Limit; ++V)
+    if (!GetName(V).empty() && GetName(V) == Name)
+      return V;
   return std::nullopt;
 }
 
+std::optional<unsigned> AGX::parseICond(StringRef Name) {
+  return parseByName(Name, 16, getICondName);
+}
+
 std::optional<unsigned> AGX::parseFCond(StringRef Name) {
-  for (unsigned CC = 0; CC < 16; ++CC)
-    if (!getFCondName(CC).empty() && getFCondName(CC) == Name)
-      return CC;
-  return std::nullopt;
+  return parseByName(Name, 16, getFCondName);
 }
 
 StringRef AGX::getMemFormatName(unsigned Fmt) {
@@ -123,10 +126,7 @@ StringRef AGX::getMemFormatName(unsigned Fmt) {
 }
 
 std::optional<unsigned> AGX::parseMemFormat(StringRef Name) {
-  for (unsigned F = 0; F < 16; ++F)
-    if (!getMemFormatName(F).empty() && getMemFormatName(F) == Name)
-      return F;
-  return std::nullopt;
+  return parseByName(Name, 16, getMemFormatName);
 }
 
 StringRef AGX::getAtomicOpName(unsigned Op) {
@@ -137,10 +137,7 @@ StringRef AGX::getAtomicOpName(unsigned Op) {
 }
 
 std::optional<unsigned> AGX::parseAtomicOp(StringRef Name) {
-  for (unsigned Op = 0; Op < 16; ++Op)
-    if (!getAtomicOpName(Op).empty() && getAtomicOpName(Op) == Name)
-      return Op;
-  return std::nullopt;
+  return parseByName(Name, 16, getAtomicOpName);
 }
 
 StringRef AGX::getConvertModeName(unsigned Mode) {
@@ -160,10 +157,7 @@ StringRef AGX::getConvertModeName(unsigned Mode) {
 }
 
 std::optional<unsigned> AGX::parseConvertMode(StringRef Name) {
-  for (unsigned M = 0; M < 64; ++M)
-    if (!getConvertModeName(M).empty() && getConvertModeName(M) == Name)
-      return M;
-  return std::nullopt;
+  return parseByName(Name, 64, getConvertModeName);
 }
 
 StringRef AGX::getRoundModeName(unsigned Mode) {
@@ -300,36 +294,19 @@ AGX::RegInfo AGX::getRegInfo(MCRegister Reg, const MCRegisterInfo &MRI) {
 
 MCRegister AGX::getRegister(RegKind Kind, unsigned HalfIndex,
                             const MCRegisterInfo &MRI) {
-  unsigned ClassID = 0;
+  const KindClass *KC = std::find_if(
+      std::begin(KindClasses), std::end(KindClasses),
+      [&](const KindClass &C) { return C.Kind == Kind; });
+  if (KC == std::end(KindClasses))
+    return MCRegister();
+  // The 16-bit registers are numbered by half, the others by 32-bit register.
   unsigned Index = HalfIndex;
-  switch (Kind) {
-  case RegKind::GPR16:
-    ClassID = AGX::GPR16RegClassID;
-    break;
-  case RegKind::UGPR16:
-    ClassID = AGX::UGPR16RegClassID;
-    break;
-  case RegKind::GPR32:
-  case RegKind::GPR64:
-  case RegKind::GPR96:
-  case RegKind::GPR128:
-  case RegKind::UGPR32:
-  case RegKind::UGPR64:
+  if (Kind != RegKind::GPR16 && Kind != RegKind::UGPR16) {
     if (HalfIndex & 1)
       return MCRegister();
     Index = HalfIndex / 2;
-    ClassID = Kind == RegKind::GPR32    ? AGX::GPR32RegClassID
-              : Kind == RegKind::GPR64  ? AGX::GPR32x2RegClassID
-              : Kind == RegKind::GPR96  ? AGX::GPR96RegClassID
-              : Kind == RegKind::GPR128 ? AGX::GPR128RegClassID
-              : Kind == RegKind::UGPR32 ? AGX::UGPR32RegClassID
-                                        : AGX::UGPR64RegClassID;
-    break;
-  case RegKind::Nest:
-  case RegKind::Invalid:
-    return MCRegister();
   }
-  const MCRegisterClass &RC = MRI.getRegClass(ClassID);
+  const MCRegisterClass &RC = MRI.getRegClass(KC->ClassID);
   if (Index >= RC.getNumRegs())
     return MCRegister();
   MCRegister Reg = RC.getRegister(Index);

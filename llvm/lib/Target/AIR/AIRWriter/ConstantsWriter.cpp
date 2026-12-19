@@ -106,10 +106,9 @@ void emitConstantsBlock(
       for (unsigned I = 0; I < C->getNumOperands(); I++)
         V.push_back(E.moduleConstIdx(cast<Constant>(C->getOperand(I))));
       W.EmitRecord(bitc::CST_CODE_AGGREGATE, V);
-    } else if (C->isNullValue()) {
-      // NULL for aggregate zero, pointer null, vector zero
-      W.EmitRecord(bitc::CST_CODE_NULL, V);
     } else {
+      // NULL for aggregate zero, pointer null, vector zero (and whatever else
+      // is left)
       W.EmitRecord(bitc::CST_CODE_NULL, V);
     }
   }

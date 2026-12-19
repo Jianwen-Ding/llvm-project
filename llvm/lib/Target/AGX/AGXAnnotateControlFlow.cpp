@@ -163,8 +163,7 @@ bool AGXAnnotateControlFlowImpl::isElse(PHINode *Phi) const {
 /// so that the loop entry push is executed once, with the execution mask of
 /// the loop.
 void AGXAnnotateControlFlowImpl::prepareLoops() {
-  SmallVector<Loop *, 8> Loops(LI.getLoopsInPreorder());
-  for (Loop *L : Loops) {
+  for (Loop *L : LI.getLoopsInPreorder()) {
     BasicBlock *Pre = L->getLoopPreheader();
     if (!Pre || !isa<UncondBrInst>(Pre->getTerminator()) ||
         Pre->getSingleSuccessor() != L->getHeader())
@@ -198,7 +197,6 @@ bool AGXAnnotateControlFlowImpl::handleLoop(CondBrInst *Term) {
 
   // The structurizer leaves loops with a single latch that branches to the
   // exit when its condition is true.
-  BasicBlock *Header = Term->getSuccessor(1);
   BasicBlock *Pre = L->getLoopPreheader();
   assert(Pre && "loop preheaders are created by prepareLoops");
   IRBuilder<> PreIRB(Pre->getTerminator());
@@ -207,7 +205,6 @@ bool AGXAnnotateControlFlowImpl::handleLoop(CondBrInst *Term) {
   IRBuilder<> IRB(Term);
   Term->setCondition(
       createCall(IRB, Intrinsic::agx_loop, Term->getCondition()));
-  (void)Header;
   Stack.push_back(Term->getSuccessor(0));
   return true;
 }

@@ -118,6 +118,8 @@ static std::optional<int64_t> stepOf(const MachineInstr &MI, Register P,
                                      const MachineRegisterInfo &MRI) {
   unsigned Opc = MI.getOpcode();
   bool Sub = Opc == AGX::ISUB_I64 || Opc == AGX::ISUB_I64_I32;
+  // (a 32-bit second operand, zero-extended: src1_mods 0)
+  bool Narrow = Opc == AGX::IADD_I64_I32 || Opc == AGX::ISUB_I64_I32;
   if (!(Sub || Opc == AGX::IADD_I64 || Opc == AGX::IADD_I64_I32) ||
       MI.getNumOperands() < 6)
     return std::nullopt;
@@ -132,15 +134,13 @@ static std::optional<int64_t> stepOf(const MachineInstr &MI, Register P,
   int64_t K;
   if (Src.isImm()) {
     K = Src.getImm();
-    if (Opc == AGX::IADD_I64_I32 || Opc == AGX::ISUB_I64_I32)
+    if (Narrow)
       K = int64_t(uint32_t(K));
   } else if (Src.isReg() && Src.getReg().isVirtual() && !Src.getSubReg()) {
     const MachineInstr *Def = MRI.getVRegDef(Src.getReg());
     if (!Def || Def->getOpcode() != AGX::MOV_IMM32 ||
-        !Def->getOperand(1).isImm() ||
-        !(Opc == AGX::IADD_I64_I32 || Opc == AGX::ISUB_I64_I32))
+        !Def->getOperand(1).isImm() || !Narrow)
       return std::nullopt;
-    // (zero-extended: src1_mods 0)
     K = int64_t(uint32_t(Def->getOperand(1).getImm()));
   } else {
     return std::nullopt;

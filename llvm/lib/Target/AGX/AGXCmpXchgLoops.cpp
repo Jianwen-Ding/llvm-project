@@ -132,9 +132,7 @@ matchOp(Value *New, PHINode *Old, BasicBlock *Loop) {
   auto IsOld = [&](Value *V) { return stripBitCasts(V) == Old; };
   if (Outside(N))
     return std::make_pair(AtomicRMWInst::Xchg, N);
-  auto *I = dyn_cast<Instruction>(N);
-  if (!I || I->getParent() != Loop)
-    return std::nullopt;
+  auto *I = cast<Instruction>(N); // (in the loop: not Outside)
   Value *A, *B;
   auto Pick = [&](AtomicRMWInst::BinOp Op, bool Commutes)
       -> std::optional<std::pair<AtomicRMWInst::BinOp, Value *>> {
@@ -266,10 +264,9 @@ static bool convertLoop(BasicBlock &Loop, const TargetLowering &TLI) {
     if (NewF->getType() != RMWTy)
       return false;
   } else if (Op == AtomicRMWInst::Xchg) {
-    if (Operand->getType() != IntTy) {
-      if (!CastInst::isBitCastable(Operand->getType(), IntTy))
-        return false;
-    }
+    if (Operand->getType() != IntTy &&
+        !CastInst::isBitCastable(Operand->getType(), IntTy))
+      return false;
   } else if (Operand->getType() != IntTy) {
     return false;
   }

@@ -155,8 +155,7 @@ bool Machine::prepare(Member &Mb, Function *Original) {
     if (isa<ReturnInst, CallBase>(I))
       Sites.push_back(&I);
   for (Instruction *Site : Sites) {
-    Instruction &I = *Site;
-    if (auto *RI = dyn_cast<ReturnInst>(&I)) {
+    if (auto *RI = dyn_cast<ReturnInst>(Site)) {
       if (Value *V = RI->getReturnValue()) {
         new StoreInst(V, Result(V->getType()), RI->getIterator());
         RI->setOperand(0, PoisonValue::get(V->getType()));
@@ -164,8 +163,8 @@ bool Machine::prepare(Member &Mb, Function *Original) {
       Mb.Returns.push_back(RI);
       continue;
     }
-    auto *CB = dyn_cast<CallBase>(&I);
-    if (!CB || !Index.contains(CB->getCalledFunction()))
+    auto *CB = cast<CallBase>(Site);
+    if (!Index.contains(CB->getCalledFunction()))
       continue;
     auto *CI = dyn_cast<CallInst>(CB);
     if (!CI || CI->isMustTailCall())
@@ -199,9 +198,7 @@ bool Machine::prepare(Member &Mb, Function *Original) {
   // The frame layout.
   for (Instruction &I : instructions(Clone)) {
     auto *AI = dyn_cast<AllocaInst>(&I);
-    if (!AI)
-      continue;
-    if (any_of(Results, [&](auto &R) { return R.second == AI; }))
+    if (!AI || any_of(Results, [&](auto &R) { return R.second == AI; }))
       continue;
     if (!AI->isStaticAlloca() || AI->getAlign().value() > FrameAlign)
       return false;

@@ -241,6 +241,43 @@ static void findRaises(Loop &L, ScalarEvolution &SE,
   findRaisesIn(*L.getHeader(), SE, Raises, Bases);
 }
 
+namespace {
+/// The blocks cloneBehindCheck makes: Check -> PH -> the loop, the clone's
+/// preheader NewPH, and the clone's blocks.
+struct CheckedClone {
+  BasicBlock *Check, *PH, *NewPH;
+  SmallVector<BasicBlock *, 16> NewBlocks;
+};
+} // namespace
+
+/// Clones L (in LCSSA form, its values used after it through its exit
+/// block's phis, which take the clone's too) behind its preheader, Check, which
+/// is left to branch to PH (named with PHSuffix) or to the clone (blocks named
+/// with CloneSuffix, mapped in VMap).
+static CheckedClone cloneBehindCheck(Loop &L, StringRef PHSuffix,
+                                     StringRef CloneSuffix,
+                                     ValueToValueMapTy &VMap, LoopInfo &LI,
+                                     DominatorTree &DT, ScalarEvolution &SE) {
+  formLCSSA(L, DT, &LI, &SE);
+  BasicBlock *Exiting = L.getExitingBlock();
+  BasicBlock *Exit = L.getExitBlock();
+  BasicBlock *Check = L.getLoopPreheader();
+  BasicBlock *PH = SplitBlock(Check, Check->getTerminator(), &DT, &LI,
+                              nullptr, Check->getName() + PHSuffix);
+  CheckedClone C{Check, PH, nullptr, {}};
+  cloneLoopWithPreheader(PH, Check, &L, VMap, CloneSuffix, &LI, &DT,
+                         C.NewBlocks);
+  remapInstructionsInBlocks(C.NewBlocks, VMap);
+  auto *NewExiting = cast<BasicBlock>(VMap[Exiting]);
+  for (PHINode &P : Exit->phis()) {
+    Value *V = P.getIncomingValueForBlock(Exiting);
+    Value *NV = VMap.lookup(V);
+    P.addIncoming(NV ? NV : V, NewExiting);
+  }
+  C.NewPH = cast<BasicBlock>(VMap[PH]);
+  return C;
+}
+
 static void findRaisesIn(BasicBlock &BB, ScalarEvolution &SE,
                          SmallVectorImpl<Raise> &Raises,
                          SetVector<Value *> &Bases) {
@@ -319,28 +356,9 @@ static bool versionLoop(Loop &L, Function &F, LoopInfo &LI, DominatorTree &DT,
         BI && !DT.dominates(BI, L.getLoopPreheader()->getTerminator()))
       return false;
 
-  // Values of the loop used after it go through its exit block's phis.
-  formLCSSA(L, DT, &LI, &SE);
-  BasicBlock *Exiting = L.getExitingBlock();
-  BasicBlock *Exit = L.getExitBlock();
-
-  // Check -> PH -> loop: the check branches to PH or to the clone's
-  // preheader.
-  BasicBlock *Check = L.getLoopPreheader();
-  BasicBlock *PH = SplitBlock(Check, Check->getTerminator(), &DT, &LI,
-                              nullptr, Check->getName() + ".unaligned");
   ValueToValueMapTy VMap;
-  SmallVector<BasicBlock *, 4> NewBlocks;
-  cloneLoopWithPreheader(PH, Check, &L, VMap, ".aligned", &LI, &DT, NewBlocks);
-  remapInstructionsInBlocks(NewBlocks, VMap);
-  auto *NewPH = cast<BasicBlock>(VMap[PH]);
-  auto *NewExiting = cast<BasicBlock>(VMap[Exiting]);
-  for (PHINode &P : Exit->phis()) {
-    Value *V = P.getIncomingValueForBlock(Exiting);
-    Value *NV = VMap.lookup(V);
-    P.addIncoming(NV ? NV : V, NewExiting);
-  }
-
+  auto [Check, PH, NewPH, NewBlocks] =
+      cloneBehindCheck(L, ".unaligned", ".aligned", VMap, LI, DT, SE);
   IRBuilder<> B(Check->getTerminator());
   Value *Cond = nullptr;
   for (Value *Base : Bases) {
@@ -416,23 +434,9 @@ static bool versionGuards(Loop &L, Function &F, LoopInfo &LI,
   }
   if (Guards.size() < GuardVersioningMin)
     return false;
-  formLCSSA(L, DT, &LI, &SE);
-  Exiting = L.getExitingBlock();
-  Exit = L.getExitBlock();
-  BasicBlock *Check = L.getLoopPreheader();
-  BasicBlock *PH = SplitBlock(Check, Check->getTerminator(), &DT, &LI, nullptr,
-                              Check->getName() + ".guarded");
   ValueToValueMapTy VMap;
-  SmallVector<BasicBlock *, 16> NewBlocks;
-  cloneLoopWithPreheader(PH, Check, &L, VMap, ".inside", &LI, &DT, NewBlocks);
-  remapInstructionsInBlocks(NewBlocks, VMap);
-  auto *NewPH = cast<BasicBlock>(VMap[PH]);
-  auto *NewExiting = cast<BasicBlock>(VMap[Exiting]);
-  for (PHINode &P : Exit->phis()) {
-    Value *V = P.getIncomingValueForBlock(Exiting);
-    Value *NV = VMap.lookup(V);
-    P.addIncoming(NV ? NV : V, NewExiting);
-  }
+  auto [Check, PH, NewPH, NewBlocks] =
+      cloneBehindCheck(L, ".guarded", ".inside", VMap, LI, DT, SE);
   IRBuilder<> B(Check->getTerminator());
   Value *All = nullptr;
   for (const Guard &G : Guards) {
@@ -702,23 +706,8 @@ static bool versionTapBases(Loop &L, Function &F, LoopInfo &LI,
       VMap[T.Ptr] = T.Ptr;
     NewHeader = L.getHeader();
   } else {
-    formLCSSA(L, DT, &LI, &SE);
-    Exiting = L.getExitingBlock();
-    Exit = L.getExitBlock();
-    BasicBlock *Check = L.getLoopPreheader();
-    BasicBlock *PH = SplitBlock(Check, Check->getTerminator(), &DT, &LI,
-                                nullptr, Check->getName() + ".taps");
-    SmallVector<BasicBlock *, 16> NewBlocks;
-    cloneLoopWithPreheader(PH, Check, &L, VMap, ".onebase", &LI, &DT,
-                           NewBlocks);
-    remapInstructionsInBlocks(NewBlocks, VMap);
-    auto *NewPH = cast<BasicBlock>(VMap[PH]);
-    auto *NewExiting = cast<BasicBlock>(VMap[Exiting]);
-    for (PHINode &Phi : Exit->phis()) {
-      Value *V = Phi.getIncomingValueForBlock(Exiting);
-      Value *NV = VMap.lookup(V);
-      Phi.addIncoming(NV ? NV : V, NewExiting);
-    }
+    auto [Check, PH, NewPH, NewBlocks] =
+        cloneBehindCheck(L, ".taps", ".onebase", VMap, LI, DT, SE);
     IRBuilder<> B(Check->getTerminator());
     Value *All = Checks(B);
     All = B.CreateICmpEQ(

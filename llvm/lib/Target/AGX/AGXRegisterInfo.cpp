@@ -166,11 +166,20 @@ bool AGXRegisterInfo::getRegAllocationHints(
       P = getSubReg(P, MO.getSubReg());
     return P;
   };
+  // The 32-bit register a 16-bit register is half Idx of, if any.
+  auto Super32 = [&](MCPhysReg H, unsigned &Idx) -> MCPhysReg {
+    for (unsigned I : {unsigned(AGX::lo16), unsigned(AGX::hi16)})
+      if (MCPhysReg Super = getMatchingSuperReg(H, I, &AGX::GPR32RegClass)) {
+        Idx = I;
+        return Super;
+      }
+    return 0;
+  };
   // The other half of a 16-bit register's 32-bit register.
   auto Sibling = [&](MCPhysReg H) -> MCPhysReg {
-    for (unsigned Idx : {unsigned(AGX::lo16), unsigned(AGX::hi16)})
-      if (MCPhysReg Super = getMatchingSuperReg(H, Idx, &AGX::GPR32RegClass))
-        return getSubReg(Super, Idx == AGX::lo16 ? AGX::hi16 : AGX::lo16);
+    unsigned Idx;
+    if (MCPhysReg Super = Super32(H, Idx))
+      return getSubReg(Super, Idx == AGX::lo16 ? AGX::hi16 : AGX::lo16);
     return 0;
   };
   SmallSet<MCPhysReg, 8> Bad;
@@ -211,15 +220,9 @@ bool AGXRegisterInfo::getRegAllocationHints(
           Bad.insert(O);
       } else if (Is32 && S->getSubReg()) {
         // (its half other than the destination's: the register holding D)
-        if (MCPhysReg Super =
-                getMatchingSuperReg(D, AGX::lo16, &AGX::GPR32RegClass)) {
-          if (S->getSubReg() != AGX::lo16)
-            Bad.insert(Super);
-        } else if (MCPhysReg Super = getMatchingSuperReg(
-                       D, AGX::hi16, &AGX::GPR32RegClass)) {
-          if (S->getSubReg() != AGX::hi16)
-            Bad.insert(Super);
-        }
+        unsigned Idx;
+        if (MCPhysReg Super = Super32(D, Idx); Super && S->getSubReg() != Idx)
+          Bad.insert(Super);
       }
     }
   }
@@ -233,12 +236,9 @@ bool AGXRegisterInfo::getRegAllocationHints(
   auto InUse = [&](MCPhysReg R) {
     if (!Matrix)
       return true;
-    MCPhysReg Super = R;
-    if (AGX::GPR16RegClass.contains(R))
-      for (unsigned Idx : {unsigned(AGX::lo16), unsigned(AGX::hi16)})
-        if (MCPhysReg S = getMatchingSuperReg(R, Idx, &AGX::GPR32RegClass))
-          Super = S;
-    return Matrix->isPhysRegUsed(Super);
+    unsigned Idx;
+    MCPhysReg Super = AGX::GPR16RegClass.contains(R) ? Super32(R, Idx) : 0;
+    return Matrix->isPhysRegUsed(Super ? Super : R);
   };
   SmallSetVector<MCPhysReg, 16> Kept;
   for (MCPhysReg H : Hints)

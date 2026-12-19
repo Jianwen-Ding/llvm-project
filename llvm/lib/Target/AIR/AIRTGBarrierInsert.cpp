@@ -27,10 +27,6 @@ using namespace llvm;
 
 // AIR threadgroup address space.
 
-// AIR barrier intrinsic names (new and legacy).
-static constexpr StringLiteral kBarrier("air.wg.barrier");
-static constexpr StringLiteral kBarrierOld("air.threadgroup.barrier");
-
 static bool isTGStore(const Instruction *I) {
   if (auto *SI = dyn_cast<StoreInst>(I))
     return SI->getPointerAddressSpace() == metal::AS::Threadgroup;
@@ -47,7 +43,7 @@ static bool isBarrierCall(const Instruction *I) {
   if (auto *CI = dyn_cast<CallInst>(I))
     if (const Function *F = CI->getCalledFunction()) {
       StringRef N = F->getName();
-      return N == kBarrier || N == kBarrierOld;
+      return N == kAIRBarrier || N == kAIRBarrierOld;
     }
   return false;
 }
@@ -57,11 +53,11 @@ static bool isBarrierCall(const Instruction *I) {
 static CallInst *createBarrier(IRBuilder<> &B, Module &M) {
   LLVMContext &Ctx = M.getContext();
   Type *I32 = Type::getInt32Ty(Ctx);
-  Function *Existing = M.getFunction(kBarrier);
+  Function *Existing = M.getFunction(kAIRBarrier);
   bool WithOrder = Existing && Existing->arg_size() == 3;
   SmallVector<Type *, 3> Params(WithOrder ? 3 : 2, I32);
   FunctionCallee FC = M.getOrInsertFunction(
-      kBarrier, FunctionType::get(Type::getVoidTy(Ctx), Params, false));
+      kAIRBarrier, FunctionType::get(Type::getVoidTy(Ctx), Params, false));
   // mem_threadgroup, (seq_cst,) thread_scope_threadgroup.
   if (WithOrder)
     return B.CreateCall(FC, {ConstantInt::get(I32, 2), ConstantInt::get(I32, 5),

@@ -286,18 +286,17 @@ bool AGX::addSpecialRegisterRanges(Function &F,
     if (B && MaxThreads)
       if (auto T = threadgroupBounds(II->getIntrinsicID(), MaxThreads))
         B = T;
+    // T instead of B where it is the tighter of the two.
+    auto Tighten = [&B](std::optional<std::pair<uint64_t, uint64_t>> T) {
+      if (T && (!B || T->second - T->first < B->second - B->first))
+        B = T;
+    };
     if (B && Shape)
-      if (auto T = shapeBounds(II->getIntrinsicID(), *Shape))
-        if (T->second - T->first < B->second - B->first)
-          B = T;
+      Tighten(shapeBounds(II->getIntrinsicID(), *Shape));
     if (GridRanges)
-      if (auto G = gridBounds(F, II->getIntrinsicID()))
-        if (!B || G->second - G->first < B->second - B->first)
-          B = G;
+      Tighten(gridBounds(F, II->getIntrinsicID()));
     if (AGXUpperBoundRanges >= 2 || (ForAnalysis && AGXUpperBoundRanges))
-      if (auto U = upperBounds(F, II->getIntrinsicID()))
-        if (!B || U->second - U->first < B->second - B->first)
-          B = U;
+      Tighten(upperBounds(F, II->getIntrinsicID()));
     if (!B || II->getRetAttributes().hasAttribute(Attribute::Range))
       continue;
     II->addRetAttr(Attribute::get(
