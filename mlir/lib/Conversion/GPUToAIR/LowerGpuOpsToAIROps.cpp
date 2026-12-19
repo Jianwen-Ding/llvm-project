@@ -1984,6 +1984,12 @@ Value F64Expansion::erf(OpTy op) {
   return res;
 }
 
+/// A fixed 1-D vector of at most 16 f64, which the patterns below unroll.
+static bool isSmallF64Vector(VectorType vt) {
+  return vt.getRank() == 1 && !vt.isScalable() &&
+         vt.getElementType().isF64() && vt.getNumElements() <= 16;
+}
+
 /// vector.reduction of a 1-D vector of f64 as its scalar operations in
 /// order, from the accumulator if any (LLVM's ordered llvm.vector.reduce.*,
 /// which the AIR target's f64 emulation does not take: L15-E827); the
@@ -1993,8 +1999,7 @@ struct UnrollVectorF64Reduction : public OpRewritePattern<vector::ReductionOp> {
   LogicalResult matchAndRewrite(vector::ReductionOp op,
                                 PatternRewriter &rewriter) const override {
     VectorType vt = op.getSourceVectorType();
-    if (vt.getRank() != 1 || vt.isScalable() || !vt.getElementType().isF64() ||
-        vt.getNumElements() > 16)
+    if (!isSmallF64Vector(vt))
       return failure();
     Location loc = op.getLoc();
     auto combine = [&](Value a, Value b) -> Value {
@@ -2045,8 +2050,7 @@ struct UnrollVectorF64Math : public RewritePattern {
         !op->hasTrait<OpTrait::Elementwise>())
       return failure();
     auto vt = dyn_cast<VectorType>(op->getResult(0).getType());
-    if (!vt || vt.getRank() != 1 || vt.isScalable() ||
-        !vt.getElementType().isF64() || vt.getNumElements() > 16)
+    if (!vt || !isSmallF64Vector(vt))
       return failure();
     for (Value o : op->getOperands()) {
       auto ot = dyn_cast<VectorType>(o.getType());
@@ -2720,13 +2724,19 @@ static std::optional<SmallFloat> smallFloat(Type t) {
   return s;
 }
 
+/// The element's \p a as a constant of \p ty: itself, or a vector's splat.
+static TypedAttr splatAttr(Type ty, TypedAttr a) {
+  if (auto vt = dyn_cast<VectorType>(ty))
+    return DenseElementsAttr::get(vt, a);
+  return a;
+}
+
 /// An integer constant of \p ty (a scalar or a vector of it).
 static Value smallFloatConst(ImplicitLocOpBuilder &b, Type ty, uint64_t v) {
   Type et = getElementTypeOrSelf(ty);
-  TypedAttr a = b.getIntegerAttr(et, APInt(et.getIntOrFloatBitWidth(), v));
-  if (auto vt = dyn_cast<VectorType>(ty))
-    a = DenseElementsAttr::get(vt, a);
-  return arith::ConstantOp::create(b, ty, a);
+  return arith::ConstantOp::create(
+      b, ty,
+      splatAttr(ty, b.getIntegerAttr(et, APInt(et.getIntOrFloatBitWidth(), v))));
 }
 
 static Type smallFloatShaped(Type like, Type et) {
@@ -2766,14 +2776,18 @@ static LogicalResult rewriteSmallFloatExtF(arith::ExtFOp op,
     float scale = std::ldexp(1.0f, 15 - bias);
     uint32_t magMask = (1u << (s->w - 1)) - 1;
     SmallVector<std::pair<uint32_t, uint32_t>> specials;
-    bool ok = true;
-    for (uint32_t c = 0; c < (1u << s->w) && ok; ++c) {
+    // the value of the half that code c's fields are the top bits of
+    auto halfValue = [&](uint32_t c) {
       uint32_t mag = c & magMask;
       uint16_t hb = uint16_t(((c >> (s->w - 1)) << 15) | (mag << up));
       APFloat h(APFloat::IEEEhalf(), APInt(16, hb));
       bool lost;
       h.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven, &lost);
-      float hv = llvm::bit_cast<float>(uint32_t(h.bitcastToAPInt().getZExtValue()));
+      return h.convertToFloat();
+    };
+    bool ok = true;
+    for (uint32_t c = 0; c < (1u << s->w) && ok; ++c) {
+      float hv = halfValue(c);
       uint32_t bits = llvm::bit_cast<uint32_t>(hv * scale);
       bool bothNaN = std::isnan(hv) &&
                      (s->table[c] & 0x7fffffffu) > 0x7f800000u;
@@ -2806,10 +2820,9 @@ static LogicalResult rewriteSmallFloatExtF(arith::ExtFOp op,
       if (rt == f16 && bias == 15) {
         r = h;
       } else {
-        TypedAttr sa = rt == f16 ? TypedAttr(b.getF16FloatAttr(scale))
-                                 : TypedAttr(b.getF32FloatAttr(scale));
-        if (auto vt = dyn_cast<VectorType>(rt))
-          sa = DenseElementsAttr::get(vt, sa);
+        TypedAttr sa =
+            splatAttr(rt, rt == f16 ? TypedAttr(b.getF16FloatAttr(scale))
+                                    : TypedAttr(b.getF32FloatAttr(scale)));
         Value hx = rt == f16 ? h : arith::ExtFOp::create(b, f32, h).getResult();
         r = bias == 15 ? hx
                        : arith::MulFOp::create(
@@ -2823,12 +2836,7 @@ static LogicalResult rewriteSmallFloatExtF(arith::ExtFOp op,
         std::optional<float> m;
         bool merge = specials.size() > 1;
         auto formulaOf = [&](uint32_t c) {
-          uint32_t mag = c & magMask;
-          uint16_t hbv = uint16_t(((c >> (s->w - 1)) << 15) | (mag << up));
-          APFloat hh(APFloat::IEEEhalf(), APInt(16, hbv));
-          bool lost;
-          hh.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven, &lost);
-          return std::fabs(hh.convertToFloat() * scale);
+          return std::fabs(halfValue(c) * scale);
         };
         for (auto [c, f] : specials) {
           if ((f & 0x7fffffffu) <= 0x7f800000u)
@@ -2844,17 +2852,13 @@ static LogicalResult rewriteSmallFloatExtF(arith::ExtFOp op,
             merge = false;
         if (merge && !std::isnan(*m)) {
           Type et = getElementTypeOrSelf(rt);
-          auto splat = [&](TypedAttr a) -> TypedAttr {
-            if (auto vt = dyn_cast<VectorType>(rt))
-              return DenseElementsAttr::get(vt, a);
-            return a;
-          };
           Value mc = arith::ConstantOp::create(
-              b, rt, splat(b.getFloatAttr(et, *m)));
+              b, rt, splatAttr(rt, b.getFloatAttr(et, *m)));
           Value nanc = arith::ConstantOp::create(
               b, rt,
-              splat(b.getFloatAttr(
-                  et, APFloat::getQNaN(cast<FloatType>(et).getFloatSemantics()))));
+              splatAttr(rt, b.getFloatAttr(et, APFloat::getQNaN(cast<FloatType>(
+                                                   et)
+                                                   .getFloatSemantics()))));
           r = arith::SelectOp::create(
               b,
               arith::CmpFOp::create(b, arith::CmpFPredicate::OEQ,
@@ -2868,9 +2872,8 @@ static LogicalResult rewriteSmallFloatExtF(arith::ExtFOp op,
         bool lost;
         if (rt == f16)
           v.convert(APFloat::IEEEhalf(), APFloat::rmNearestTiesToEven, &lost);
-        TypedAttr fa = b.getFloatAttr(getElementTypeOrSelf(rt), v);
-        if (auto vt = dyn_cast<VectorType>(rt))
-          fa = DenseElementsAttr::get(vt, fa);
+        TypedAttr fa =
+            splatAttr(rt, b.getFloatAttr(getElementTypeOrSelf(rt), v));
         r = arith::SelectOp::create(
             b,
             arith::CmpIOp::create(b, arith::CmpIPredicate::eq, code,
@@ -2894,10 +2897,8 @@ static LogicalResult rewriteSmallFloatExtF(arith::ExtFOp op,
   Value mm = arith::AndIOp::create(b, mag, c32((1u << s->m) - 1));
   Value normal = arith::AddIOp::create(
       b, arith::ShLIOp::create(b, mag, c32(23 - s->m)), c32(s->k));
-  TypedAttr scaleAttr =
-      b.getF32FloatAttr(std::ldexp(1.0f, s->emin - int(s->m)));
-  if (auto vt = dyn_cast<VectorType>(f32))
-    scaleAttr = DenseElementsAttr::get(vt, scaleAttr);
+  TypedAttr scaleAttr = splatAttr(
+      f32, b.getF32FloatAttr(std::ldexp(1.0f, s->emin - int(s->m))));
   Value denormal = arith::BitcastOp::create(
       b, i32,
       arith::MulFOp::create(b, arith::UIToFPOp::create(b, f32, mm),
@@ -2969,15 +2970,15 @@ static LogicalResult rewriteSmallFloatTruncF(arith::TruncFOp op,
   // and shift of its bits as the codes are the half's top bits (E846)
   unsigned fe = s->w - 1 - s->m;
   int fbias = 1 - s->emin;
+  auto cmp = [&](arith::CmpIPredicate p, Value l, Value r) {
+    return arith::CmpIOp::create(b, p, l, r);
+  };
+  auto sel = [&](Value cnd, Value t, Value f) {
+    return arith::SelectOp::create(b, cnd, t, f);
+  };
+  using P = arith::CmpIPredicate;
   if (smallFloatExtViaHalf && srcEt.isF32() &&
       (fe <= 4 || (fe == 5 && fbias == 15 && s->hasInf))) {
-    auto cmp = [&](arith::CmpIPredicate p, Value l, Value r) {
-      return arith::CmpIOp::create(b, p, l, r);
-    };
-    auto sel = [&](Value cnd, Value t, Value f) {
-      return arith::SelectOp::create(b, cnd, t, f);
-    };
-    using P = arith::CmpIPredicate;
     using FP = arith::CmpFPredicate;
     Type f32t = x.getType();
     Type f16t = smallFloatShaped(f32t, b.getF16Type());
@@ -2986,9 +2987,8 @@ static LogicalResult rewriteSmallFloatTruncF(arith::TruncFOp op,
     unsigned up = 10 - s->m;
     Value xs = x;
     if (fbias != 15) {
-      TypedAttr sa = b.getF32FloatAttr(std::ldexp(1.0f, fbias - 15));
-      if (auto vt = dyn_cast<VectorType>(f32t))
-        sa = DenseElementsAttr::get(vt, sa);
+      TypedAttr sa =
+          splatAttr(f32t, b.getF32FloatAttr(std::ldexp(1.0f, fbias - 15)));
       xs = arith::MulFOp::create(b, x, arith::ConstantOp::create(b, f32t, sa));
     }
     Value h = arith::TruncFOp::create(b, f16t, xs);
@@ -3047,13 +3047,6 @@ static LogicalResult rewriteSmallFloatTruncF(arith::TruncFOp op,
   int64_t tbias = 127 - int64_t(int32_t(s->k) >> 23);
   Type is = smallFloatShaped(x.getType(), b.getIntegerType(S));
   auto cs = [&](uint64_t v) { return smallFloatConst(b, is, v); };
-  auto cmp = [&](arith::CmpIPredicate p, Value l, Value r) {
-    return arith::CmpIOp::create(b, p, l, r);
-  };
-  auto sel = [&](Value cnd, Value t, Value f) {
-    return arith::SelectOp::create(b, cnd, t, f);
-  };
-  using P = arith::CmpIPredicate;
   uint64_t absMask = (S == 64 ? ~0ull : 0xffffffffull) >> 1;
   uint64_t fracMask = (1ull << F) - 1;
   uint64_t infBits = d64 ? 0x7ff0000000000000ull : 0x7f800000ull;
@@ -3171,11 +3164,9 @@ static LogicalResult rewriteNibbleExt(OpTy op, PatternRewriter &rewriter) {
     Type outTy = op.getType();
     unsigned ow = outEt.getIntOrFloatBitWidth();
     Value r = w;
-    if (outEt.isF16())
-      r = w;
-    else if (ow > 16)
+    if (ow > 16)
       r = arith::ExtFOp::create(b, outTy, w);
-    else
+    else if (!outEt.isF16())
       r = arith::TruncFOp::create(
           b, outTy,
           arith::ExtFOp::create(
@@ -3236,6 +3227,19 @@ static bool mmaMemrefMatches(Value memref, int64_t ld) {
   return strides[1] == 1 && strides[0] == ld;
 }
 
+/// The indices of the 8x8 block (bi, bj) of the matrix at [i, j] (when
+/// \p transposed, the source's block at (8 bj, 8 bi), read transposed).
+static std::pair<Value, Value> mmaBlockIndices(OpBuilder &b, Location loc,
+                                               Value i, Value j, int64_t bi,
+                                               int64_t bj, bool transposed) {
+  int64_t di = 8 * (transposed ? bj : bi), dj = 8 * (transposed ? bi : bj);
+  Value ii = arith::AddIOp::create(b, loc, i,
+                                   arith::ConstantIndexOp::create(b, loc, di));
+  Value jj = arith::AddIOp::create(b, loc, j,
+                                   arith::ConstantIndexOp::create(b, loc, dj));
+  return {ii, jj};
+}
+
 struct MmaLoadToAIR : OpConversionPattern<gpu::SubgroupMmaLoadMatrixOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult
@@ -3255,12 +3259,7 @@ struct MmaLoadToAIR : OpConversionPattern<gpu::SubgroupMmaLoadMatrixOp> {
     SmallVector<Value> parts;
     for (int64_t bi = 0; bi < blocks->first; ++bi)
       for (int64_t bj = 0; bj < blocks->second; ++bj) {
-        // (transposed: the block of the source at (8 bj, 8 bi), transposed)
-        int64_t di = 8 * (tr ? bj : bi), dj = 8 * (tr ? bi : bj);
-        Value ii = arith::AddIOp::create(
-            rewriter, loc, i, arith::ConstantIndexOp::create(rewriter, loc, di));
-        Value jj = arith::AddIOp::create(
-            rewriter, loc, j, arith::ConstantIndexOp::create(rewriter, loc, dj));
+        auto [ii, jj] = mmaBlockIndices(rewriter, loc, i, j, bi, bj, tr);
         auto l = air::MatrixLoadOp::create(rewriter, loc, vt, src,
                                            ValueRange{ii, jj});
         if (tr)
@@ -3290,11 +3289,7 @@ struct MmaStoreToAIR : OpConversionPattern<gpu::SubgroupMmaStoreMatrixOp> {
     Value i = adaptor.getIndices()[0].front(), j = adaptor.getIndices()[1].front();
     for (int64_t bi = 0; bi < blocks->first; ++bi)
       for (int64_t bj = 0; bj < blocks->second; ++bj) {
-        int64_t di = 8 * (tr ? bj : bi), dj = 8 * (tr ? bi : bj);
-        Value ii = arith::AddIOp::create(
-            rewriter, loc, i, arith::ConstantIndexOp::create(rewriter, loc, di));
-        Value jj = arith::AddIOp::create(
-            rewriter, loc, j, arith::ConstantIndexOp::create(rewriter, loc, dj));
+        auto [ii, jj] = mmaBlockIndices(rewriter, loc, i, j, bi, bj, tr);
         auto st = air::MatrixStoreOp::create(
             rewriter, loc, parts[bi * blocks->second + bj], dst,
             ValueRange{ii, jj});
@@ -3439,16 +3434,22 @@ struct MmaElementwiseToAIR
 };
 } // namespace
 
+/// Whether \p pred holds for an op in \p root (or \p root itself).
+static bool anyOp(Operation *root, function_ref<bool(Operation *)> pred) {
+  return root
+      ->walk([&](Operation *op) {
+        return pred(op) ? WalkResult::interrupt() : WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
 /// Lowers the module's gpu.subgroup_mma ops to AIR matrices (L15-E852).
 static LogicalResult lowerSubgroupMma(Operation *m) {
-  bool any = false;
-  m->walk([&](Operation *op) {
-    any = isa<gpu::SubgroupMmaLoadMatrixOp, gpu::SubgroupMmaStoreMatrixOp,
-              gpu::SubgroupMmaComputeOp, gpu::SubgroupMmaConstantMatrixOp,
-              gpu::SubgroupMmaElementwiseOp>(op);
-    return any ? WalkResult::interrupt() : WalkResult::advance();
-  });
-  if (!any)
+  if (!anyOp(m, [](Operation *op) {
+        return isa<gpu::SubgroupMmaLoadMatrixOp, gpu::SubgroupMmaStoreMatrixOp,
+                   gpu::SubgroupMmaComputeOp, gpu::SubgroupMmaConstantMatrixOp,
+                   gpu::SubgroupMmaElementwiseOp>(op);
+      }))
     return success();
   MLIRContext *ctx = m->getContext();
   TypeConverter tc;
@@ -3829,48 +3830,57 @@ matrixShape(ConversionPatternRewriter &rewriter, Location loc,
   return {dims, strides, origin};
 }
 
-struct MatrixLoadOpLowering : ConvertOpToLLVMPattern<air::MatrixLoadOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+/// An AIR matrix load or store of the memref's element at the op's indices.
+template <typename OpTy>
+struct MatrixAccessLowering : ConvertOpToLLVMPattern<OpTy> {
+  using ConvertOpToLLVMPattern<OpTy>::ConvertOpToLLVMPattern;
+
+  /// Appends the access's operands (the element's pointer and matrixShape's)
+  /// to \p args and returns the name of AIR's function \p access ("load" or
+  /// "store") of the element type and the pointer's address space.
+  std::string matrixAccess(OpTy op, typename OpTy::Adaptor adaptor,
+                           ConversionPatternRewriter &rewriter,
+                           StringRef access,
+                           SmallVectorImpl<Value> &args) const {
+    Location loc = op->getLoc();
+    MemRefType type = op.getBase().getType();
+    Value ptr = this->getStridedElementPtr(rewriter, loc, type,
+                                           adaptor.getBase(),
+                                           adaptor.getIndices());
+    args.push_back(ptr);
+    llvm::append_range(args, matrixShape(rewriter, loc, adaptor.getBase(),
+                                         op.getTranspose()));
+    std::string elt = typeSuffix(type.getElementType());
+    unsigned as = cast<LLVM::LLVMPointerType>(ptr.getType()).getAddressSpace();
+    return ("air.simdgroup_matrix_8x8_" + access + ".v64" + elt + ".p" +
+            Twine(as) + elt)
+        .str();
+  }
+};
+
+struct MatrixLoadOpLowering : MatrixAccessLowering<air::MatrixLoadOp> {
+  using MatrixAccessLowering::MatrixAccessLowering;
 
   LogicalResult
   matchAndRewrite(air::MatrixLoadOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Location loc = op->getLoc();
-    MemRefType type = op.getBase().getType();
-    Value ptr = getStridedElementPtr(rewriter, loc, type, adaptor.getBase(),
-                                     adaptor.getIndices());
-    SmallVector<Value, 3> shape =
-        matrixShape(rewriter, loc, adaptor.getBase(), op.getTranspose());
-    std::string elt = typeSuffix(type.getElementType());
-    unsigned as = cast<LLVM::LLVMPointerType>(ptr.getType()).getAddressSpace();
-    std::string name = "air.simdgroup_matrix_8x8_load.v64" + elt + ".p" +
-                       std::to_string(as) + elt;
-    rewriter.replaceOp(op, callAIR(rewriter, op, name, op.getType(),
-                                   {ptr, shape[0], shape[1], shape[2]},
+    SmallVector<Value, 4> args;
+    std::string name = matrixAccess(op, adaptor, rewriter, "load", args);
+    rewriter.replaceOp(op, callAIR(rewriter, op, name, op.getType(), args,
                                    AIREffects::ConvergentRead));
     return success();
   }
 };
 
-struct MatrixStoreOpLowering : ConvertOpToLLVMPattern<air::MatrixStoreOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+struct MatrixStoreOpLowering : MatrixAccessLowering<air::MatrixStoreOp> {
+  using MatrixAccessLowering::MatrixAccessLowering;
 
   LogicalResult
   matchAndRewrite(air::MatrixStoreOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Location loc = op->getLoc();
-    MemRefType type = op.getBase().getType();
-    Value ptr = getStridedElementPtr(rewriter, loc, type, adaptor.getBase(),
-                                     adaptor.getIndices());
-    SmallVector<Value, 3> shape =
-        matrixShape(rewriter, loc, adaptor.getBase(), op.getTranspose());
-    std::string elt = typeSuffix(type.getElementType());
-    unsigned as = cast<LLVM::LLVMPointerType>(ptr.getType()).getAddressSpace();
-    std::string name = "air.simdgroup_matrix_8x8_store.v64" + elt + ".p" +
-                       std::to_string(as) + elt;
-    callAIR(rewriter, op, name, nullptr,
-            {adaptor.getValue(), ptr, shape[0], shape[1], shape[2]},
-            AIREffects::ConvergentWrite);
+    SmallVector<Value, 5> args{adaptor.getValue()};
+    std::string name = matrixAccess(op, adaptor, rewriter, "store", args);
+    callAIR(rewriter, op, name, nullptr, args, AIREffects::ConvergentWrite);
     rewriter.eraseOp(op);
     return success();
   }
@@ -4322,7 +4332,7 @@ static bool narrowBinarySearch(scf::WhileOp w, IRRewriter &rewriter) {
   auto yield = cast<scf::YieldOp>(after.getTerminator());
   // the yielded values: lo, hi, mid, mid + 1, or selects of them
   std::function<bool(Value, unsigned)> bounded = [&](Value v, unsigned d) {
-    if (v == lo || v == hi || v == mid || (midInc && v == midInc))
+    if (v == lo || v == hi || v == mid || v == midInc)
       return true;
     auto sel = v.getDefiningOp<arith::SelectOp>();
     return sel && d < 4 && sel->getBlock() == &after &&
@@ -4357,7 +4367,7 @@ static bool narrowBinarySearch(scf::WhileOp w, IRRewriter &rewriter) {
       map.map(midInc, arith::IndexCastUIOp::create(b, l, idx, midInc32));
     for (Operation &op : after.without_terminator()) {
       if (&op == sum.getOperation() || &op == half.getOperation() ||
-          (midInc && op.getNumResults() == 1 && op.getResult(0) == midInc))
+          (op.getNumResults() == 1 && op.getResult(0) == midInc))
         continue;
       b.clone(op, map);
     }
@@ -4368,7 +4378,7 @@ static bool narrowBinarySearch(scf::WhileOp w, IRRewriter &rewriter) {
         return hi32;
       if (v == mid)
         return mid32;
-      if (midInc && v == midInc)
+      if (v == midInc)
         return midInc32;
       auto sel = v.getDefiningOp<arith::SelectOp>();
       return arith::SelectOp::create(b, l, map.lookup(sel.getCondition()),
@@ -4429,6 +4439,35 @@ static bool indexesEveryIteration(scf::ForOp loop) {
   return false;
 }
 
+/// The scf.for loops of \p m over index, compared signed.
+static SmallVector<scf::ForOp> signedIndexLoops(gpu::GPUModuleOp m) {
+  SmallVector<scf::ForOp> loops;
+  m.walk([&](scf::ForOp loop) {
+    if (loop.getInductionVar().getType().isIndex() && !loop.getUnsignedCmp())
+      loops.push_back(loop);
+  });
+  return loops;
+}
+
+/// Empties the body of \p newLoop, just created, and puts \p rewriter at its
+/// start, where the loop it replaces computes its induction variable.
+static void openLoopBody(IRRewriter &rewriter, scf::ForOp newLoop) {
+  Block *body = newLoop.getBody();
+  if (!body->empty())
+    rewriter.eraseOp(body->getTerminator());
+  rewriter.setInsertionPointToStart(body);
+}
+
+/// Replaces \p loop by \p newLoop, which takes its body with \p iv for its
+/// induction variable.
+static void replaceLoop(IRRewriter &rewriter, scf::ForOp loop,
+                        scf::ForOp newLoop, Value iv) {
+  SmallVector<Value> args{iv};
+  llvm::append_range(args, newLoop.getRegionIterArgs());
+  rewriter.mergeBlocks(loop.getBody(), newLoop.getBody(), args);
+  rewriter.replaceOp(loop, newLoop.getResults());
+}
+
 /// An scf.for over index by 1 from lb to ub, both i32 values cast to index by
 /// signed casts (or both by unsigned ones), at least one not a constant, is
 /// the loop over i32 from lb to ub (compared signed, or unsigned), its iv the
@@ -4461,10 +4500,7 @@ static bool narrowI32BoundsLoop(scf::ForOp loop, IRRewriter &rewriter) {
                                       loop.getInitArgs(),
                                       /*bodyBuilder=*/nullptr,
                                       /*unsignedCmp=*/!isSigned);
-    Block *body = newLoop.getBody();
-    if (!body->empty())
-      rewriter.eraseOp(body->getTerminator());
-    rewriter.setInsertionPointToStart(body);
+    openLoopBody(rewriter, newLoop);
     Value iv = newLoop.getInductionVar();
     Type index = rewriter.getIndexType();
     APInt lbValue;
@@ -4478,10 +4514,7 @@ static bool narrowI32BoundsLoop(scf::ForOp loop, IRRewriter &rewriter) {
                        .getResult()
                  : arith::IndexCastUIOp::create(rewriter, loc, index, iv)
                        .getResult();
-    SmallVector<Value> args{wide};
-    llvm::append_range(args, newLoop.getRegionIterArgs());
-    rewriter.mergeBlocks(loop.getBody(), body, args);
-    rewriter.replaceOp(loop, newLoop.getResults());
+    replaceLoop(rewriter, loop, newLoop, wide);
     return true;
   }
   return false;
@@ -4672,13 +4705,8 @@ static void speculateGuardedLoads(gpu::GPUModuleOp m) {
 /// %c1024 step %c32`, runs 32 times for every lane), which the AGX unroller
 /// needs (L15-E511).
 static void constantTripLoops(gpu::GPUModuleOp m) {
-  SmallVector<scf::ForOp> loops;
-  m.walk([&](scf::ForOp loop) {
-    if (loop.getInductionVar().getType().isIndex() && !loop.getUnsignedCmp())
-      loops.push_back(loop);
-  });
   IRRewriter rewriter(m.getContext());
-  for (scf::ForOp loop : loops) {
+  for (scf::ForOp loop : signedIndexLoops(m)) {
     std::optional<int64_t> ub = getConstantIntValue(loop.getUpperBound());
     std::optional<int64_t> step = getConstantIntValue(loop.getStep());
     if (!ub || !step || *step <= 0 || *ub <= 0 || *ub > (int64_t(1) << 31) ||
@@ -4704,10 +4732,7 @@ static void constantTripLoops(gpu::GPUModuleOp m) {
     Value one = arith::ConstantIndexOp::create(rewriter, loc, 1);
     auto newLoop = scf::ForOp::create(rewriter, loc, zero, count, one,
                                       loop.getInitArgs());
-    Block *body = newLoop.getBody();
-    if (!body->empty())
-      rewriter.eraseOp(body->getTerminator());
-    rewriter.setInsertionPointToStart(body);
+    openLoopBody(rewriter, newLoop);
     // (lb + k step <= hi + (T - 1) step < ub: no wrap)
     auto flags = arith::IntegerOverflowFlags::nuw |
                  arith::IntegerOverflowFlags::nsw;
@@ -4716,10 +4741,7 @@ static void constantTripLoops(gpu::GPUModuleOp m) {
                                          loop.getStep(), flags);
     Value iv = arith::AddIOp::create(rewriter, loc, loop.getLowerBound(),
                                      offset, flags);
-    SmallVector<Value> args{iv};
-    llvm::append_range(args, newLoop.getRegionIterArgs());
-    rewriter.mergeBlocks(loop.getBody(), body, args);
-    rewriter.replaceOp(loop, newLoop.getResults());
+    replaceLoop(rewriter, loop, newLoop, iv);
   }
 }
 
@@ -4739,13 +4761,8 @@ static void narrowLoops(gpu::GPUModuleOp m) {
     for (scf::WhileOp w : whiles)
       narrowBinarySearch(w, rewriter);
   }
-  SmallVector<scf::ForOp> loops;
-  m.walk([&](scf::ForOp loop) {
-    if (loop.getInductionVar().getType().isIndex() && !loop.getUnsignedCmp())
-      loops.push_back(loop);
-  });
   IRRewriter rewriter(m.getContext());
-  for (scf::ForOp loop : loops) {
+  for (scf::ForOp loop : signedIndexLoops(m)) {
     if (narrowI32BoundsLoop(loop, rewriter))
       continue;
     std::optional<uint64_t> bound = loopOffsetBound(loop);
@@ -4773,19 +4790,13 @@ static void narrowLoops(gpu::GPUModuleOp m) {
         rewriter, loc, arith::ConstantIntOp::create(rewriter, loc, i32, 0),
         narrow(extent), narrow(step), loop.getInitArgs(),
         /*bodyBuilder=*/nullptr, /*unsignedCmp=*/true);
-    Block *body = newLoop.getBody();
-    if (!body->empty())
-      rewriter.eraseOp(body->getTerminator());
-    rewriter.setInsertionPointToStart(body);
+    openLoopBody(rewriter, newLoop);
     Value iv = arith::IndexCastUIOp::create(rewriter, loc,
                                             rewriter.getIndexType(),
                                             newLoop.getInductionVar());
     if (!matchPattern(lb, m_Zero()))
       iv = arith::AddIOp::create(rewriter, loc, lb, iv);
-    SmallVector<Value> args{iv};
-    llvm::append_range(args, newLoop.getRegionIterArgs());
-    rewriter.mergeBlocks(loop.getBody(), body, args);
-    rewriter.replaceOp(loop, newLoop.getResults());
+    replaceLoop(rewriter, loop, newLoop, iv);
   }
 }
 
@@ -4805,16 +4816,6 @@ static bool mayRepeat(Operation *op) {
   return true;
 }
 
-/// A uniform gpu.all_reduce of an f16, f32 or i32 by an operation AIR's
-/// SIMD-group reductions have, in a kernel whose known threadgroup size is a
-/// multiple of 32 (whole SIMD-groups), is the SIMD-group reduction, the
-/// partial of each SIMD-group in a threadgroup buffer, a barrier, and each
-/// SIMD-group's reduction of the partials (lane l reads partial l; the lanes
-/// past the SIMD-group count read partial 0, or the identity of an addition,
-/// multiplication or xor): the result in every thread, without the generic
-/// lowering's partial-SIMD-group shuffles and its second round through
-/// threadgroup memory. Where the reduction may run again, a barrier after it
-/// keeps the next round's partials from overwriting ones not yet read.
 namespace {
 /// A gpu.all_reduce lowerAllReducesToSimdgroups takes, with the identity its
 /// out-of-range lanes read (none for min, max, and, or).
@@ -4991,6 +4992,16 @@ static void lowerAllReducesToSimdgroups(gpu::GPUModuleOp m) {
   }
 }
 
+/// A gpu.subgroup_reduce of \p value by \p kind over the lanes \p like
+/// reduces (its uniformity and clusters).
+static Value subgroupReduceLike(OpBuilder &b, Location loc, Value value,
+                                gpu::AllReduceOperation kind,
+                                gpu::SubgroupReduceOp like) {
+  return gpu::SubgroupReduceOp::create(b, loc, value, kind, like.getUniform(),
+                                       like.getClusterSize(),
+                                       like.getClusterStride());
+}
+
 struct LowerGpuOpsToAIROpsPass final
     : public impl::ConvertGpuOpsToAIROpsBase<LowerGpuOpsToAIROpsPass> {
   using Base::Base;
@@ -5145,9 +5156,7 @@ struct LowerGpuOpsToAIROpsPass final
         OpBuilder b(op);
         Location loc = op.getLoc();
         Type type = op.getType();
-        TypedAttr oneAttr = b.getF32FloatAttr(1.0f);
-        if (auto vt = dyn_cast<VectorType>(type))
-          oneAttr = DenseElementsAttr::get(vt, b.getF32FloatAttr(1.0f));
+        TypedAttr oneAttr = splatAttr(type, b.getF32FloatAttr(1.0f));
         Value one = arith::ConstantOp::create(b, loc, type, oneAttr);
         Value p = op.getLhs(), q = op.getRhs();
         Value y0 = arith::DivFOp::create(b, loc, one, q,
@@ -5177,15 +5186,10 @@ struct LowerGpuOpsToAIROpsPass final
                           complex::PowiOp, complex::RsqrtOp, complex::SignOp,
                           complex::SinOp, complex::SqrtOp, complex::TanhOp,
                           complex::TanOp, complex::ConjOp, complex::AngleOp>();
-      bool any = false;
-      m.walk([&](Operation *op) {
-        if (op->getDialect() &&
-            isa<complex::ComplexDialect>(op->getDialect()) &&
-            target.isIllegal(op))
-          any = true;
-        return any ? WalkResult::interrupt() : WalkResult::advance();
-      });
-      if (any) {
+      if (anyOp(m, [&](Operation *op) {
+            return isa_and_nonnull<complex::ComplexDialect>(op->getDialect()) &&
+                   target.isIllegal(op);
+          })) {
         RewritePatternSet patterns(ctx);
         populateComplexToStandardConversionPatterns(patterns);
         if (failed(applyPartialConversion(m, target, std::move(patterns))))
@@ -5198,19 +5202,16 @@ struct LowerGpuOpsToAIROpsPass final
     // patterns below do not do (L15-E828); only where the module has such a
     // vector or op, so that 1-D kernels are as they were.
     {
-      bool nd = false;
-      m.walk([&](Operation *op) {
-        if (isa<vector::ContractionOp, vector::TransposeOp,
-                vector::MultiDimReductionOp, vector::OuterProductOp,
-                vector::ShapeCastOp, vector::ConstantMaskOp,
-                vector::TransferReadOp, vector::TransferWriteOp>(op))
-          nd = true;
-        for (Type t : op->getResultTypes())
-          if (auto vt = dyn_cast<VectorType>(t); vt && vt.getRank() > 1)
-            nd = true;
-        return nd ? WalkResult::interrupt() : WalkResult::advance();
-      });
-      if (nd) {
+      if (anyOp(m, [](Operation *op) {
+            return isa<vector::ContractionOp, vector::TransposeOp,
+                       vector::MultiDimReductionOp, vector::OuterProductOp,
+                       vector::ShapeCastOp, vector::ConstantMaskOp,
+                       vector::TransferReadOp, vector::TransferWriteOp>(op) ||
+                   llvm::any_of(op->getResultTypes(), [](Type t) {
+                     auto vt = dyn_cast<VectorType>(t);
+                     return vt && vt.getRank() > 1;
+                   });
+          })) {
         RewritePatternSet patterns(ctx);
         vector::populateVectorToVectorCanonicalizationPatterns(patterns);
         vector::populateVectorBroadcastLoweringPatterns(patterns);
@@ -5263,19 +5264,15 @@ struct LowerGpuOpsToAIROpsPass final
       auto isSmall = [&](Type t) {
         return llvm::is_contained(small, getElementTypeOrSelf(t));
       };
-      bool any = false;
-      m.walk([&](Operation *op) {
-        if (isa<arith::ExtFOp, arith::TruncFOp, arith::BitcastOp,
-                arith::ConstantOp, arith::SelectOp, arith::ScalingExtFOp,
-                arith::ScalingTruncFOp>(op) ||
-            !isa_and_nonnull<arith::ArithDialect, math::MathDialect>(
-                op->getDialect()))
-          return WalkResult::advance();
-        any = llvm::any_of(op->getOperandTypes(), isSmall) ||
-              llvm::any_of(op->getResultTypes(), isSmall);
-        return any ? WalkResult::interrupt() : WalkResult::advance();
-      });
-      if (any) {
+      if (anyOp(m, [&](Operation *op) {
+            return !isa<arith::ExtFOp, arith::TruncFOp, arith::BitcastOp,
+                        arith::ConstantOp, arith::SelectOp,
+                        arith::ScalingExtFOp, arith::ScalingTruncFOp>(op) &&
+                   isa_and_nonnull<arith::ArithDialect, math::MathDialect>(
+                       op->getDialect()) &&
+                   (llvm::any_of(op->getOperandTypes(), isSmall) ||
+                    llvm::any_of(op->getResultTypes(), isSmall));
+          })) {
         TypeConverter emulated;
         arith::populateEmulateUnsupportedFloatsConversions(
             emulated, small, Float32Type::get(ctx));
@@ -5310,16 +5307,13 @@ struct LowerGpuOpsToAIROpsPass final
     // shifts of the bytes, no i4 vector (which the backend scalarized into a
     // byte load an element)
     {
-      bool narrow = false;
-      m.walk([&](Operation *op) {
-        for (Type t : op->getResultTypes())
-          if (auto vt = dyn_cast<VectorType>(t);
-              vt && vt.getElementType().isInteger() &&
-              vt.getElementType().getIntOrFloatBitWidth() < 8)
-            narrow = true;
-        return narrow ? WalkResult::interrupt() : WalkResult::advance();
-      });
-      if (narrow && subByteRewrites) {
+      if (subByteRewrites && anyOp(m, [](Operation *op) {
+            return llvm::any_of(op->getResultTypes(), [](Type t) {
+              auto vt = dyn_cast<VectorType>(t);
+              return vt && vt.getElementType().isInteger() &&
+                     vt.getElementType().getIntOrFloatBitWidth() < 8;
+            });
+          })) {
         RewritePatternSet patterns(ctx);
         patterns.add(rewriteNibbleExt<arith::ExtSIOp>, /*benefit=*/4);
         patterns.add(rewriteNibbleExt<arith::ExtUIOp>, /*benefit=*/4);
@@ -5338,14 +5332,11 @@ struct LowerGpuOpsToAIROpsPass final
     // max, loads, stores, loops) to arith, memref and scf, as lower-affine
     // would.
     {
-      bool views = false;
-      m.walk([&](Operation *op) {
-        views = isa<memref::SubViewOp, memref::ExpandShapeOp,
-                    memref::CollapseShapeOp>(op) ||
-                isa_and_nonnull<affine::AffineDialect>(op->getDialect());
-        return views ? WalkResult::interrupt() : WalkResult::advance();
-      });
-      if (views) {
+      if (anyOp(m, [](Operation *op) {
+            return isa<memref::SubViewOp, memref::ExpandShapeOp,
+                       memref::CollapseShapeOp>(op) ||
+                   isa_and_nonnull<affine::AffineDialect>(op->getDialect());
+          })) {
         RewritePatternSet patterns(ctx);
         memref::populateExpandStridedMetadataPatterns(patterns);
         memref::populateResolveExtractStridedMetadataPatterns(patterns);
@@ -5443,9 +5434,7 @@ struct LowerGpuOpsToAIROpsPass final
           SmallVector<Value> elems;
           for (int64_t k = 0, n = vt.getNumElements(); k < n; ++k) {
             Value e = vector::ExtractOp::create(b, loc, op.getValue(), k);
-            elems.push_back(gpu::SubgroupReduceOp::create(
-                b, loc, e, op.getOp(), op.getUniform(), op.getClusterSize(),
-                op.getClusterStride()));
+            elems.push_back(subgroupReduceLike(b, loc, e, op.getOp(), op));
           }
           op.replaceAllUsesWith(
               vector::FromElementsOp::create(b, loc, vt, elems).getResult());
@@ -5468,11 +5457,9 @@ struct LowerGpuOpsToAIROpsPass final
           Value wide = arith::ExtFOp::create(rewriter, loc,
                                              rewriter.getF32Type(),
                                              op.getValue());
-          auto reduced = gpu::SubgroupReduceOp::create(
-              rewriter, loc, wide, op.getOp(), op.getUniform(),
-              op.getClusterSize(), op.getClusterStride());
-          rewriter.replaceOpWithNewOp<arith::TruncFOp>(op, op.getType(),
-                                                       reduced.getResult());
+          rewriter.replaceOpWithNewOp<arith::TruncFOp>(
+              op, op.getType(),
+              subgroupReduceLike(rewriter, loc, wide, op.getOp(), op));
           continue;
         }
         Type i32 = rewriter.getI32Type();
@@ -5482,11 +5469,9 @@ struct LowerGpuOpsToAIROpsPass final
             isSigned
                 ? Value(arith::ExtSIOp::create(rewriter, loc, i32, op.getValue()))
                 : Value(arith::ExtUIOp::create(rewriter, loc, i32, op.getValue()));
-        auto reduced = gpu::SubgroupReduceOp::create(
-            rewriter, loc, wide, op.getOp(), op.getUniform(),
-            op.getClusterSize(), op.getClusterStride());
-        rewriter.replaceOpWithNewOp<arith::TruncIOp>(op, op.getType(),
-                                                     reduced.getResult());
+        rewriter.replaceOpWithNewOp<arith::TruncIOp>(
+            op, op.getType(),
+            subgroupReduceLike(rewriter, loc, wide, op.getOp(), op));
       }
       // i64 minimum / maximum (signed or not) as two AIR reductions of i32:
       // the high words' (in the operation's signedness), then the low
@@ -5514,11 +5499,8 @@ struct LowerGpuOpsToAIROpsPass final
         rewriter.setInsertionPoint(op);
         Location loc = op.getLoc();
         Type i32 = rewriter.getI32Type(), i64 = rewriter.getI64Type();
-        auto reduce32 = [&](Value x, gpu::AllReduceOperation kind) -> Value {
-          return gpu::SubgroupReduceOp::create(rewriter, loc, x, kind,
-                                               op.getUniform(),
-                                               op.getClusterSize(),
-                                               op.getClusterStride());
+        auto reduce32 = [&](Value x, gpu::AllReduceOperation kind) {
+          return subgroupReduceLike(rewriter, loc, x, kind, op);
         };
         auto c64 = [&](int64_t c) -> Value {
           return arith::ConstantIntOp::create(rewriter, loc, i64, c);
@@ -5576,19 +5558,14 @@ struct LowerGpuOpsToAIROpsPass final
         Value hi = arith::TruncIOp::create(
             rewriter, loc, i32, arith::ShRUIOp::create(rewriter, loc, v, c32));
         Value lo = arith::TruncIOp::create(rewriter, loc, i32, v);
-        Value mh = gpu::SubgroupReduceOp::create(
-            rewriter, loc, hi, op.getOp(), op.getUniform(), op.getClusterSize(),
-            op.getClusterStride());
+        Value mh = reduce32(hi, op.getOp());
         Value eq = arith::CmpIOp::create(rewriter, loc,
                                          arith::CmpIPredicate::eq, hi, mh);
         Value id = arith::ConstantIntOp::create(rewriter, loc, i32,
                                                 isMax ? 0 : -1);
         Value lo2 = arith::SelectOp::create(rewriter, loc, eq, lo, id);
-        Value ml = gpu::SubgroupReduceOp::create(
-            rewriter, loc, lo2,
-            isMax ? gpu::AllReduceOperation::MAXUI
-                  : gpu::AllReduceOperation::MINUI,
-            op.getUniform(), op.getClusterSize(), op.getClusterStride());
+        Value ml = reduce32(lo2, isMax ? gpu::AllReduceOperation::MAXUI
+                                       : gpu::AllReduceOperation::MINUI);
         Value h64 = arith::ShLIOp::create(
             rewriter, loc, arith::ExtUIOp::create(rewriter, loc, i64, mh), c32);
         Value l64 = arith::ExtUIOp::create(rewriter, loc, i64, ml);
@@ -5730,45 +5707,42 @@ struct LowerGpuOpsToAIROpsPass final
       if (ArrayAttr old = f.getPassthroughAttr())
         passthrough.append(old.begin(), old.end());
       passthrough.push_back(StringAttr::get(ctx, "air-kernel"));
-      auto knownBlockSize = gpuDialect->getKnownBlockSizeAttrHelper();
-      if (DenseI32ArrayAttr size = knownBlockSize.getAttr(f)) {
-        int64_t threads = 1;
-        for (int32_t d : size.asArrayRef())
-          threads *= d;
+      auto hint = [&](const Twine &name, const Twine &value) {
         passthrough.push_back(ArrayAttr::get(
-            ctx, {StringAttr::get(ctx, "agx-max-threads-per-threadgroup"),
-                  StringAttr::get(ctx, std::to_string(threads))}));
+            ctx, {StringAttr::get(ctx, name), StringAttr::get(ctx, value)}));
+      };
+      auto join = [](ArrayRef<int64_t> v) {
+        std::string out;
+        for (int64_t x : v)
+          out += (out.empty() ? "" : ",") + std::to_string(x);
+        return out;
+      };
+      DenseI32ArrayAttr knownSize =
+          gpuDialect->getKnownBlockSizeAttrHelper().getAttr(f);
+      SmallVector<int64_t> size;
+      if (knownSize) {
+        size.assign(knownSize.asArrayRef().begin(),
+                    knownSize.asArrayRef().end());
+        int64_t threads = 1;
+        for (int64_t d : size)
+          threads *= d;
+        hint("agx-max-threads-per-threadgroup", Twine(threads));
         // and each extent (the AGX backend bounds the threadgroup's
         // positions and sizes by it)
-        std::string dims;
-        for (int32_t d : size.asArrayRef())
-          dims += (dims.empty() ? "" : ",") + std::to_string(d);
-        passthrough.push_back(ArrayAttr::get(
-            ctx, {StringAttr::get(ctx, "agx-threads-per-threadgroup"),
-                  StringAttr::get(ctx, dims)}));
+        hint("agx-threads-per-threadgroup", join(size));
       }
       // The grid's extents when known (the launch promises them): the AGX
       // backend bounds the position special registers by them just before
       // instruction selection.
       auto knownGridSize = gpuDialect->getKnownGridSizeAttrHelper();
       if (DenseI32ArrayAttr grid = knownGridSize.getAttr(f)) {
-        auto join = [](ArrayRef<int64_t> v) {
-          std::string out;
-          for (int64_t x : v)
-            out += (out.empty() ? "" : ",") + std::to_string(x);
-          return out;
-        };
         SmallVector<int64_t> groups(grid.asArrayRef());
-        passthrough.push_back(ArrayAttr::get(
-            ctx, {StringAttr::get(ctx, "agx-threadgroups-per-grid"),
-                  StringAttr::get(ctx, join(groups))}));
-        if (DenseI32ArrayAttr size = knownBlockSize.getAttr(f)) {
+        hint("agx-threadgroups-per-grid", join(groups));
+        if (knownSize) {
           SmallVector<int64_t> threads;
-          for (auto [g, b] : llvm::zip(grid.asArrayRef(), size.asArrayRef()))
-            threads.push_back(int64_t(g) * b);
-          passthrough.push_back(ArrayAttr::get(
-              ctx, {StringAttr::get(ctx, "agx-threads-per-grid"),
-                    StringAttr::get(ctx, join(threads))}));
+          for (auto [g, b] : llvm::zip(groups, size))
+            threads.push_back(g * b);
+          hint("agx-threads-per-grid", join(threads));
         }
       }
       if (auto it = kernelBounds.find(f.getName()); it != kernelBounds.end()) {
@@ -5778,12 +5752,8 @@ struct LowerGpuOpsToAIROpsPass final
         for (auto [kind, b] : llvm::enumerate(it->second)) {
           if (!b[0] && !b[1] && !b[2])
             continue;
-          passthrough.push_back(ArrayAttr::get(
-              ctx, {StringAttr::get(ctx, std::string("agx-upper-bounds:") +
-                                             roles[kind]),
-                    StringAttr::get(ctx, std::to_string(b[0]) + "," +
-                                             std::to_string(b[1]) + "," +
-                                             std::to_string(b[2]))}));
+          hint(Twine("agx-upper-bounds:") + roles[kind],
+               Twine(b[0]) + "," + Twine(b[1]) + "," + Twine(b[2]));
         }
       }
       f.setPassthroughAttr(ArrayAttr::get(ctx, passthrough));

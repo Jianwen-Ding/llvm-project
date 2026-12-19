@@ -102,6 +102,30 @@ using namespace llvm;
 
 #define DEBUG_TYPE "agx-codegenprepare"
 
+namespace {
+/// A scalar evolution of a rewrite's own, with the analyses only it uses.
+struct OwnScalarEvolution {
+  TargetLibraryInfoImpl TLII;
+  TargetLibraryInfo TLI;
+  AssumptionCache AC;
+  ScalarEvolution SE;
+  OwnScalarEvolution(Function &F, DominatorTree &DT, LoopInfo &LI)
+      : TLII(F.getParent()->getTargetTriple()), TLI(TLII, &F), AC(F),
+        SE(F, TLI, AC, DT, LI) {}
+};
+
+/// The special registers' ranges for an analysis only: given at its
+/// construction (see AGX::addSpecialRegisterRanges) and taken off again at
+/// the end of its scope.
+struct AnalysisRanges {
+  SmallVector<WeakVH, 8> Ranged;
+  explicit AnalysisRanges(Function &F, bool ForAnalysis = false) {
+    AGX::addSpecialRegisterRanges(F, &Ranged, ForAnalysis);
+  }
+  ~AnalysisRanges() { AGX::removeSpecialRegisterRanges(Ranged); }
+};
+} // end anonymous namespace
+
 /// Replaces I by R, which takes its name.
 static void replaceAndErase(Instruction *I, Value *R) {
   R->takeName(I);
@@ -2680,9 +2704,12 @@ bool AGXCodeGenPrepare::mergeSameConditionIfs(Function &F) {
                                                            : nullptr;
           if (!From)
             continue;
-          auto *P = dyn_cast<PHINode>(Q.getIncomingValue(I));
-          if (P && P->getParent() == M)
-            Q.setIncomingValue(I, P->getIncomingValueForBlock(From));
+          // (set even when unchanged: it keeps the use lists' order)
+          Value *V = Q.getIncomingValue(I);
+          auto *P = dyn_cast<PHINode>(V);
+          Q.setIncomingValue(
+              I, P && P->getParent() == M ? P->getIncomingValueForBlock(From)
+                                          : V);
           Q.setIncomingBlock(I, From);
         }
       // T2's code, with T1's values of M's phis, at the end of T1.
@@ -2916,10 +2943,8 @@ bool AGXCodeGenPrepare::forwardOwnSlots(Function &F) {
     return false;
   DominatorTree DT(F);
   LoopInfo LI(DT);
-  TargetLibraryInfoImpl TLII(F.getParent()->getTargetTriple());
-  TargetLibraryInfo TLI(TLII, &F);
-  AssumptionCache AC(F);
-  ScalarEvolution SE(F, TLI, AC, DT, LI);
+  OwnScalarEvolution OwnSE(F, DT, LI);
+  ScalarEvolution &SE = OwnSE.SE;
   bool Changed = false;
   for (GlobalVariable &G : F.getParent()->globals()) {
     if (G.getAddressSpace() != AGX::THREADGROUP_ADDRESS ||
@@ -3027,10 +3052,8 @@ bool AGXCodeGenPrepare::strideDivisions(Function &F) {
   LoopInfo LI(DT);
   if (LI.empty())
     return false;
-  TargetLibraryInfoImpl TLII(F.getParent()->getTargetTriple());
-  TargetLibraryInfo TLI(TLII, &F);
-  AssumptionCache AC(F);
-  ScalarEvolution SE(F, TLI, AC, DT, LI);
+  OwnScalarEvolution OwnSE(F, DT, LI);
+  ScalarEvolution &SE = OwnSE.SE;
   struct Rewrite {
     Instruction *I;
     unsigned K;
@@ -4338,11 +4361,9 @@ static bool rangedCompares(Function &F) {
   // The special registers' ranges for the analysis only (taken off again,
   // as after straight-line strength reduction: loop strength reduction makes
   // 64-bit offsets with them).
-  SmallVector<WeakVH, 8> Ranged;
   // (with the kernel's upper bounds of positions and the grid's, as for
   // any analysis whose ranges are taken off again: L15-E491)
-  AGX::addSpecialRegisterRanges(F, &Ranged,
-                                /*ForAnalysis=*/AGXRangedComparesBounds);
+  AnalysisRanges Ranges(F, /*ForAnalysis=*/AGXRangedComparesBounds);
   bool Changed = false;
   for (Instruction &I : make_early_inc_range(instructions(F))) {
     auto *Cmp = dyn_cast<ICmpInst>(&I);
@@ -4422,9 +4443,6 @@ static bool rangedCompares(Function &F) {
         UI->replaceAllUsesWith(V);
     Changed = true;
   }
-  for (WeakVH &V : Ranged)
-    if (auto *CI = dyn_cast_or_null<CallBase>(V))
-      CI->removeRetAttr(Attribute::Range);
   return Changed;
 }
 
@@ -5224,6 +5242,22 @@ static bool satConvertClampSelects(Function &F) {
   return Changed;
 }
 
+/// maxnum or maximumnum (X, K).
+template <typename XTy, typename KTy>
+static auto m_MaxNumLike(const XTy &X, const KTy &K) {
+  return PatternMatch::m_CombineOr(
+      PatternMatch::m_Intrinsic<Intrinsic::maxnum>(X, K),
+      PatternMatch::m_Intrinsic<Intrinsic::maximumnum>(X, K));
+}
+
+/// minnum or minimumnum (X, K).
+template <typename XTy, typename KTy>
+static auto m_MinNumLike(const XTy &X, const KTy &K) {
+  return PatternMatch::m_CombineOr(
+      PatternMatch::m_Intrinsic<Intrinsic::minnum>(X, K),
+      PatternMatch::m_Intrinsic<Intrinsic::minimumnum>(X, K));
+}
+
 static cl::opt<bool> AGXSatConvertClamps(
     "agx-sat-convert-clamps", cl::init(true), cl::Hidden,
     cl::desc("a float clamped above at an 8- or 16-bit integer's maximum and "
@@ -5253,10 +5287,7 @@ static bool satConvertClamps(Function &F) {
     bool Signed = isa<FPToSIInst>(C);
     Value *Y;
     const APFloat *H;
-    if (!match(C->getOperand(0),
-               m_CombineOr(m_Intrinsic<Intrinsic::minnum>(m_Value(Y), m_APFloat(H)),
-                           m_Intrinsic<Intrinsic::minimumnum>(m_Value(Y),
-                                                              m_APFloat(H)))))
+    if (!match(C->getOperand(0), m_MinNumLike(m_Value(Y), m_APFloat(H))))
       continue;
     double Max = Signed ? double((1u << (W - 1)) - 1) : double((1u << W) - 1);
     if (H->isNaN() || H->convertToDouble() < Max)
@@ -5264,10 +5295,7 @@ static bool satConvertClamps(Function &F) {
     // y never NaN: a maxnum / maximumnum with a non-NaN constant, or what
     // ValueTracking proves (sums of products of converted integers, say).
     const APFloat *L;
-    if (!(match(Y, m_CombineOr(m_Intrinsic<Intrinsic::maxnum>(m_Value(), m_APFloat(L)),
-                               m_Intrinsic<Intrinsic::maximumnum>(m_Value(),
-                                                                  m_APFloat(L)))) &&
-          !L->isNaN()) &&
+    if (!(match(Y, m_MaxNumLike(m_Value(), m_APFloat(L))) && !L->isNaN()) &&
         !isKnownNeverNaN(Y, SimplifyQuery(F.getDataLayout())))
       continue;
     IRBuilder<> B(C);
@@ -5286,11 +5314,8 @@ static bool satConvertClamps(Function &F) {
   // non-NaN constant).
   auto NeverNaN = [&](Value *V) {
     const APFloat *K;
-    return (match(V, m_CombineOr(
-                        m_CombineOr(m_Intrinsic<Intrinsic::maxnum>(m_Value(), m_APFloat(K)),
-                                    m_Intrinsic<Intrinsic::minnum>(m_Value(), m_APFloat(K))),
-                        m_CombineOr(m_Intrinsic<Intrinsic::maximumnum>(m_Value(), m_APFloat(K)),
-                                    m_Intrinsic<Intrinsic::minimumnum>(m_Value(), m_APFloat(K))))) &&
+    return (match(V, m_CombineOr(m_MaxNumLike(m_Value(), m_APFloat(K)),
+                                 m_MinNumLike(m_Value(), m_APFloat(K)))) &&
             !K->isNaN()) ||
            isKnownNeverNaN(V, SimplifyQuery(F.getDataLayout()));
   };
@@ -5312,12 +5337,10 @@ static bool satConvertClamps(Function &F) {
       Value *X = II->getArgOperand(0), *M;
       const APFloat *K;
       bool Drop = false;
-      if (match(X, m_CombineOr(m_Intrinsic<Intrinsic::maxnum>(m_Value(M), m_APFloat(K)),
-                               m_Intrinsic<Intrinsic::maximumnum>(m_Value(M), m_APFloat(K)))) &&
-          !K->isNaN() && K->convertToDouble() <= Min)
+      if (match(X, m_MaxNumLike(m_Value(M), m_APFloat(K))) && !K->isNaN() &&
+          K->convertToDouble() <= Min)
         Drop = !Signed || NeverNaN(M);
-      else if (match(X, m_CombineOr(m_Intrinsic<Intrinsic::minnum>(m_Value(M), m_APFloat(K)),
-                                    m_Intrinsic<Intrinsic::minimumnum>(m_Value(M), m_APFloat(K)))) &&
+      else if (match(X, m_MinNumLike(m_Value(M), m_APFloat(K))) &&
                !K->isNaN() && K->convertToDouble() >= Max)
         Drop = NeverNaN(M);
       if (!Drop)
@@ -5508,37 +5531,43 @@ static bool permuteBytes(Function &F) {
     for (Instruction *I : Tree)
       Old += I == Root || I->hasOneUse();
     // a byte of a value narrower than 32 bits: its 16-bit half
-    auto HalfCost = [](Value *S, unsigned K) {
+    auto HalfCost = [](Value *S) {
       return S->getType()->isIntegerTy(8) ? 1u : 0u;
     };
     auto SignCost = [&](const ByteSrc &B) {
-      return HalfCost(B.V, B.Idx / 2) + (B.Idx % 2 ? 1u : 2u);
+      return HalfCost(B.V) + (B.Idx % 2 ? 1u : 2u);
+    };
+    auto BothZero = [](const ByteSrc &Q0, const ByteSrc &Q1) {
+      return Q0.K == ByteSrc::Zero && Q1.K == ByteSrc::Zero;
+    };
+    // the bytes of a half are those of a half of one value
+    auto ValueHalf = [](const ByteSrc &Q0, const ByteSrc &Q1) {
+      return Q0.K == ByteSrc::Byte && Q1.K == ByteSrc::Byte && Q0.V == Q1.V &&
+             Q0.Idx % 2 == 0 && Q1.Idx == Q0.Idx + 1;
     };
     // the cost of half H (bytes 2H, 2H + 1), and whether it is zero
     auto PlanHalf = [&](const ByteSrc &Q0, const ByteSrc &Q1) -> unsigned {
-      if (Q0.K == ByteSrc::Zero && Q1.K == ByteSrc::Zero)
+      if (BothZero(Q0, Q1))
         return 0;
-      if (Q0.K == ByteSrc::Byte && Q1.K == ByteSrc::Byte && Q0.V == Q1.V &&
-          Q0.Idx % 2 == 0 && Q1.Idx == Q0.Idx + 1)
-        return HalfCost(Q0.V, Q0.Idx / 2);
+      if (ValueHalf(Q0, Q1))
+        return HalfCost(Q0.V);
       if (Q0.K == ByteSrc::Sign && Q0 == Q1)
         return SignCost(Q0);
       auto Carrier = [&](const ByteSrc &Q) -> unsigned {
         if (Q.K == ByteSrc::Sign)
           return SignCost(Q);
-        return HalfCost(Q.V, Q.Idx / 2) + Q.Idx % 2;
+        return HalfCost(Q.V) + Q.Idx % 2;
       };
       if (Q1.K == ByteSrc::Zero)
         return Carrier(Q0) + (Q0.K == ByteSrc::Byte && Q0.Idx % 2 ? 0 : 1);
       if (Q0.K == ByteSrc::Zero)
-        return (Q1.K == ByteSrc::Sign ? SignCost(Q1) : HalfCost(Q1.V, 0)) + 1;
+        return (Q1.K == ByteSrc::Sign ? SignCost(Q1) : HalfCost(Q1.V)) + 1;
       // the low byte's carrier, bfi into the high byte's half (or of it)
-      unsigned High = Q1.K == ByteSrc::Sign ? SignCost(Q1)
-                                            : HalfCost(Q1.V, Q1.Idx / 2);
+      unsigned High = Q1.K == ByteSrc::Sign ? SignCost(Q1) : HalfCost(Q1.V);
       return Carrier(Q0) + High + 1;
     };
-    bool Z0 = Src[0].K == ByteSrc::Zero && Src[1].K == ByteSrc::Zero;
-    bool Z1 = Src[2].K == ByteSrc::Zero && Src[3].K == ByteSrc::Zero;
+    bool Z0 = BothZero(Src[0], Src[1]);
+    bool Z1 = BothZero(Src[2], Src[3]);
     unsigned New = PlanHalf(Src[0], Src[1]) + PlanHalf(Src[2], Src[3]) +
                    (Z0 != Z1 ? 1 : 0);
     // a sign-extended byte of a 32-bit value: two shifts
@@ -5551,10 +5580,8 @@ static bool permuteBytes(Function &F) {
       New = std::min(New, Src[0].Idx == 3 ? 1u : 2u);
     // (halves that are halves of values, or zero, are the register halves
     // instruction selection already makes: only trees with bytes moved)
-    auto WholeHalf = [](const ByteSrc &Q0, const ByteSrc &Q1) {
-      return (Q0.K == ByteSrc::Zero && Q1.K == ByteSrc::Zero) ||
-             (Q0.K == ByteSrc::Byte && Q1.K == ByteSrc::Byte && Q0.V == Q1.V &&
-              Q0.Idx % 2 == 0 && Q1.Idx == Q0.Idx + 1);
+    auto WholeHalf = [&](const ByteSrc &Q0, const ByteSrc &Q1) {
+      return BothZero(Q0, Q1) || ValueHalf(Q0, Q1);
     };
     if (WholeHalf(Src[0], Src[1]) && WholeHalf(Src[2], Src[3]))
       continue;
@@ -5598,10 +5625,9 @@ static bool permuteBytes(Function &F) {
         return Q.Idx % 2 ? B.CreateLShr(H, 8) : H;
       };
       auto BuildHalf = [&](const ByteSrc &Q0, const ByteSrc &Q1) -> Value * {
-        if (Q0.K == ByteSrc::Zero && Q1.K == ByteSrc::Zero)
+        if (BothZero(Q0, Q1))
           return nullptr;
-        if (Q0.K == ByteSrc::Byte && Q1.K == ByteSrc::Byte && Q0.V == Q1.V &&
-            Q0.Idx % 2 == 0 && Q1.Idx == Q0.Idx + 1)
+        if (ValueHalf(Q0, Q1))
           return Half(Q0.V, Q0.Idx / 2);
         if (Q0.K == ByteSrc::Sign && Q0 == Q1)
           return Sign(Q0);
@@ -5784,10 +5810,8 @@ static bool relativeIndexSelects(Function &F) {
   LoopInfo LI(DT);
   if (LI.empty())
     return false;
-  TargetLibraryInfoImpl TLII(F.getParent()->getTargetTriple());
-  TargetLibraryInfo TLI(TLII, &F);
-  AssumptionCache AC(F);
-  ScalarEvolution SE(F, TLI, AC, DT, LI);
+  OwnScalarEvolution OwnSE(F, DT, LI);
+  ScalarEvolution &SE = OwnSE.SE;
   bool Changed = false;
   for (Loop *L : LI.getLoopsInPreorder()) {
     BasicBlock *H = L->getHeader(), *Latch = L->getLoopLatch(),
@@ -6001,10 +6025,8 @@ static bool rebaseLoopIndices(Function &F) {
   LoopInfo LI(DT);
   if (LI.empty())
     return false;
-  TargetLibraryInfoImpl TLII(F.getParent()->getTargetTriple());
-  TargetLibraryInfo TLI(TLII, &F);
-  AssumptionCache AC(F);
-  ScalarEvolution SE(F, TLI, AC, DT, LI);
+  OwnScalarEvolution OwnSE(F, DT, LI);
+  ScalarEvolution &SE = OwnSE.SE;
   using namespace PatternMatch;
   bool Changed = false;
   for (Loop *L : LI.getLoopsInPreorder()) {
@@ -6339,6 +6361,24 @@ struct DyadicSums {
 };
 } // namespace
 
+/// The integer type of DS's trees under a root of exponent E whose result
+/// needs Need: i16 where every value scaled to the root's exponent (its own
+/// for a product's operands, which are not scaled) and the result fit 15
+/// bits.
+static void setDyadicType(DyadicSums &DS, int64_t Need, int E,
+                          LLVMContext &Ctx) {
+  for (auto &[Val, MD] : DS.Memo)
+    if (MD && !MD->Zero) {
+      int Shift = std::max(0, MD->E - E);
+      int64_t M = std::max(std::abs(MD->Lo), std::abs(MD->Hi));
+      Need = Shift > 16 ? INT64_MAX : std::max(Need, M << Shift);
+    }
+  // (the leaves among them: a wider integer whose range fits truncates
+  // exactly)
+  bool Narrow = AGXExactDyadicI16 && Need < (int64_t(1) << 15);
+  DS.Ty = Narrow ? Type::getInt16Ty(Ctx) : Type::getInt32Ty(Ctx);
+}
+
 /// fptosi / fptoui (saturating or not) of an exact dyadic sum (DyadicSums):
 /// the truncation of N 2^E, in integers, where nothing else uses the float
 /// values (a 3 x 3 blur of bytes with weights 1/16, 1/8, 1/4, rounded by
@@ -6391,20 +6431,8 @@ static bool exactDyadicSums(Function &F) {
       if (TLo < Min || THi > Max)
         continue;
     }
-    // i16 where every value scaled to the root's exponent (its own for a
-    // product's operands, which are not scaled) and the result fit 15 bits
-    int64_t Need = std::max(std::abs(TLo), std::abs(THi));
-    for (auto &[Val, MD] : DS.Memo)
-      if (MD && !MD->Zero) {
-        int Shift = std::max(0, MD->E - D->E);
-        int64_t M = std::max(std::abs(MD->Lo), std::abs(MD->Hi));
-        Need = Shift > 16 ? INT64_MAX : std::max(Need, M << Shift);
-      }
-    // (the leaves among them: a wider integer whose range fits truncates
-    // exactly)
-    bool Narrow = AGXExactDyadicI16 && Need < (int64_t(1) << 15);
-    DS.Ty = Narrow ? Type::getInt16Ty(F.getContext())
-                   : Type::getInt32Ty(F.getContext());
+    setDyadicType(DS, std::max(std::abs(TLo), std::abs(THi)), D->E,
+                  F.getContext());
     IRBuilder<> B(Conv);
     Value *N = DS.build(B, V, D->E);
     Value *R = D->E >= 0 ? B.CreateShl(N, D->E) : B.CreateLShr(N, -D->E);
@@ -6467,18 +6495,7 @@ static bool exactDyadicSums(Function &F) {
                  });
         }))
       continue;
-    int64_t Need = D->Hi;
-    for (auto &[Val, MD] : DS.Memo)
-      if (MD && !MD->Zero) {
-        int Shift = std::max(0, MD->E - D->E);
-        int64_t M = std::max(std::abs(MD->Lo), std::abs(MD->Hi));
-        Need = Shift > 16 ? INT64_MAX : std::max(Need, M << Shift);
-      }
-    // (the leaves among them: a wider integer whose range fits truncates
-    // exactly)
-    bool Narrow = AGXExactDyadicI16 && Need < (int64_t(1) << 15);
-    DS.Ty = Narrow ? Type::getInt16Ty(F.getContext())
-                   : Type::getInt32Ty(F.getContext());
+    setDyadicType(DS, D->Hi, D->E, F.getContext());
     IRBuilder<> B(Root->getNextNode());
     Value *N = DS.build(B, Root, D->E);
     Value *R = B.CreateUIToFP(N, Root->getType());
@@ -6520,10 +6537,8 @@ bool AGX::narrowBoundedI64(Function &F) {
     return false;
   DominatorTree DT(F);
   LoopInfo LI(DT);
-  TargetLibraryInfoImpl TLII(F.getParent()->getTargetTriple());
-  TargetLibraryInfo TLI(TLII, &F);
-  AssumptionCache AC(F);
-  ScalarEvolution SE(F, TLI, AC, DT, LI);
+  OwnScalarEvolution OwnSE(F, DT, LI);
+  ScalarEvolution &SE = OwnSE.SE;
   Type *I64 = Type::getInt64Ty(F.getContext());
   Type *I32 = Type::getInt32Ty(F.getContext());
   // an upper bound on each node: constants, zext leaves by scalar evolution
@@ -6853,10 +6868,7 @@ struct ThreadgroupAccesses {
   std::optional<DominatorTree> DT;
   DomConditionCache DC;
   std::optional<LoopInfo> LI;
-  std::optional<TargetLibraryInfoImpl> TLII;
-  std::optional<TargetLibraryInfo> TLI;
-  std::optional<AssumptionCache> AC;
-  std::optional<ScalarEvolution> SE;
+  std::optional<OwnScalarEvolution> OwnSE;
   SmallVector<GlobalVariable *, 4> Globals;
 
   /// The query for an access at I: known bits from the conditions of the
@@ -6927,11 +6939,12 @@ struct ThreadgroupAccesses {
                          X, /*ForSigned=*/false, SQ)),
                      Size, DL))
           return G;
-    const SCEV *S = SE->getSCEV(I2P->getOperand(0));
+    ScalarEvolution &SE = OwnSE->SE;
+    const SCEV *S = SE.getSCEV(I2P->getOperand(0));
     for (GlobalVariable *G : Globals) {
       // (G's address as the IR's ptrtoint gives it)
-      const SCEV *D = SE->getMinusSCEV(
-          S, SE->getSCEV(ConstantExpr::getPtrToInt(G, S->getType())));
+      const SCEV *D = SE.getMinusSCEV(
+          S, SE.getSCEV(ConstantExpr::getPtrToInt(G, S->getType())));
       if (SCEVExprContains(D, [](const SCEV *E) {
             return isa<SCEVCastExpr>(E) &&
                        !isa<SCEVIntegralCastExpr>(E) ||
@@ -6940,8 +6953,8 @@ struct ThreadgroupAccesses {
                        !isa<Argument>(cast<SCEVUnknown>(E)->getValue());
           }))
         continue;
-      std::optional<APInt> Hi = AGX::scevUpperBound(D, *SE, *At->getFunction());
-      APInt Lo = SE->getUnsignedRange(D).getUnsignedMin();
+      std::optional<APInt> Hi = AGX::scevUpperBound(D, SE, *At->getFunction());
+      APInt Lo = SE.getUnsignedRange(D).getUnsignedMin();
       if (!Hi || Hi->getActiveBits() > 63 || Lo.zext(128).ugt(*Hi))
         continue;
       ConstantRange DR(Lo.zextOrTrunc(64), Hi->trunc(64) + 1);
@@ -6958,10 +6971,7 @@ struct ThreadgroupAccesses {
       if (auto *Br = dyn_cast<CondBrInst>(BB.getTerminator()))
         DC.registerBranch(Br);
     LI.emplace(*DT);
-    TLII.emplace(F.getParent()->getTargetTriple());
-    TLI.emplace(*TLII, &F);
-    AC.emplace(F);
-    SE.emplace(F, *TLI, *AC, *DT, *LI);
+    OwnSE.emplace(F, *DT, *LI);
     for (GlobalVariable &G : F.getParent()->globals())
       if (G.getAddressSpace() == 3)
         Globals.push_back(&G);
@@ -7205,13 +7215,7 @@ static bool zeroSignFreeMinMax(Function &F) {
     return false;
   // The special registers' ranges for the analysis only (threadgroup
   // offsets within their globals, rangedCompares'), taken off again.
-  SmallVector<WeakVH, 8> Ranged;
-  AGX::addSpecialRegisterRanges(F, &Ranged);
-  scope_exit Unrange([&] {
-    for (WeakVH &V : Ranged)
-      if (auto *CI = dyn_cast_or_null<CallBase>(V))
-        CI->removeRetAttr(Attribute::Range);
-  });
+  AnalysisRanges Ranges(F);
   std::optional<ThreadgroupAccesses> TG;
   bool Changed = false;
   for (Instruction &I : instructions(F)) {
@@ -7322,13 +7326,7 @@ static bool narrowSignedCompares(Function &F) {
         Cmps.push_back(C);
   if (Cmps.empty())
     return false;
-  SmallVector<WeakVH, 8> Ranged;
-  AGX::addSpecialRegisterRanges(F, &Ranged, /*ForAnalysis=*/true);
-  scope_exit Unrange([&] {
-    for (WeakVH &V : Ranged)
-      if (auto *CI = dyn_cast_or_null<CallBase>(V))
-        CI->removeRetAttr(Attribute::Range);
-  });
+  AnalysisRanges Ranges(F, /*ForAnalysis=*/true);
   DominatorTree DT(F);
   DomConditionCache DC;
   for (BasicBlock &BB : F)
@@ -7406,6 +7404,16 @@ static bool narrowSignedCompares(Function &F) {
   return Changed;
 }
 
+/// The half equal to V, if there is one.
+static std::optional<APFloat> exactHalf(APFloat V) {
+  bool Lost;
+  if (V.convert(APFloat::IEEEhalf(), APFloat::rmNearestTiesToEven, &Lost) !=
+          APFloat::opOK ||
+      Lost)
+    return std::nullopt;
+  return V;
+}
+
 static cl::opt<bool> AGXHalfFromFloat(
     "agx-half-from-float", cl::init(true), cl::Hidden,
     cl::desc("fptrunc to half of one float add, sub, mul or div of halves "
@@ -7426,26 +7434,20 @@ static bool halfFromFloat(Function &F) {
   using namespace PatternMatch;
   Type *H = Type::getHalfTy(F.getContext());
   // a half equal to V (an exact one: an extension or a constant)
-  auto Exact = [&](Value *V, IRBuilder<> &B) -> Value * {
+  auto Exact = [&](Value *V) -> Value * {
     Value *X;
     if (match(V, m_FPExt(m_Value(X))) && X->getType()->isHalfTy())
       return X;
-    if (auto *C = dyn_cast<ConstantFP>(V)) {
-      APFloat A = C->getValueAPF();
-      bool Lost;
-      if (A.convert(APFloat::IEEEhalf(), APFloat::rmNearestTiesToEven, &Lost) ==
-              APFloat::opOK &&
-          !Lost)
-        return ConstantFP::get(H, A);
-    }
+    if (auto *C = dyn_cast<ConstantFP>(V))
+      if (std::optional<APFloat> A = exactHalf(C->getValueAPF()))
+        return ConstantFP::get(H, *A);
     return nullptr;
   };
   std::function<bool(Value *, unsigned)> Can = [&](Value *V,
                                                    unsigned D) -> bool {
     if (!V->getType()->isFloatTy() || D > 6)
       return false;
-    IRBuilder<> B(F.getContext());
-    if (Exact(V, B))
+    if (Exact(V))
       return true;
     auto *I = dyn_cast<Instruction>(V);
     if (!I || !I->hasOneUse())
@@ -7455,7 +7457,7 @@ static bool halfFromFloat(Function &F) {
     case Instruction::FSub:
     case Instruction::FMul:
     case Instruction::FDiv:
-      return Exact(I->getOperand(0), B) && Exact(I->getOperand(1), B);
+      return Exact(I->getOperand(0)) && Exact(I->getOperand(1));
     case Instruction::FNeg:
       return Can(I->getOperand(0), D + 1);
     case Instruction::Select:
@@ -7474,13 +7476,13 @@ static bool halfFromFloat(Function &F) {
   };
   std::function<Value *(Value *, IRBuilder<> &)> Build =
       [&](Value *V, IRBuilder<> &B) -> Value * {
-    if (Value *X = Exact(V, B))
+    if (Value *X = Exact(V))
       return X;
     auto *I = cast<Instruction>(V);
     Value *R;
     if (auto *BO = dyn_cast<BinaryOperator>(I)) {
-      R = B.CreateBinOp(BO->getOpcode(), Exact(BO->getOperand(0), B),
-                        Exact(BO->getOperand(1), B));
+      R = B.CreateBinOp(BO->getOpcode(), Exact(BO->getOperand(0)),
+                        Exact(BO->getOperand(1)));
     } else if (I->getOpcode() == Instruction::FNeg) {
       R = B.CreateFNeg(Build(I->getOperand(0), B));
     } else if (auto *S = dyn_cast<SelectInst>(I)) {
@@ -7945,25 +7947,16 @@ static bool deferredMinMaxReductions(Function &F) {
       bool Narrow = false;
       SmallVector<Instruction *, 4> OldExts;
       if (AGXDeferredHalf && Ty->isFloatTy() && Side.empty()) {
-        auto *CI = dyn_cast<ConstantFP>(Init);
-        bool Exact = false;
-        if (CI) {
-          APFloat A = CI->getValueAPF();
-          bool Lost;
-          Exact = A.convert(APFloat::IEEEhalf(), APFloat::rmNearestTiesToEven,
-                            &Lost) == APFloat::opOK &&
-                  !Lost;
-        }
-        Narrow = Exact && all_of(Vs, [](Value *V) {
+        std::optional<APFloat> HalfInit;
+        if (auto *CI = dyn_cast<ConstantFP>(Init))
+          HalfInit = exactHalf(CI->getValueAPF());
+        Narrow = HalfInit && all_of(Vs, [](Value *V) {
                    auto *E = dyn_cast<FPExtInst>(V);
                    return E && E->getSrcTy()->isHalfTy();
                  });
         if (Narrow) {
           Ty = Type::getHalfTy(F.getContext());
-          APFloat A = CI->getValueAPF();
-          bool Lost;
-          A.convert(APFloat::IEEEhalf(), APFloat::rmNearestTiesToEven, &Lost);
-          Init = ConstantFP::get(Ty, A);
+          Init = ConstantFP::get(Ty, *HalfInit);
           for (Value *&V : Vs) {
             OldExts.push_back(cast<Instruction>(V));
             V = cast<FPExtInst>(V)->getOperand(0);
@@ -8551,13 +8544,7 @@ static bool speculateThreadgroupLoads(Function &F) {
   }
   if (Candidates.empty())
     return false;
-  SmallVector<WeakVH, 8> Ranged;
-  AGX::addSpecialRegisterRanges(F, &Ranged);
-  scope_exit Unrange([&] {
-    for (WeakVH &V : Ranged)
-      if (auto *CI = dyn_cast_or_null<CallBase>(V))
-        CI->removeRetAttr(Attribute::Range);
-  });
+  AnalysisRanges Ranges(F);
   ThreadgroupAccesses TG;
   TG.build(F);
   const DataLayout &DL = F.getDataLayout();
@@ -8840,10 +8827,8 @@ static bool maskedTailExits(Function &F) {
   LoopInfo LI(DT);
   if (LI.empty())
     return false;
-  TargetLibraryInfoImpl TLII(F.getParent()->getTargetTriple());
-  TargetLibraryInfo TLI(TLII, &F);
-  AssumptionCache AC(F);
-  ScalarEvolution SE(F, TLI, AC, DT, LI);
+  OwnScalarEvolution OwnSE(F, DT, LI);
+  ScalarEvolution &SE = OwnSE.SE;
   const DataLayout &DL = F.getDataLayout();
   bool Changed = false;
   for (Loop *L : LI.getLoopsInPreorder()) {
@@ -10421,10 +10406,8 @@ static void markExpsBelowLoopMax(Function &F) {
     return;
   DominatorTree DT(F);
   LoopInfo LI(DT);
-  TargetLibraryInfoImpl TLII(F.getParent()->getTargetTriple());
-  TargetLibraryInfo TLI(TLII, &F);
-  AssumptionCache AC(F);
-  ScalarEvolution SE(F, TLI, AC, DT, LI);
+  OwnScalarEvolution OwnSE(F, DT, LI);
+  ScalarEvolution &SE = OwnSE.SE;
   for (IntrinsicInst *II : Exps)
     if (expBelowLoopMax(II, LI, SE))
       II->setMetadata("agx.exp.below.max", MDNode::get(F.getContext(), {}));
@@ -10555,6 +10538,10 @@ static bool reciprocalsAboveOne(Function &F) {
   if (!AGXReciprocalAboveOne)
     return false;
   using namespace PatternMatch;
+  auto IsExp = [](Intrinsic::ID ID) {
+    return ID == Intrinsic::exp || ID == Intrinsic::exp2 ||
+           ID == Intrinsic::exp10;
+  };
   SmallVector<std::pair<Instruction *, bool>, 4> Divs;
   for (Instruction &I : instructions(F)) {
     Value *D, *E;
@@ -10602,10 +10589,7 @@ static bool reciprocalsAboveOne(Function &F) {
         C->compare(APFloat(1.0f)) == APFloat::cmpLessThan)
       continue;
     auto *II = dyn_cast<IntrinsicInst>(E);
-    if ((!II || (II->getIntrinsicID() != Intrinsic::exp &&
-                 II->getIntrinsicID() != Intrinsic::exp2 &&
-                 II->getIntrinsicID() != Intrinsic::exp10)) &&
-        !NeverNegative(E))
+    if ((!II || !IsExp(II->getIntrinsicID())) && !NeverNegative(E))
       continue;
     Divs.push_back({&I, false});
   }
@@ -10623,9 +10607,7 @@ static bool reciprocalsAboveOne(Function &F) {
     };
     auto NonPositiveExp = [&](Value *E) {
       auto *II = dyn_cast<IntrinsicInst>(E);
-      if (!II || (II->getIntrinsicID() != Intrinsic::exp &&
-                  II->getIntrinsicID() != Intrinsic::exp2 &&
-                  II->getIntrinsicID() != Intrinsic::exp10 &&
+      if (!II || (!IsExp(II->getIntrinsicID()) &&
                   II->getIntrinsicID() != Intrinsic::agx_exp2))
         return false;
       KnownFPClass K = computeKnownFPClass(
@@ -10730,10 +10712,7 @@ static bool reciprocalsAboveOne(Function &F) {
       const APFloat *C;
       if (match(D, m_c_FAdd(m_Value(E), m_APFloat(C))) && C->isFinite())
         if (auto *EI = dyn_cast<IntrinsicInst>(E);
-            EI && EI->hasOneUse() &&
-            (EI->getIntrinsicID() == Intrinsic::exp ||
-             EI->getIntrinsicID() == Intrinsic::exp2 ||
-             EI->getIntrinsicID() == Intrinsic::exp10) &&
+            EI && EI->hasOneUse() && IsExp(EI->getIntrinsicID()) &&
             EI->getType()->isFloatTy())
           EOnly = EI;
     }
@@ -11078,10 +11057,8 @@ bool AGXCodeGenPrepare::expandMath(Function &F, const AGXSubtarget &ST) {
     if (!Exps.empty()) {
       DominatorTree DT(F);
       LoopInfo LI(DT);
-      TargetLibraryInfoImpl TLII(F.getParent()->getTargetTriple());
-      TargetLibraryInfo TLI(TLII, &F);
-      AssumptionCache AC(F);
-      ScalarEvolution SE(F, TLI, AC, DT, LI);
+      OwnScalarEvolution OwnSE(F, DT, LI);
+      ScalarEvolution &SE = OwnSE.SE;
       for (IntrinsicInst *II : Exps)
         if (II->getMetadata("agx.exp.below.max") ||
             expBelowLoopMax(II, LI, SE))
