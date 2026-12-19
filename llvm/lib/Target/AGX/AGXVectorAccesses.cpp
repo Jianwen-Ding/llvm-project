@@ -289,10 +289,7 @@ static bool raiseAlignments(BasicBlock &BB) {
                      : K.A;
       if (A <= getLoadStoreAlignment(I))
         continue;
-      if (auto *LI = dyn_cast<LoadInst>(I))
-        LI->setAlignment(A);
-      else
-        cast<StoreInst>(I)->setAlignment(A);
+      setLoadStoreAlignment(I, A);
       Changed = true;
     }
   }
@@ -305,10 +302,7 @@ static bool raiseAlignments(BasicBlock &BB) {
 /// at 4-byte alignment (AGXISelLowering lowerVectorLoad / lowerVectorStore);
 /// type legalization split the others (bfloat vectors into 16-bit loads).
 static bool wideLanesAs32(Instruction &I) {
-  auto *LI = dyn_cast<LoadInst>(&I);
-  auto *SI = dyn_cast<StoreInst>(&I);
-  Type *T = LI ? LI->getType() : SI->getValueOperand()->getType();
-  auto *VT = dyn_cast<FixedVectorType>(T);
+  auto *VT = dyn_cast<FixedVectorType>(getLoadStoreType(&I));
   if (!VT)
     return false;
   Type *E = VT->getElementType();
@@ -322,21 +316,18 @@ static bool wideLanesAs32(Instruction &I) {
   bool BF16 = E->isBFloatTy() && Bits % 32 == 0 && Bits <= 128;
   if (!Wide64 && !BF16)
     return false;
-  if ((LI ? LI->getAlign() : SI->getAlign()) < Align(4) ||
-      (LI ? LI->isVolatile() || !LI->isSimple()
-          : SI->isVolatile() || !SI->isSimple()))
-    return false;
-  unsigned AS = LI ? LI->getPointerAddressSpace() : SI->getPointerAddressSpace();
-  if (AS != AGX::DEVICE_ADDRESS)
+  if (getLoadStoreAlignment(&I) < Align(4) || I.isVolatile() || I.isAtomic() ||
+      getLoadStoreAddressSpace(&I) != AGX::DEVICE_ADDRESS)
     return false;
   IRBuilder<> B(&I);
   auto *V4 = FixedVectorType::get(B.getInt32Ty(), Bits / 32);
-  if (LI) {
+  if (auto *LI = dyn_cast<LoadInst>(&I)) {
     LoadInst *N = B.CreateAlignedLoad(V4, LI->getPointerOperand(),
                                       LI->getAlign(), LI->getName());
     N->copyMetadata(*LI);
     LI->replaceAllUsesWith(B.CreateBitCast(N, VT));
   } else {
+    auto *SI = cast<StoreInst>(&I);
     StoreInst *N = B.CreateAlignedStore(
         B.CreateBitCast(SI->getValueOperand(), V4), SI->getPointerOperand(),
         SI->getAlign());
@@ -369,7 +360,7 @@ bool AGXVectorAccesses::runOnFunction(Function &F) {
     SmallVector<Instruction *, 16> Wide;
     for (BasicBlock &BB : F)
       for (Instruction &I : BB)
-        if (isa<LoadInst>(I) || isa<StoreInst>(I))
+        if (isa<LoadInst, StoreInst>(I))
           Wide.push_back(&I);
     for (Instruction *I : Wide)
       Changed |= wideLanesAs32(*I);

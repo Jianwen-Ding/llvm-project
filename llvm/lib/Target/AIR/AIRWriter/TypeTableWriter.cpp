@@ -6,7 +6,8 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "ValueEnumerator.h"
+#include "BitcodeEncoding.h"
+#include "MetadataWriter.h"
 #include "llvm/Bitcode/LLVMBitCodes.h"
 #include "llvm/Bitstream/BitstreamWriter.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -70,43 +71,29 @@ void emitTypeBlock(BitstreamWriter &W, ValueEnumerator &E) {
       auto VIt = Entry.pointee ? E.variantParamIndices.find(Entry.pointee)
                                : E.variantParamIndices.end();
       auto PIt = E.funcTypeParamIndices.find(FT);
-      if (VIt != E.variantParamIndices.end()) {
-        for (unsigned Idx : VIt->second)
-          V.push_back(Idx);
-      } else if (PIt != E.funcTypeParamIndices.end()) {
-        for (unsigned Idx : PIt->second)
-          V.push_back(Idx);
-      } else {
+      if (VIt != E.variantParamIndices.end())
+        V.append(VIt->second.begin(), VIt->second.end());
+      else if (PIt != E.funcTypeParamIndices.end())
+        V.append(PIt->second.begin(), PIt->second.end());
+      else
         for (auto *PT : FT->params())
           V.push_back(E.typeIdx(PT));
-      }
       W.EmitRecord(bitc::TYPE_CODE_FUNCTION, V);
     } else if (auto *ST = dyn_cast<StructType>(T)) {
+      if (ST->hasName())
+        emitString(W, bitc::TYPE_CODE_STRUCT_NAME, ST->getName());
       if (ST->isOpaque()) {
         // Opaque struct (e.g., %event_t = type opaque).
         // AIR/LLVM v1 bitcode: STRUCT_NAME + TYPE_CODE_OPAQUE [isPacked=0]
-        if (ST->hasName()) {
-          SmallVector<uint64_t, 32> NV;
-          for (char C : ST->getName())
-            NV.push_back((uint64_t)(unsigned char)C);
-          W.EmitRecord(bitc::TYPE_CODE_STRUCT_NAME, NV);
-        }
         V.push_back(0); // isPacked
         W.EmitRecord(bitc::TYPE_CODE_OPAQUE, V);
-      } else if (ST->hasName()) {
-        SmallVector<uint64_t, 32> NV;
-        for (char C : ST->getName())
-          NV.push_back((uint64_t)(unsigned char)C);
-        W.EmitRecord(bitc::TYPE_CODE_STRUCT_NAME, NV);
-        V.push_back(ST->isPacked() ? 1 : 0);
-        for (auto *ET : ST->elements())
-          V.push_back(E.typeIdx(ET));
-        W.EmitRecord(bitc::TYPE_CODE_STRUCT_NAMED, V);
       } else {
         V.push_back(ST->isPacked() ? 1 : 0);
         for (auto *ET : ST->elements())
           V.push_back(E.typeIdx(ET));
-        W.EmitRecord(bitc::TYPE_CODE_STRUCT_ANON, V);
+        W.EmitRecord(ST->hasName() ? bitc::TYPE_CODE_STRUCT_NAMED
+                                   : bitc::TYPE_CODE_STRUCT_ANON,
+                     V);
       }
     }
   }

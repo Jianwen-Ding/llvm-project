@@ -24,7 +24,6 @@
 #define LLVM_LIB_TARGET_AIR_AIRSCALARARGSTOCONSTANTBUFFERS_H
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
@@ -32,20 +31,6 @@ class AIRScalarArgsToConstantBuffersPass
     : public RequiredPassInfoMixin<AIRScalarArgsToConstantBuffersPass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-};
-
-class AIRScalarArgsToConstantBuffersLegacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  /// With \p ArgumentBufferKernelsOnly, only the kernels whose buffers
-  /// air-argument-buffer packed (Metal's pipeline, where
-  /// air-scalar-buffer-packing leaves them out).
-  AIRScalarArgsToConstantBuffersLegacy(bool ArgumentBufferKernelsOnly = false)
-      : ModulePass(ID), ArgumentBufferKernelsOnly(ArgumentBufferKernelsOnly) {}
-  static char ID;
-
-private:
-  bool ArgumentBufferKernelsOnly;
 };
 
 } // namespace llvm

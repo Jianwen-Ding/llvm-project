@@ -31,6 +31,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
+#include "AGXIRUtils.h"
 #include "Utils/AGXBaseInfo.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallSet.h"
@@ -155,36 +156,29 @@ static std::optional<int64_t> phiStep(PHINode *Phi, Loop &L) {
 /// The address of a load or store of 4-byte aligned words.
 static std::optional<Address> analyze(Instruction &I, Loop &L,
                                       const DataLayout &DL) {
-  if (!isa<LoadInst>(I) && !isa<StoreInst>(I))
+  if (!isa<LoadInst, StoreInst>(I) || I.isVolatile() || I.isAtomic())
     return std::nullopt;
   Value *Ptr = getLoadStorePointerOperand(&I);
   Type *Ty = getLoadStoreType(&I);
-  if (!Ptr || cast<PointerType>(Ptr->getType())->getAddressSpace() !=
-                  AGX::DEVICE_ADDRESS ||
+  if (getLoadStoreAddressSpace(&I) != AGX::DEVICE_ADDRESS ||
       getLoadStoreAlignment(&I) < Align(4) ||
       DL.getTypeStoreSize(Ty) % 4 != 0)
-    return std::nullopt;
-  if (auto *LI = dyn_cast<LoadInst>(&I); LI && !LI->isSimple())
     return std::nullopt;
   // Only one access of 4-byte words: a value of 4-byte elements up to 16
   // bytes, 2 or 4 halves (a word each pair), 8 halves where they are one
   // 16-byte access (L15-E585, E591), 4 bytes. Type legalization's pieces
   // at offsets would each add their offset to the address in 64 bits
   // (gemv_f16's 8 halves in two 8-byte loads: tput +32%).
-  {
-    unsigned Bytes = DL.getTypeStoreSize(Ty);
-    unsigned Elem = DL.getTypeStoreSize(Ty->getScalarType());
-    bool One = Bytes <= 16 && (Elem >= 4 || (Elem == 2 && Bytes <= 8) ||
-                               (Elem == 1 && Bytes == 4));
-    if (Elem == 2 && Bytes == 16)
-      One = isa<StoreInst>(I) ? agxWideHalfStores()
-                              : agxWideHalfLoadBlock(*I.getParent());
-    if (Elem == 1 && Bytes == 16 && isa<LoadInst>(I))
-      One = agxWideByteLoadBlock(*I.getParent());
-    if (!One)
-      return std::nullopt;
-  }
-  if (auto *SI = dyn_cast<StoreInst>(&I); SI && !SI->isSimple())
+  unsigned Bytes = DL.getTypeStoreSize(Ty);
+  unsigned Elem = DL.getTypeStoreSize(Ty->getScalarType());
+  bool One = Bytes <= 16 && (Elem >= 4 || (Elem == 2 && Bytes <= 8) ||
+                             (Elem == 1 && Bytes == 4));
+  if (Elem == 2 && Bytes == 16)
+    One = isa<StoreInst>(I) ? agxWideHalfStores()
+                            : agxWideHalfLoadBlock(*I.getParent());
+  if (Elem == 1 && Bytes == 16 && isa<LoadInst>(I))
+    One = agxWideByteLoadBlock(*I.getParent());
+  if (!One)
     return std::nullopt;
   Address A{&I, nullptr, nullptr, 0, 0, 0};
   auto *G = dyn_cast<GetElementPtrInst>(Ptr);
@@ -205,10 +199,8 @@ static std::optional<Address> analyze(Instruction &I, Loop &L,
   // at a half index in the 16-bit format's xyzw (SelectDeviceAddr32Via16),
   // 4 bytes at a byte index in the byte format's: hscale_dyn's <4 x half>
   // gained only a second counter, +9%)
-  unsigned Bytes = DL.getTypeStoreSize(Ty);
-  if (!A.Offset && ((S == 2 && Bytes == 8) ||
-                    (S == 1 && Bytes == 4 &&
-                     DL.getTypeStoreSize(Ty->getScalarType()) == 1)))
+  if (!A.Offset &&
+      ((S == 2 && Bytes == 8) || (S == 1 && Bytes == 4 && Elem == 1)))
     return std::nullopt;
   A.Size = S;
   A.Base = G->getPointerOperand();
@@ -237,6 +229,34 @@ static cl::opt<bool> AGXHalfPointerCounters(
     cl::desc("A pointer LSR steps by twice a 32-bit counter of halves from "
              "0 as the base plus the counter's halves, its 16-byte half "
              "loads as two 8-byte ones from bases 8 bytes apart"));
+
+/// Whether LD loads 8 halves, at least word aligned, in a block that takes
+/// no 16-byte half loads: type legalization splits it.
+static bool isSplitHalfLoad(const LoadInst *LD) {
+  auto *VT = dyn_cast<FixedVectorType>(LD->getType());
+  return VT && VT->getElementType()->isHalfTy() && VT->getNumElements() == 8 &&
+         LD->getAlign() >= Align(4) && !agxWideHalfLoadBlock(*LD->getParent());
+}
+
+/// LD (isSplitHalfLoad) as two loads of 4 halves: at Ptr, and Idx elements of
+/// ElTy past Base8, Ptr's base plus 8 bytes.
+static void splitHalfLoad(LoadInst *LD, Value *Ptr, Type *ElTy, Value *Base8,
+                          Value *Idx) {
+  IRBuilder<> LB(LD);
+  auto *V4 = FixedVectorType::get(LD->getType()->getScalarType(), 4);
+  auto *L0 = LB.CreateAlignedLoad(V4, Ptr, LD->getAlign());
+  Value *Ptr8 = LB.CreateGEP(ElTy, Base8, Idx);
+  auto *L1 =
+      LB.CreateAlignedLoad(V4, Ptr8, commonAlignment(LD->getAlign(), 8));
+  for (LoadInst *Part : {L0, L1})
+    Part->copyMetadata(*LD, {LLVMContext::MD_alias_scope,
+                             LLVMContext::MD_noalias, LLVMContext::MD_tbaa});
+  Value *R =
+      LB.CreateShuffleVector(L0, L1, ArrayRef<int>{0, 1, 2, 3, 4, 5, 6, 7});
+  R->takeName(LD);
+  LD->replaceAllUsesWith(R);
+  LD->eraseFromParent();
+}
 
 /// LSR steps a row of halves by pointers beside a 32-bit counter of halves
 /// (hdot_dyn: two rows' pointers by 16 bytes, j by 8): each pointer a
@@ -312,31 +332,13 @@ static bool halfPointerCounters(Function &F, LoopInfo &LI) {
       Value *Base8 = nullptr;
       for (User *U : make_early_inc_range(P->users())) {
         auto *LD = dyn_cast<LoadInst>(U);
-        auto *VT = LD ? dyn_cast<FixedVectorType>(LD->getType()) : nullptr;
-        if (VT && VT->getElementType()->isHalfTy() &&
-            VT->getNumElements() == 8 && LD->getAlign() >= Align(4) &&
-            !agxWideHalfLoadBlock(*LD->getParent())) {
-          if (!Base8)
-            Base8 = IRBuilder<>(Pre->getTerminator())
-                        .CreateGEP(HB.getInt8Ty(), P0, HB.getInt64(8),
-                                   P->getName() + ".base8");
-          IRBuilder<> LB(LD);
-          auto *V4 = FixedVectorType::get(VT->getElementType(), 4);
-          auto *L0 = LB.CreateAlignedLoad(V4, NP, LD->getAlign());
-          Value *NP8 = LB.CreateGEP(H, Base8, Idx);
-          auto *L1 = LB.CreateAlignedLoad(
-              V4, NP8, commonAlignment(LD->getAlign(), 8));
-          for (LoadInst *Part : {L0, L1})
-            Part->copyMetadata(*LD, {LLVMContext::MD_alias_scope,
-                                     LLVMContext::MD_noalias,
-                                     LLVMContext::MD_tbaa});
-          Value *R = LB.CreateShuffleVector(L0, L1,
-                                            ArrayRef<int>{0, 1, 2, 3, 4, 5, 6, 7});
-          R->takeName(LD);
-          LD->replaceAllUsesWith(R);
-          LD->eraseFromParent();
+        if (!LD || !isSplitHalfLoad(LD))
           continue;
-        }
+        if (!Base8)
+          Base8 = IRBuilder<>(Pre->getTerminator())
+                      .CreateGEP(HB.getInt8Ty(), P0, HB.getInt64(8),
+                                 P->getName() + ".base8");
+        splitHalfLoad(LD, NP, H, Base8, Idx);
       }
       P->replaceUsesWithIf(NP, [&](Use &U) { return U.getUser() != G; });
       G->replaceAllUsesWith(PoisonValue::get(G->getType()));
@@ -353,11 +355,9 @@ static bool halfPointerCounters(Function &F, LoopInfo &LI) {
     for (BasicBlock *BB : L->blocks())
       for (Instruction &I : make_early_inc_range(*BB)) {
         auto *LD = dyn_cast<LoadInst>(&I);
-        auto *VT = LD ? dyn_cast<FixedVectorType>(LD->getType()) : nullptr;
-        if (!VT || !LD->isSimple() || !VT->getElementType()->isHalfTy() ||
-            VT->getNumElements() != 8 || LD->getAlign() < Align(4) ||
+        if (!LD || !LD->isSimple() ||
             LD->getPointerAddressSpace() != AGX::DEVICE_ADDRESS ||
-            agxWideHalfLoadBlock(*BB))
+            !isSplitHalfLoad(LD))
           continue;
         auto *GP = dyn_cast<GetElementPtrInst>(LD->getPointerOperand());
         Value *X;
@@ -374,22 +374,8 @@ static bool halfPointerCounters(Function &F, LoopInfo &LI) {
                    .CreateGEP(Type::getInt8Ty(F.getContext()), B0,
                               ConstantInt::get(I64, 8),
                               B0->getName() + ".base8");
-        IRBuilder<> LB(LD);
-        auto *V4 = FixedVectorType::get(VT->getElementType(), 4);
-        auto *L0 = LB.CreateAlignedLoad(V4, GP, LD->getAlign());
-        Value *GP8 = LB.CreateGEP(GP->getSourceElementType(), B8,
-                                  GP->getOperand(1));
-        auto *L1 = LB.CreateAlignedLoad(V4, GP8,
-                                        commonAlignment(LD->getAlign(), 8));
-        for (LoadInst *Part : {L0, L1})
-          Part->copyMetadata(*LD, {LLVMContext::MD_alias_scope,
-                                   LLVMContext::MD_noalias,
-                                   LLVMContext::MD_tbaa});
-        Value *R = LB.CreateShuffleVector(
-            L0, L1, ArrayRef<int>{0, 1, 2, 3, 4, 5, 6, 7});
-        R->takeName(LD);
-        LD->replaceAllUsesWith(R);
-        LD->eraseFromParent();
+        splitHalfLoad(LD, GP, GP->getSourceElementType(), B8,
+                      GP->getOperand(1));
         Changed = true;
       }
   }
@@ -417,12 +403,11 @@ bool AGXWordIndices::runOnFunction(Function &F) {
     SmallVector<Address, 8> Accesses;
   };
   SmallVector<Group, 4> Groups;
-  // (the thread positions' bounds, the kernel's upper bounds too, for the
-  // analysis only, in a ScalarEvolution of this pass's own: a row's start
-  // 512 * r, taken off again)
-  SmallVector<WeakVH, 8> Ranged;
-  AGX::addSpecialRegisterRanges(F, &Ranged, /*ForAnalysis=*/true);
   {
+    // (the thread positions' bounds, the kernel's upper bounds too, for the
+    // analysis only, in a ScalarEvolution of this pass's own: a row's start
+    // 512 * r, taken off again)
+    AGX::ScopedAnalysisRanges Ranges(F);
     ScalarEvolution SE(F, TLI, AC, DT, LI);
     for (Loop *L : LI.getLoopsInPreorder()) {
       BasicBlock *Pre = L->getLoopPreheader(), *Latch = L->getLoopLatch();
@@ -491,9 +476,6 @@ bool AGXWordIndices::runOnFunction(Function &F) {
         Groups.push_back({L, Key.first, Key.second, std::move(Accesses)});
     }
   }
-  for (WeakVH &V : Ranged)
-    if (auto *CI = dyn_cast_or_null<CallBase>(V))
-      CI->removeRetAttr(Attribute::Range);
 
   bool Changed = false;
   SmallVector<WeakTrackingVH, 16> Dead;
@@ -606,8 +588,8 @@ bool AGXWordIndices::runOnFunction(Function &F) {
   SmallVector<WeakTrackingVH, 4> Left;
   for (Counter &C : Counters)
     Left.push_back(C.Phi);
-  for (Counter &C : AGXWordIndicesExit ? Counters : SmallVector<Counter, 4>()) {
-    if (!Done.insert(C.Phi).second)
+  for (Counter &C : Counters) {
+    if (!AGXWordIndicesExit || !Done.insert(C.Phi).second)
       continue;
     PHINode *P = C.Phi;
     if (P->getNumIncomingValues() != 2)
@@ -800,24 +782,21 @@ bool AGXWordIndices::runOnFunction(Function &F) {
         } else if (!N->getType()->isIntegerTy(32)) {
           continue;
         }
-        auto *NI = dyn_cast<Instruction>(Trunc ? N : N32);
-        if (NI && !DT.dominates(NI, Pre->getTerminator()))
+        Value *Src = Trunc ? N : N32;
+        auto *NI = dyn_cast<Instruction>(Src);
+        if (NI ? !DT.dominates(NI, Pre->getTerminator())
+               : !isa<Argument, Constant>(Src))
           continue;
-        if (!NI && !isa<Argument>(Trunc ? N : N32) &&
-            !isa<Constant>(Trunc ? N : N32))
-          continue;
+        unsigned LogP = SP->logBase2(), LogW = SW->getValue().logBase2();
         if (Trunc) {
           // (the bits of n below: as for the 32-bit value)
           KnownBits K64 = computeKnownBits(N, DL);
-          unsigned LP = SP->logBase2(), LW = SW->getValue().logBase2();
-          if (K64.countMinTrailingZeros() < LP ||
-              K64.getMaxValue().lshr(LP).shl(LW).getActiveBits() > 32)
+          if (K64.countMinTrailingZeros() < LogP ||
+              K64.getMaxValue().lshr(LogP).shl(LogW).getActiveBits() > 32)
             continue;
-          N32 = IRBuilder<>(Pre->getTerminator())
-                    .CreateTrunc(N, Type::getInt32Ty(F.getContext()));
+          N32 = IRBuilder<>(Pre->getTerminator()).CreateTrunc(N, I32);
         }
         KnownBits KB = computeKnownBits(N32, DL);
-        unsigned LogP = SP->logBase2(), LogW = SW->getValue().logBase2();
         if (KB.countMinTrailingZeros() < LogP ||
             KB.getMaxValue().lshr(LogP).zext(64).shl(LogW).getActiveBits() >
                 32)

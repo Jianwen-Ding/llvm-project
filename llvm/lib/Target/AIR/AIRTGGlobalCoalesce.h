@@ -19,7 +19,6 @@
 #define LLVM_LIB_TARGET_AIR_AIRTGGLOBALCOALESCE_H
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
@@ -27,13 +26,6 @@ class AIRTGGlobalCoalescePass
     : public RequiredPassInfoMixin<AIRTGGlobalCoalescePass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-};
-
-class AIRTGGlobalCoalesceLegacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  AIRTGGlobalCoalesceLegacy() : ModulePass(ID) {}
-  static char ID;
 };
 
 } // namespace llvm

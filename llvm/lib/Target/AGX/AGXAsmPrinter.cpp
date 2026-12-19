@@ -102,20 +102,29 @@ static cl::opt<bool> DeclareTreeGPRs(
     cl::desc("Kernels with calls declare what their call tree uses, not every "
              "register a function may use"));
 
+/// What the code of \p MF itself uses, counting from r0. The masks of its calls
+/// are left out unless \p WithRegMasks: they say what may change, not what is
+/// used.
+static unsigned getOwnGPRCount(const MachineFunction &MF,
+                               bool WithRegMasks = false) {
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  unsigned Count = 1; // r0l is always used for the execution mask.
+  for (unsigned I = 0; I < 128; ++I)
+    if (MRI.isPhysRegUsed(AGX::GPR32RegClass.getRegister(I),
+                          /*SkipRegMaskTest=*/!WithRegMasks))
+      Count = I + 1;
+  return Count;
+}
+
 /// The number of 32-bit general purpose registers used, counting from r0.
 static unsigned getGPRCount(const MachineFunction &MF) {
-  const MachineRegisterInfo &MRI = MF.getRegInfo();
   // A kernel's threads hold the registers of what it calls too, which a
   // register mask that preserves some does not show.
   for (const MachineBasicBlock &MBB : MF)
     for (const MachineInstr &MI : MBB)
       if (MI.getOpcode() == AGX::AGX_CALL)
         return MF.getSubtarget<AGXSubtarget>().getMaxGPRsOfAllFunctions();
-  unsigned Count = 1; // r0l is always used for the execution mask.
-  for (unsigned I = 0; I < 128; ++I)
-    if (MRI.isPhysRegUsed(AGX::GPR32RegClass.getRegister(I)))
-      Count = I + 1;
-  return Count;
+  return getOwnGPRCount(MF, /*WithRegMasks=*/true);
 }
 
 void AGXAsmPrinter::emitFunctionBodyStart() {
@@ -197,18 +206,6 @@ void AGXAsmPrinter::emitGlobalVariable(const GlobalVariable *GV) {
 ///
 /// Argument values are packed little-endian from their first half in 32-bit
 /// words (16-bit arguments in one half).
-/// What the code of \p MF itself uses. The masks of its calls are left out: they
-/// say what may change, not what is used.
-static unsigned getOwnGPRCount(const MachineFunction &MF) {
-  const MachineRegisterInfo &MRI = MF.getRegInfo();
-  unsigned Count = 1;
-  for (unsigned I = 0; I < 128; ++I)
-    if (MRI.isPhysRegUsed(AGX::GPR32RegClass.getRegister(I),
-                          /*SkipRegMaskTest=*/true))
-      Count = I + 1;
-  return Count;
-}
-
 /// The registers \p F and all it reaches through calls use.
 unsigned AGXAsmPrinter::getTreeGPRs(const Function *F) const {
   SmallPtrSet<const Function *, 32> Seen;
@@ -240,8 +237,9 @@ void AGXAsmPrinter::recordKernel() {
         if (MI.getOpcode() == AGX::AGX_CALL) {
           Use.GPRs = std::max(Use.GPRs, 2u); // the link
           const MachineOperand &Target = MI.getOperand(0);
-          const auto *Callee =
-              Target.isGlobal() ? dyn_cast<Function>(Target.getGlobal()) : nullptr;
+          const auto *Callee = Target.isGlobal()
+                                   ? dyn_cast<Function>(Target.getGlobal())
+                                   : nullptr;
           if (Callee)
             Use.Callees.push_back(Callee);
           else
@@ -263,6 +261,9 @@ void AGXAsmPrinter::recordKernel() {
   auto Half = [&](unsigned Arg) {
     return Arg < MFI->ArgHalves.size() ? MFI->ArgHalves[Arg] : ~0u;
   };
+  auto ParamAttr = [&](const Argument &A, StringRef Kind) {
+    return F.getAttributes().getParamAttr(A.getArgNo(), Kind);
+  };
   SmallVector<uint32_t, 16> Args;
   Attribute Desc = F.getFnAttribute("agx-kernel-args");
   if (Desc.isValid()) {
@@ -278,8 +279,8 @@ void AGXAsmPrinter::recordKernel() {
     }
   } else {
     for (const Argument &A : F.args()) {
-      if (F.getAttributes().getParamAttr(A.getArgNo(), "agx-checked").isValid() ||
-          F.getAttributes().getParamAttr(A.getArgNo(), "agx-hidden").isValid())
+      if (ParamAttr(A, "agx-checked").isValid() ||
+          ParamAttr(A, "agx-hidden").isValid())
         continue;
       Type *T = A.getType()->isPointerTy() ? A.getParamByRefType() : nullptr;
       Args.append({T ? 1u : 0u,
@@ -299,8 +300,7 @@ void AGXAsmPrinter::recordKernel() {
     // then per slot: argument, offset, low bound half, high bound half.
     DenseMap<StringRef, unsigned> Hidden;
     for (const Argument &A : F.args()) {
-      Attribute Role =
-          F.getAttributes().getParamAttr(A.getArgNo(), "agx-checked");
+      Attribute Role = ParamAttr(A, "agx-checked");
       if (Role.isValid())
         Hidden[Role.getValueAsString()] = Half(A.getArgNo());
     }
@@ -335,7 +335,7 @@ void AGXAsmPrinter::recordKernel() {
   }
   R.append(TableExt);
   for (const Argument &A : F.args()) {
-    Attribute Role = F.getAttributes().getParamAttr(A.getArgNo(), "agx-hidden");
+    Attribute Role = ParamAttr(A, "agx-hidden");
     if (Role.isValid() && Role.getValueAsString() == "threadgroup-bytes")
       R.append({4, Half(A.getArgNo())});
   }
@@ -352,7 +352,7 @@ void AGXAsmPrinter::recordKernel() {
       R.append({V.Half, Half(V.Arg) + 2 * V.Word, V.Kind});
   }
   for (const Argument &A : F.args()) {
-    Attribute Role = F.getAttributes().getParamAttr(A.getArgNo(), "agx-hidden");
+    Attribute Role = ParamAttr(A, "agx-hidden");
     if (!Role.isValid())
       continue;
     StringRef V = Role.getValueAsString();

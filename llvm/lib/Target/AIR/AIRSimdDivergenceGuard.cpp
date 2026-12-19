@@ -37,9 +37,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "AIRSimdDivergenceGuard.h"
+#include "AIR.h"
 #include "AIRKernelParams.h"
 #include "llvm/ADT/DenseMap.h"
-#include "AIR.h"
 #include "llvm/ADT/SCCIterator.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/PostDominators.h"
@@ -50,7 +50,6 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
-#include "llvm/InitializePasses.h"
 
 using namespace llvm;
 
@@ -76,9 +75,7 @@ static bool hasSimdGroupCalls(const Function &F, SimdFunctions &Funcs) {
 
 static bool isSimdGroupCall(const Instruction &I, SimdFunctions &Funcs) {
   const auto *CI = dyn_cast<CallInst>(&I);
-  if (!CI)
-    return false;
-  const Function *Callee = CI->getCalledFunction();
+  const Function *Callee = CI ? CI->getCalledFunction() : nullptr;
   if (!Callee)
     return false;
   if (!Callee->isDeclaration())
@@ -169,20 +166,5 @@ static bool guardModule(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses AIRSimdDivergenceGuardPass::run(Module &M,
-                                                  ModuleAnalysisManager &AM) {
-  return guardModule(M) ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
-
-bool AIRSimdDivergenceGuardLegacy::runOnModule(Module &M) {
-  return guardModule(M);
-}
-
-char AIRSimdDivergenceGuardLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRSimdDivergenceGuardLegacy, DEBUG_TYPE,
-                "AIR SIMD-group divergence guard", false, false)
-
-ModulePass *llvm::createAIRSimdDivergenceGuardLegacyPass() {
-  return new AIRSimdDivergenceGuardLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRSimdDivergenceGuard, guardModule, DEBUG_TYPE,
+                       "AIR SIMD-group divergence guard")

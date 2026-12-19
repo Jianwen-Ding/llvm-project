@@ -26,7 +26,7 @@ using namespace llvm::support;
 static constexpr size_t HeaderSize = 88;
 
 bool metallib::isMetalLib(StringRef Buffer) {
-  return Buffer.size() >= 4 && Buffer.starts_with("MTLB");
+  return Buffer.starts_with("MTLB");
 }
 
 static Error malformed(const Twine &Msg) {
@@ -95,7 +95,7 @@ metallib::readEntries(MemoryBufferRef Buffer) {
       return malformed("entry " + Twine(I) + " has a bad size");
     uint64_t End = P + BlockSize, T = P + 4;
     Entry E;
-    bool HasOffsets = false, HasSize = false;
+    bool HasSize = false;
     uint64_t BitcodeOff = 0, BitcodeSize = 0;
     while (T + 4 <= End) {
       StringRef Tag = R.bytes(T, 4);
@@ -121,7 +121,6 @@ metallib::readEntries(MemoryBufferRef Buffer) {
         HasSize = true;
       } else if (Tag == "OFFT" && Len >= 24) {
         BitcodeOff = R.u64(Payload + 16);
-        HasOffsets = true;
       } else if (Tag == "VERS" && Len >= 8) {
         E.AIRMajor = R.u16(Payload);
         E.AIRMinor = R.u16(Payload + 2);
@@ -130,9 +129,8 @@ metallib::readEntries(MemoryBufferRef Buffer) {
       }
       T = Payload + Len;
     }
-    // Without its offsets an entry's bitcode is the whole of section 3.
-    if (!HasOffsets)
-      BitcodeOff = 0;
+    // Without its offsets (BitcodeOff is 0) and size an entry's bitcode is the
+    // whole of section 3.
     if (!HasSize)
       BitcodeSize = Sec[3].Size - std::min(BitcodeOff, Sec[3].Size);
     if (BitcodeOff > Sec[3].Size || BitcodeSize > Sec[3].Size - BitcodeOff ||

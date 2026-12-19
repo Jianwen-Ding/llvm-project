@@ -8,13 +8,11 @@
 
 #include "AIRAsyncEventToAlloca.h"
 #include "AIR.h"
-#include "AIRAddressSpaces.h"
-#include "llvm/IR/BasicBlock.h"
+#include "AIRIRUtils.h"
 #include "llvm/IR/Function.h"
-#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
-#include "llvm/InitializePasses.h"
 
 using namespace llvm;
 
@@ -29,37 +27,27 @@ static bool asyncEventToAlloca(Module &M) {
 
   Type *I64 = Type::getInt64Ty(M.getContext());
   for (Function &F : M) {
-    if (F.isDeclaration())
-      continue;
-    for (BasicBlock &BB : F) {
-      for (Instruction &I : BB) {
-        auto *CI = dyn_cast<CallInst>(&I);
-        if (!CI || !CI->getCalledFunction())
-          continue;
-        StringRef Name = CI->getCalledFunction()->getName();
-        bool IsAsyncCopy = Name.starts_with(kAsyncCopyPrefix);
-        bool IsWaitEvents = (Name == kWaitSimdgroupEvents);
-        if (!IsAsyncCopy && !IsWaitEvents)
-          continue;
+    for (Instruction &I : instructions(F)) {
+      auto *CI = dyn_cast<CallInst>(&I);
+      if (!CI || !CI->getCalledFunction())
+        continue;
+      StringRef Name = CI->getCalledFunction()->getName();
+      bool IsAsyncCopy = Name.starts_with(kAsyncCopyPrefix);
+      if (!IsAsyncCopy && Name != kWaitSimdgroupEvents)
+        continue;
 
-        for (unsigned K = 0; K < CI->arg_size(); ++K) {
-          Value *Arg = CI->getArgOperand(K);
-          if (!Arg->getType()->isPointerTy())
-            continue;
-          if (isa<BitCastInst>(Arg))
-            continue;
-          if (IsAsyncCopy) {
-            auto *PI = new PtrToIntInst(Arg, I64, "", CI->getIterator());
-            auto *IP =
-                new IntToPtrInst(PI, Arg->getType(), "", CI->getIterator());
-            CI->setArgOperand(K, IP);
-          } else {
-            auto *BC = CastInst::Create(Instruction::BitCast, Arg,
-                                        Arg->getType(), "", CI->getIterator());
-            CI->setArgOperand(K, BC);
-          }
-          Changed = true;
+      for (unsigned K = 0; K < CI->arg_size(); ++K) {
+        Value *Arg = CI->getArgOperand(K);
+        if (!Arg->getType()->isPointerTy() || isa<BitCastInst>(Arg))
+          continue;
+        if (IsAsyncCopy) {
+          auto *PI = new PtrToIntInst(Arg, I64, "", CI->getIterator());
+          CI->setArgOperand(
+              K, new IntToPtrInst(PI, Arg->getType(), "", CI->getIterator()));
+        } else {
+          metal::insertPointerBitCast(*CI, K);
         }
+        Changed = true;
       }
     }
   }
@@ -67,21 +55,5 @@ static bool asyncEventToAlloca(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses AIRAsyncEventToAllocaPass::run(Module &M,
-                                                   ModuleAnalysisManager &AM) {
-  return asyncEventToAlloca(M) ? PreservedAnalyses::none()
-                               : PreservedAnalyses::all();
-}
-
-bool AIRAsyncEventToAllocaLegacy::runOnModule(Module &M) {
-  return asyncEventToAlloca(M);
-}
-
-char AIRAsyncEventToAllocaLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRAsyncEventToAllocaLegacy, DEBUG_TYPE,
-                "AIR Async Event to Alloca", false, false)
-
-ModulePass *llvm::createAIRAsyncEventToAllocaLegacyPass() {
-  return new AIRAsyncEventToAllocaLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRAsyncEventToAlloca, asyncEventToAlloca, DEBUG_TYPE,
+                       "AIR Async Event to Alloca")

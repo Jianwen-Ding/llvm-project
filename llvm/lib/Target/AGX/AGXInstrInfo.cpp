@@ -53,17 +53,6 @@ bool AGXInstrInfo::isSchedulingBoundary(const MachineInstr &MI,
          AGXGenInstrInfo::isSchedulingBoundary(MI, MBB, MF);
 }
 
-void AGXInstrInfo::copy32(MachineBasicBlock &MBB,
-                          MachineBasicBlock::iterator MI, const DebugLoc &DL,
-                          MCRegister Dst, MCRegister Src, bool KillSrc) const {
-  BuildMI(MBB, MI, DL, get(AGX::BITOP_I32), Dst)
-      .addImm(BitopMov)
-      .addImm(0)
-      .addReg(Src, getKillRegState(KillSrc))
-      .addImm(0)
-      .addImm(0);
-}
-
 void AGXInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
                                MachineBasicBlock::iterator MI,
                                const DebugLoc &DL, Register DestReg,
@@ -76,19 +65,18 @@ void AGXInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   if (!D.isGPR() || Bits != S.getSizeInBits())
     report_fatal_error("unsupported AGX register copy");
 
-  if (Bits == 16) {
-    BuildMI(MBB, MI, DL, get(AGX::BITOP_I16), DestReg)
+  auto Copy = [&](unsigned Opc, MCRegister Dst, MCRegister Src, bool Kill) {
+    BuildMI(MBB, MI, DL, get(Opc), Dst)
         .addImm(BitopMov)
         .addImm(0)
-        .addReg(SrcReg, getKillRegState(KillSrc))
+        .addReg(Src, getKillRegState(Kill))
         .addImm(0)
         .addImm(0);
-    return;
-  }
-  if (Bits == 32) {
-    copy32(MBB, MI, DL, DestReg, SrcReg, KillSrc);
-    return;
-  }
+  };
+  if (Bits == 16)
+    return Copy(AGX::BITOP_I16, DestReg, SrcReg, KillSrc);
+  if (Bits == 32)
+    return Copy(AGX::BITOP_I32, DestReg, SrcReg, KillSrc);
 
   // Register tuples are copied one 32-bit register at a time, in an order
   // that does not clobber source registers before they are read.
@@ -98,9 +86,8 @@ void AGXInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   bool Backwards = D.HalfIndex > S.HalfIndex && !S.isUniform();
   for (unsigned I = 0; I < N; ++I) {
     unsigned Idx = SubRegs[Backwards ? N - 1 - I : I];
-    MCRegister DstSub = RI.getSubReg(DestReg, Idx);
-    MCRegister SrcSub = RI.getSubReg(SrcReg, Idx);
-    copy32(MBB, MI, DL, DstSub, SrcSub, KillSrc && I == N - 1);
+    Copy(AGX::BITOP_I32, RI.getSubReg(DestReg, Idx), RI.getSubReg(SrcReg, Idx),
+         KillSrc && I == N - 1);
   }
 }
 
@@ -128,6 +115,14 @@ static std::pair<unsigned, unsigned> getStackFormat(unsigned Bits) {
   return {AGX::FMT_I32, (1u << (Bits / 32)) - 1};
 }
 
+static MachineMemOperand *getStackMMO(MachineFunction &MF, int FrameIndex,
+                                      MachineMemOperand::Flags F) {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  return MF.getMachineMemOperand(
+      MachinePointerInfo::getFixedStack(MF, FrameIndex), F,
+      MFI.getObjectSize(FrameIndex), MFI.getObjectAlign(FrameIndex));
+}
+
 void AGXInstrInfo::storeRegToStackSlot(MachineBasicBlock &MBB,
                                        MachineBasicBlock::iterator MI,
                                        Register SrcReg, bool IsKill,
@@ -135,21 +130,16 @@ void AGXInstrInfo::storeRegToStackSlot(MachineBasicBlock &MBB,
                                        const TargetRegisterClass *RC,
                                        Register VReg,
                                        MachineInstr::MIFlag Flags) const {
-  MachineFunction &MF = *MBB.getParent();
-  MachineFrameInfo &MFI = MF.getFrameInfo();
   unsigned Bits = RI.getRegSizeInBits(*RC);
   auto [Fmt, Mask] = getStackFormat(Bits);
-  MachineMemOperand *MMO = MF.getMachineMemOperand(
-      MachinePointerInfo::getFixedStack(MF, FrameIndex),
-      MachineMemOperand::MOStore, MFI.getObjectSize(FrameIndex),
-      MFI.getObjectAlign(FrameIndex));
   BuildMI(MBB, MI, DebugLoc(), get(getStackOpcode(Bits, /*Store=*/true)))
       .addImm(0)
       .addImm(Fmt)
       .addImm(Mask)
       .addReg(SrcReg, getKillRegState(IsKill))
       .addFrameIndex(FrameIndex)
-      .addMemOperand(MMO)
+      .addMemOperand(getStackMMO(*MBB.getParent(), FrameIndex,
+                                 MachineMemOperand::MOStore))
       .setMIFlags(Flags);
 }
 
@@ -159,21 +149,16 @@ void AGXInstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
                                         const TargetRegisterClass *RC,
                                         Register VReg, unsigned SubReg,
                                         MachineInstr::MIFlag Flags) const {
-  MachineFunction &MF = *MBB.getParent();
-  MachineFrameInfo &MFI = MF.getFrameInfo();
   unsigned Bits = RI.getRegSizeInBits(*RC);
   auto [Fmt, Mask] = getStackFormat(Bits);
-  MachineMemOperand *MMO = MF.getMachineMemOperand(
-      MachinePointerInfo::getFixedStack(MF, FrameIndex),
-      MachineMemOperand::MOLoad, MFI.getObjectSize(FrameIndex),
-      MFI.getObjectAlign(FrameIndex));
   BuildMI(MBB, MI, DebugLoc(), get(getStackOpcode(Bits, /*Store=*/false)),
           DestReg)
       .addImm(0)
       .addImm(Fmt)
       .addImm(Mask)
       .addFrameIndex(FrameIndex)
-      .addMemOperand(MMO)
+      .addMemOperand(getStackMMO(*MBB.getParent(), FrameIndex,
+                                 MachineMemOperand::MOLoad))
       .setMIFlags(Flags);
 }
 
@@ -209,26 +194,27 @@ static bool isStackStore(unsigned Opc) {
   }
 }
 
-Register AGXInstrInfo::isLoadFromStackSlot(const MachineInstr &MI,
-                                           int &FrameIndex) const {
-  if (!isStackLoad(MI.getOpcode()))
-    return Register();
+/// Whether \p MI accesses a whole stack slot, setting \p FrameIndex to it.
+static bool isStackSlotAccess(const MachineInstr &MI, int &FrameIndex) {
   const MachineOperand *O = getNamedOperand(MI, AGX::OpName::O);
   // (target flags: an offset into the slot, not the slot)
   if (!O || !O->isFI() || O->getTargetFlags())
-    return Register();
+    return false;
   FrameIndex = O->getIndex();
+  return true;
+}
+
+Register AGXInstrInfo::isLoadFromStackSlot(const MachineInstr &MI,
+                                           int &FrameIndex) const {
+  if (!isStackLoad(MI.getOpcode()) || !isStackSlotAccess(MI, FrameIndex))
+    return Register();
   return MI.getOperand(0).getReg();
 }
 
 Register AGXInstrInfo::isStoreToStackSlot(const MachineInstr &MI,
                                           int &FrameIndex) const {
-  if (!isStackStore(MI.getOpcode()))
+  if (!isStackStore(MI.getOpcode()) || !isStackSlotAccess(MI, FrameIndex))
     return Register();
-  const MachineOperand *O = getNamedOperand(MI, AGX::OpName::O);
-  if (!O || !O->isFI() || O->getTargetFlags())
-    return Register();
-  FrameIndex = O->getIndex();
   return getNamedOperand(MI, AGX::OpName::R)->getReg();
 }
 
@@ -339,9 +325,7 @@ unsigned AGXInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   if (MI.isMetaInstruction())
     return 0;
   int Real = pseudoToMCOpcode(MI.getOpcode());
-  if (Real >= 0)
-    return get(Real).getSize();
-  return MI.getDesc().getSize();
+  return get(Real >= 0 ? Real : MI.getOpcode()).getSize();
 }
 
 int AGXInstrInfo::pseudoToMCOpcode(unsigned Opcode) const {
@@ -351,7 +335,5 @@ int AGXInstrInfo::pseudoToMCOpcode(unsigned Opcode) const {
   unsigned Real = ST.getEncodingFamily() == AGXSubtarget::Apple9
                       ? Entry->Apple9Real
                       : Entry->G13Real;
-  if (Real == AGX::AGX_NO_REAL)
-    return -1;
-  return Real;
+  return Real == AGX::AGX_NO_REAL ? -1 : int(Real);
 }

@@ -17,7 +17,6 @@
 #define LLVM_LIB_TARGET_AIR_LLVMTOAIRINTRINSICS_H
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
@@ -25,13 +24,6 @@ class LLVMToAIRIntrinsicsPass
     : public RequiredPassInfoMixin<LLVMToAIRIntrinsicsPass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-};
-
-class LLVMToAIRIntrinsicsLegacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  LLVMToAIRIntrinsicsLegacy() : ModulePass(ID) {}
-  static char ID;
 };
 
 } // namespace llvm

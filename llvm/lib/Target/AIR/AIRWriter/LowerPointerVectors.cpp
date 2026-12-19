@@ -63,8 +63,7 @@ void lowerVectorPointerToInt(Module &M) {
       auto *PVT = cast<FixedVectorType>(V->getType());
       if (isa<UndefValue>(V))
         return UndefValue::get(intVecTy(PVT));
-      if (isa<ConstantAggregateZero>(V) ||
-          (isa<Constant>(V) && cast<Constant>(V)->isNullValue()))
+      if (auto *C = dyn_cast<Constant>(V); C && C->isNullValue())
         return ConstantAggregateZero::get(intVecTy(PVT));
 
       return B.CreatePtrToInt(V, intVecTy(PVT));
@@ -96,21 +95,19 @@ void lowerVectorPointerToInt(Module &M) {
         Value *T = asIntVec(Sel->getTrueValue(), B);
         Value *Fv = asIntVec(Sel->getFalseValue(), B);
         Repl = B.CreateSelect(Sel->getCondition(), T, Fv);
-      } else if (auto *BC = dyn_cast<BitCastInst>(I)) {
-
-        Repl = asIntVec(BC->getOperand(0), B);
+      } else if (isa<BitCastInst, AddrSpaceCastInst>(I)) {
+        // (a cast to another address space: the address, in the target's
+        // 64-bit flat address space)
+        Repl = asIntVec(I->getOperand(0), B);
       } else if (auto *ITP = dyn_cast<IntToPtrInst>(I)) {
         // the integers themselves, at the pointer width
         Repl = B.CreateZExtOrTrunc(ITP->getOperand(0),
                                    intVecTy(cast<FixedVectorType>(I->getType())));
-      } else if (auto *ASC = dyn_cast<AddrSpaceCastInst>(I)) {
-        // the address, in the target's 64-bit flat address space
-        Repl = asIntVec(ASC->getOperand(0), B);
       } else if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
         auto *PVT = cast<FixedVectorType>(GEP->getType());
         unsigned N = PVT->getNumElements();
         Value *Base = asIntVec(GEP->getPointerOperand(), B);
-        auto *VecI64 = FixedVectorType::get(I64, N);
+        auto *VecI64 = intVecTy(PVT);
         Value *Off = ConstantAggregateZero::get(VecI64);
         auto splat = [&](Value *S) -> Value * {
           if (S->getType()->isVectorTy())
@@ -186,12 +183,9 @@ void lowerVectorPointerToInt(Module &M) {
       }
     }
 
-    for (Instruction *I : reverse(PtrVecDefs)) {
-      if (!IntOf.count(I))
-        continue;
-      if (!I->use_empty())
+    for (Instruction *I : reverse(PtrVecDefs))
+      if (IntOf.count(I) && !I->use_empty())
         I->replaceAllUsesWith(UndefValue::get(I->getType()));
-    }
 
     SmallVector<Instruction *, 8> Dead;
     for (auto &BB : F)

@@ -167,7 +167,7 @@ bool AGXUniformConstantsPass::runOnMachineFunction(MachineFunction &MF) {
     uint32_t Imm = uint32_t(MI.getOperand(1).getImm());
     if (MI.getOpcode() == AGX::MOV_IMM32)
       return Imm;
-    if (MI.getOpcode() == AGX::MOV_IMM16 && AGXUniformConstants16 &&
+    if (AGXUniformConstants16 &&
         MI.getOperand(0).getReg().isVirtual() && (Imm & 0xffff) > 255 &&
         (AGXUniformConstants16Loops ||
          none_of(MRI.use_nodbg_instructions(MI.getOperand(0).getReg()),

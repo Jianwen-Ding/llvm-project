@@ -29,13 +29,6 @@ public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
 };
 
-class AIRArgumentBufferLegacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  AIRArgumentBufferLegacy() : ModulePass(ID) {}
-  static char ID;
-};
-
 ModulePass *createAIRArgumentBufferLegacyPass();
 void initializeAIRArgumentBufferLegacyPass(PassRegistry &);
 

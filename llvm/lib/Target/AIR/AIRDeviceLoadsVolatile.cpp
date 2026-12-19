@@ -9,51 +9,33 @@
 #include "AIRDeviceLoadsVolatile.h"
 #include "AIR.h"
 #include "AIRAddressSpaces.h"
+#include "AIRIRUtils.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/LoopInfo.h"
-#include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
-#include "llvm/IR/Operator.h"
-#include "llvm/InitializePasses.h"
 
 using namespace llvm;
 
 #define DEBUG_TYPE "air-device-loads-volatile"
 
-// AIR device address space.
-
-static bool isDeviceLoad(const Instruction *I) {
-  if (auto *LI = dyn_cast<LoadInst>(I))
-    return LI->getPointerAddressSpace() == metal::AS::Device;
-  return false;
-}
-
-static bool isDeviceStore(const Instruction *I) {
-  if (auto *SI = dyn_cast<StoreInst>(I))
-    return SI->getPointerAddressSpace() == metal::AS::Device;
-  return false;
-}
-
 // Collect the pointer operand of every cmpxchg-named call in F.
 static void collectCASPtrs(Function &F,
                            SmallPtrSetImpl<const Value *> &CasPtrs) {
-  for (BasicBlock &BB : F)
-    for (Instruction &I : BB)
-      if (auto *CI = dyn_cast<CallInst>(&I))
-        if (const Function *Callee = CI->getCalledFunction())
-          if (Callee->getName().contains("cmpxchg"))
-            if (CI->arg_size() >= 1)
-              CasPtrs.insert(CI->getArgOperand(0));
+  for (Instruction &I : instructions(F))
+    if (auto *CI = dyn_cast<CallInst>(&I))
+      if (const Function *Callee = CI->getCalledFunction())
+        if (Callee->getName().contains("cmpxchg") && CI->arg_size() >= 1)
+          CasPtrs.insert(CI->getArgOperand(0));
 }
 
 // True if Ptr transparently derives from any value in CasPtrs via
-// GEP / bitcast / addrspacecast / ptrtoint+inttoptr / unique select+phi.
-// Mirrors the reach walker in AIRAliasAnnotate.cpp.
+// GEP / bitcast / addrspacecast / ptrtoint+inttoptr / select / phi.
 static bool reachesCASPtr(const Value *V,
                           const SmallPtrSetImpl<const Value *> &CasPtrs,
                           SmallPtrSetImpl<const Value *> &Seen) {
@@ -61,58 +43,23 @@ static bool reachesCASPtr(const Value *V,
     return false;
   if (CasPtrs.count(V))
     return true;
-  if (auto *GEP = dyn_cast<GEPOperator>(V))
-    return reachesCASPtr(GEP->getPointerOperand(), CasPtrs, Seen);
-  if (auto *BC = dyn_cast<BitCastOperator>(V))
-    return reachesCASPtr(BC->getOperand(0), CasPtrs, Seen);
-  if (auto *ASC = dyn_cast<AddrSpaceCastOperator>(V))
-    return reachesCASPtr(ASC->getPointerOperand(), CasPtrs, Seen);
-  if (auto *I2P = dyn_cast<IntToPtrInst>(V))
-    if (auto *P2I = dyn_cast<PtrToIntInst>(I2P->getOperand(0)))
-      return reachesCASPtr(P2I->getPointerOperand(), CasPtrs, Seen);
+  if (const Value *Source = metal::pointerSource(V))
+    return reachesCASPtr(Source, CasPtrs, Seen);
+  auto Reaches = [&](const Value *In) {
+    return reachesCASPtr(In, CasPtrs, Seen);
+  };
   if (auto *Sel = dyn_cast<SelectInst>(V))
-    return reachesCASPtr(Sel->getTrueValue(), CasPtrs, Seen) ||
-           reachesCASPtr(Sel->getFalseValue(), CasPtrs, Seen);
-  if (auto *PN = dyn_cast<PHINode>(V)) {
-    for (unsigned I = 0; I < PN->getNumIncomingValues(); I++)
-      if (reachesCASPtr(PN->getIncomingValue(I), CasPtrs, Seen))
-        return true;
-  }
+    return Reaches(Sel->getTrueValue()) || Reaches(Sel->getFalseValue());
+  if (auto *PN = dyn_cast<PHINode>(V))
+    return any_of(PN->incoming_values(), Reaches);
   return false;
 }
 
-static bool reachesCASPtr(const Value *V,
-                          const SmallPtrSetImpl<const Value *> &CasPtrs) {
-  SmallPtrSet<const Value *, 16> Seen;
-  return reachesCASPtr(V, CasPtrs, Seen);
-}
-
-static Value *accessPtr(Instruction *I) {
-  if (auto *LI = dyn_cast<LoadInst>(I))
-    return LI->getPointerOperand();
-  if (auto *SI = dyn_cast<StoreInst>(I))
-    return SI->getPointerOperand();
-  return nullptr;
-}
-
 static bool derivesFromKernelArg(const Value *V) {
-  while (true) {
-    if (isa<Argument>(V))
-      return true;
-    if (auto *GEP = dyn_cast<GEPOperator>(V)) {
-      V = GEP->getPointerOperand();
-      continue;
-    }
-    if (auto *BC = dyn_cast<BitCastOperator>(V)) {
-      V = BC->getOperand(0);
-      continue;
-    }
-    if (auto *ASC = dyn_cast<AddrSpaceCastOperator>(V)) {
-      V = ASC->getPointerOperand();
-      continue;
-    }
-    return false;
-  }
+  while (const Value *Source =
+             metal::pointerSource(V, /*ThroughIntegers=*/false))
+    V = Source;
+  return isa<Argument>(V);
 }
 
 static std::string coherentTypeSuffix(Type *Ty) {
@@ -137,44 +84,36 @@ static std::string coherentTypeSuffix(Type *Ty) {
   return scalarSuffix(Ty);
 }
 
-static bool makeCoherent(Instruction *I) {
+// Makes device load or store I an air.{load,store}.device_coherent call, or
+// volatile where there is none for its type.
+static void makeCoherent(Instruction *I) {
   Module *M = I->getModule();
   LLVMContext &Ctx = M->getContext();
-  PointerType *PtrTy = PointerType::get(Ctx, metal::AS::Device);
-
-  if (auto *LI = dyn_cast<LoadInst>(I)) {
-    Type *Ty = LI->getType();
-    std::string Suf = coherentTypeSuffix(Ty);
-    if (Suf.empty()) {
+  Type *Ty = getLoadStoreType(I);
+  auto *LI = dyn_cast<LoadInst>(I);
+  auto *SI = dyn_cast<StoreInst>(I);
+  std::string Suf = coherentTypeSuffix(Ty);
+  if (Suf.empty()) {
+    if (LI)
       LI->setVolatile(true);
-      return true;
-    }
-    std::string Name = "air.load.device_coherent." + Suf + ".p1" + Suf;
-    FunctionType *FTy = FunctionType::get(Ty, {PtrTy}, false);
-    FunctionCallee FC = M->getOrInsertFunction(Name, FTy);
-    IRBuilder<> B(LI);
-    CallInst *Call = B.CreateCall(FC, {LI->getPointerOperand()});
-    LI->replaceAllUsesWith(Call);
-    LI->eraseFromParent();
-    return true;
-  }
-  if (auto *SI = dyn_cast<StoreInst>(I)) {
-    Type *Ty = SI->getValueOperand()->getType();
-    std::string Suf = coherentTypeSuffix(Ty);
-    if (Suf.empty()) {
+    else
       SI->setVolatile(true);
-      return true;
-    }
-    std::string Name = "air.store.device_coherent." + Suf + ".p1" + Suf;
-    FunctionType *FTy =
-        FunctionType::get(Type::getVoidTy(Ctx), {Ty, PtrTy}, false);
-    FunctionCallee FC = M->getOrInsertFunction(Name, FTy);
-    IRBuilder<> B(SI);
-    B.CreateCall(FC, {SI->getValueOperand(), SI->getPointerOperand()});
-    SI->eraseFromParent();
-    return true;
+    return;
   }
-  return false;
+  PointerType *PtrTy = PointerType::get(Ctx, metal::AS::Device);
+  std::string Name = (Twine("air.") + (LI ? "load" : "store") +
+                      ".device_coherent." + Suf + ".p1" + Suf)
+                         .str();
+  IRBuilder<> B(I);
+  if (LI) {
+    FunctionCallee FC = M->getOrInsertFunction(Name, Ty, PtrTy);
+    LI->replaceAllUsesWith(B.CreateCall(FC, {LI->getPointerOperand()}));
+  } else {
+    FunctionCallee FC =
+        M->getOrInsertFunction(Name, Type::getVoidTy(Ctx), Ty, PtrTy);
+    B.CreateCall(FC, {SI->getValueOperand(), SI->getPointerOperand()});
+  }
+  I->eraseFromParent();
 }
 
 static bool deviceLoadsVolatile(Module &M) {
@@ -194,49 +133,50 @@ static bool deviceLoadsVolatile(Module &M) {
     SmallPtrSet<const Value *, 4> CasPtrs;
     collectCASPtrs(F, CasPtrs);
     if (!CasPtrs.empty()) {
-      bool HasScalarLock = false;
-      for (const Value *P : CasPtrs)
-        if (isa<Argument>(P))
-          HasScalarLock = true;
+      bool HasScalarLock =
+          any_of(CasPtrs, [](const Value *P) { return isa<Argument>(P); });
 
       SmallVector<Instruction *, 16> ToCoherent;
-      for (BasicBlock &BB : F) {
-        for (Instruction &I : BB) {
-          Value *Ptr = accessPtr(&I);
-          if (!Ptr || !(isDeviceLoad(&I) || isDeviceStore(&I)))
-            continue;
-          if (reachesCASPtr(Ptr, CasPtrs)) {
-            if (auto *LI = dyn_cast<LoadInst>(&I))
-              LI->setVolatile(true);
-            else
-              cast<StoreInst>(&I)->setVolatile(true);
-            Changed = true;
-          } else if (HasScalarLock && derivesFromKernelArg(Ptr)) {
-            ToCoherent.push_back(&I);
-          }
+      for (Instruction &I : instructions(F)) {
+        Value *Ptr = getLoadStorePointerOperand(&I);
+        if (!Ptr ||
+            Ptr->getType()->getPointerAddressSpace() != metal::AS::Device)
+          continue;
+        SmallPtrSet<const Value *, 16> Seen;
+        if (reachesCASPtr(Ptr, CasPtrs, Seen)) {
+          if (auto *LI = dyn_cast<LoadInst>(&I))
+            LI->setVolatile(true);
+          else
+            cast<StoreInst>(&I)->setVolatile(true);
+          Changed = true;
+        } else if (HasScalarLock && derivesFromKernelArg(Ptr)) {
+          ToCoherent.push_back(&I);
         }
       }
       for (Instruction *I : ToCoherent)
-        Changed |= makeCoherent(I);
+        makeCoherent(I);
+      Changed |= !ToCoherent.empty();
       continue;
     }
 
     DominatorTree DT(F);
     LoopInfo LI(DT);
 
+    // A device load in a loop that stores to the very pointer it reads.
     for (Loop *L : LI.getLoopsInPreorder()) {
       SmallPtrSet<Value *, 8> StoredPtrs;
       for (BasicBlock *BB : L->blocks())
         for (Instruction &I : *BB)
-          if (isDeviceStore(&I))
-            StoredPtrs.insert(cast<StoreInst>(&I)->getPointerOperand());
+          if (auto *SI = dyn_cast<StoreInst>(&I);
+              SI && SI->getPointerAddressSpace() == metal::AS::Device)
+            StoredPtrs.insert(SI->getPointerOperand());
       if (StoredPtrs.empty())
         continue;
 
       for (BasicBlock *BB : L->blocks()) {
         for (Instruction &I : *BB) {
           auto *LdI = dyn_cast<LoadInst>(&I);
-          if (LdI && isDeviceLoad(&I) && !LdI->isVolatile() &&
+          if (LdI && !LdI->isVolatile() &&
               StoredPtrs.count(LdI->getPointerOperand())) {
             LdI->setVolatile(true);
             Changed = true;
@@ -249,21 +189,5 @@ static bool deviceLoadsVolatile(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses AIRDeviceLoadsVolatilePass::run(Module &M,
-                                                    ModuleAnalysisManager &AM) {
-  return deviceLoadsVolatile(M) ? PreservedAnalyses::none()
-                                : PreservedAnalyses::all();
-}
-
-bool AIRDeviceLoadsVolatileLegacy::runOnModule(Module &M) {
-  return deviceLoadsVolatile(M);
-}
-
-char AIRDeviceLoadsVolatileLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRDeviceLoadsVolatileLegacy, DEBUG_TYPE,
-                "AIR Device Loads Volatile", false, false)
-
-ModulePass *llvm::createAIRDeviceLoadsVolatileLegacyPass() {
-  return new AIRDeviceLoadsVolatileLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRDeviceLoadsVolatile, deviceLoadsVolatile, DEBUG_TYPE,
+                       "AIR Device Loads Volatile")

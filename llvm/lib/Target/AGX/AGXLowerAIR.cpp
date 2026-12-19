@@ -33,6 +33,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
+#include "AGXIRUtils.h"
 #include "AGXSubtarget.h"
 #include "AGXTargetMachine.h"
 #include "Utils/AGXBaseInfo.h"
@@ -736,6 +737,21 @@ static AtomicOrdering ordering(Value *Order) {
 // makes no memory of a dispatch coherent with the host until it completes, so
 // an atomic of this scope needs no host coherence) or anything wider (and an
 // unknown scope): the system.
+/// O without its release half (a load, or a failed compare-exchange, writes
+/// nothing).
+static AtomicOrdering withoutRelease(AtomicOrdering O) {
+  if (O == AtomicOrdering::Release)
+    return AtomicOrdering::Monotonic;
+  return O == AtomicOrdering::AcquireRelease ? AtomicOrdering::Acquire : O;
+}
+
+/// O without its acquire half (a store reads nothing).
+static AtomicOrdering withoutAcquire(AtomicOrdering O) {
+  if (O == AtomicOrdering::Acquire)
+    return AtomicOrdering::Monotonic;
+  return O == AtomicOrdering::AcquireRelease ? AtomicOrdering::Release : O;
+}
+
 static SyncScope::ID syncScope(LLVMContext &Ctx, Value *Scope) {
   auto *C = dyn_cast<ConstantInt>(Scope);
   if (C && C->getZExtValue() <= 1)
@@ -777,11 +793,7 @@ bool LowerAIR::lowerAtomic(IRBuilder<> &B, CallInst &CI, StringRef Name,
     // (.i64: a front end's 64-bit compare-exchange, native on AGX)
     Value *Expected = B.CreateLoad(CI.getArgOperand(2)->getType(), ExpectedPtr);
     AtomicOrdering Success = ordering(CI.getArgOperand(3));
-    AtomicOrdering Failure = ordering(CI.getArgOperand(4));
-    if (Failure == AtomicOrdering::Release)
-      Failure = AtomicOrdering::Monotonic;
-    else if (Failure == AtomicOrdering::AcquireRelease)
-      Failure = AtomicOrdering::Acquire;
+    AtomicOrdering Failure = withoutRelease(ordering(CI.getArgOperand(4)));
     auto *X = B.CreateAtomicCmpXchg(Ptr, Expected, CI.getArgOperand(2),
                                     MaybeAlign(), Success, Failure,
                                     syncScope(Ctx, CI.getArgOperand(5)));
@@ -808,14 +820,7 @@ bool LowerAIR::lowerAtomic(IRBuilder<> &B, CallInst &CI, StringRef Name,
         T->isVectorTy())
       return false;
     AtomicOrdering O = ordering(CI.getArgOperand(IsLoad ? 1 : 2));
-    if (IsLoad && (O == AtomicOrdering::Release))
-      O = AtomicOrdering::Monotonic;
-    else if (IsLoad && O == AtomicOrdering::AcquireRelease)
-      O = AtomicOrdering::Acquire;
-    else if (!IsLoad && O == AtomicOrdering::Acquire)
-      O = AtomicOrdering::Monotonic;
-    else if (!IsLoad && O == AtomicOrdering::AcquireRelease)
-      O = AtomicOrdering::Release;
+    O = IsLoad ? withoutRelease(O) : withoutAcquire(O);
     SyncScope::ID SS = syncScope(Ctx, CI.getArgOperand(IsLoad ? 2 : 3));
     Align A(M.getDataLayout().getTypeStoreSize(T));
     bool Vol = isVolatile(CI.getArgOperand(IsLoad ? 3 : 4));
@@ -922,14 +927,21 @@ bool LowerAIR::lowerSIMD(IRBuilder<> &B, CallInst &CI, StringRef Name,
   auto Lane = [&](unsigned I) {
     return B.CreateZExtOrTrunc(CI.getArgOperand(I), B.getInt32Ty());
   };
-  auto Active = [&] {
-    return B.CreateIntrinsic(Quad ? agx_quad_ballot : agx_simd_ballot,
-                             {B.getTrue()});
+  ID Read = Quad ? agx_quad_shuffle : agx_simd_shuffle;
+  ID Ballot = Quad ? agx_quad_ballot : agx_simd_ballot;
+  auto Active = [&] { return B.CreateIntrinsic(Ballot, {B.getTrue()}); };
+  // This thread's lane, and the lowest active one.
+  auto Self = [&] {
+    Value *Index = B.CreateIntrinsic(agx_thread_index_in_simdgroup, {});
+    return Quad ? B.CreateAnd(Index, B.getInt32(3)) : Index;
+  };
+  auto First = [&] {
+    return B.CreateIntrinsic(Intrinsic::cttz, {B.getInt32Ty()},
+                             {Active(), B.getFalse()});
   };
 
   ID Shuffle = StringSwitch<ID>(Op)
-                   .Cases({"shuffle", "broadcast"},
-                          Quad ? agx_quad_shuffle : agx_simd_shuffle)
+                   .Cases({"shuffle", "broadcast"}, Read)
                    .Case("shuffle_xor",
                          Quad ? agx_quad_shuffle_xor : agx_simd_shuffle_xor)
                    .Case("shuffle_up",
@@ -959,19 +971,12 @@ bool LowerAIR::lowerSIMD(IRBuilder<> &B, CallInst &CI, StringRef Name,
     return true;
   }
   if (Op == "is_first" && CI.arg_size() == 0 && Ty->isIntegerTy(1)) {
-    Value *Self = B.CreateIntrinsic(agx_thread_index_in_simdgroup, {});
-    if (Quad)
-      Self = B.CreateAnd(Self, B.getInt32(3));
-    Value *First = B.CreateIntrinsic(Intrinsic::cttz, {B.getInt32Ty()},
-                                     {Active(), B.getFalse()});
-    Result = B.CreateICmpEQ(Self, First);
+    Value *Index = Self();
+    Result = B.CreateICmpEQ(Index, First());
     return true;
   }
   if (Op == "broadcast_first" && CI.arg_size() == 1) {
-    Value *First = B.CreateIntrinsic(Intrinsic::cttz, {B.getInt32Ty()},
-                                     {Active(), B.getFalse()});
-    Result = B.CreateIntrinsic(Quad ? agx_quad_shuffle : agx_simd_shuffle, {Ty},
-                               {CI.getArgOperand(0), First});
+    Result = B.CreateIntrinsic(Read, {Ty}, {CI.getArgOperand(0), First()});
     return true;
   }
   // shuffle_and_fill_{down,up}(data, fill, delta, modulo): within segments
@@ -980,12 +985,10 @@ bool LowerAIR::lowerSIMD(IRBuilder<> &B, CallInst &CI, StringRef Name,
   if ((Op == "shuffle_and_fill_down" || Op == "shuffle_and_fill_up") &&
       CI.arg_size() == 4) {
     bool Down = Op == "shuffle_and_fill_down";
-    Value *Self = B.CreateIntrinsic(agx_thread_index_in_simdgroup, {});
-    if (Quad)
-      Self = B.CreateAnd(Self, B.getInt32(3));
+    Value *Index = Self();
     Value *Delta = Lane(2), *Mod = Lane(3);
-    Value *Pos = B.CreateURem(Self, Mod);
-    Value *Base = B.CreateSub(Self, Pos);
+    Value *Pos = B.CreateURem(Index, Mod);
+    Value *Base = B.CreateSub(Index, Pos);
     Value *Inside, *Src;
     if (Down) {
       Value *To = B.CreateAdd(Pos, Delta);
@@ -997,15 +1000,13 @@ bool LowerAIR::lowerSIMD(IRBuilder<> &B, CallInst &CI, StringRef Name,
       Src = B.CreateAdd(Base,
                         B.CreateSelect(Inside, From, B.CreateAdd(From, Mod)));
     }
-    ID Read = Quad ? agx_quad_shuffle : agx_simd_shuffle;
     Value *Data = B.CreateIntrinsic(Read, {Ty}, {CI.getArgOperand(0), Src});
     Value *Fill = B.CreateIntrinsic(Read, {Ty}, {CI.getArgOperand(1), Src});
     Result = B.CreateSelect(Inside, Data, Fill);
     return true;
   }
   if (Op == "ballot" && CI.arg_size() == 1) {
-    Value *Mask = B.CreateIntrinsic(Quad ? agx_quad_ballot : agx_simd_ballot,
-                                    {CI.getArgOperand(0)});
+    Value *Mask = B.CreateIntrinsic(Ballot, {CI.getArgOperand(0)});
     Result = B.CreateZExtOrTrunc(Mask, Ty);
     return true;
   }
@@ -1395,20 +1396,20 @@ void LowerAIR::lowerMatrices(Function &F) {
         continue;
       IRBuilder<> IB(&I);
       Old.push_back(&I);
-      if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
-        Value *V = IB.CreateBinOp(BO->getOpcode(), Get(BO->getOperand(0)),
-                                  Get(BO->getOperand(1)), I.getName());
+      // I's fragment V, with I's flags.
+      auto SetWithFlags = [&](Value *V) {
         if (auto *VI = dyn_cast<Instruction>(V))
           VI->copyIRFlags(&I);
         Frag[&I] = V;
+      };
+      if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
+        SetWithFlags(IB.CreateBinOp(BO->getOpcode(), Get(BO->getOperand(0)),
+                                    Get(BO->getOperand(1)), I.getName()));
         continue;
       }
       if (auto *UO = dyn_cast<UnaryOperator>(&I)) {
-        Value *V = IB.CreateUnOp(UO->getOpcode(), Get(UO->getOperand(0)),
-                                 I.getName());
-        if (auto *VI = dyn_cast<Instruction>(V))
-          VI->copyIRFlags(&I);
-        Frag[&I] = V;
+        SetWithFlags(IB.CreateUnOp(UO->getOpcode(), Get(UO->getOperand(0)),
+                                   I.getName()));
         continue;
       }
       if (auto *S = dyn_cast<SelectInst>(&I);
@@ -1436,11 +1437,8 @@ void LowerAIR::lowerMatrices(Function &F) {
       // fpext and fptrunc between matrix element types.
       if (auto *C = dyn_cast<CastInst>(&I);
           C && isMatrix(C->getType()) && isMatrix(C->getSrcTy())) {
-        Value *V = IB.CreateCast(C->getOpcode(), Get(C->getOperand(0)),
-                                 FragTy(C->getType()), I.getName());
-        if (auto *VI = dyn_cast<Instruction>(V))
-          VI->copyIRFlags(&I);
-        Frag[&I] = V;
+        SetWithFlags(IB.CreateCast(C->getOpcode(), Get(C->getOperand(0)),
+                                   FragTy(C->getType()), I.getName()));
         continue;
       }
       if (isa<FreezeInst>(I)) {
@@ -1457,12 +1455,9 @@ void LowerAIR::lowerMatrices(Function &F) {
         SmallVector<Value *, 4> Args;
         for (Value *A : II->args())
           Args.push_back(isMatrix(A->getType()) ? Get(A) : A);
-        Value *New = IB.CreateIntrinsic(II->getIntrinsicID(),
+        SetWithFlags(IB.CreateIntrinsic(II->getIntrinsicID(),
                                         {FragTy(II->getType())}, Args, nullptr,
-                                        I.getName());
-        if (auto *NI = dyn_cast<Instruction>(New))
-          NI->copyIRFlags(&I);
-        Frag[&I] = New;
+                                        I.getName()));
         continue;
       }
       auto *CI = dyn_cast<CallInst>(&I);
@@ -1867,52 +1862,6 @@ static std::pair<Value *, int64_t> baseAndOffset(Value *P) {
   }
 }
 
-/// An integer min or max of A and B: the intrinsic, or a select of the
-/// operands of its compare (select (icmp ugt a, b), a, b is umax(a, b); with
-/// the operands swapped, umin).
-static std::optional<AtomicRMWInst::BinOp> matchIntMinMax(Value *N, Value *&A,
-                                                         Value *&B) {
-  using namespace PatternMatch;
-  if (match(N, m_SMax(m_Value(A), m_Value(B))))
-    return AtomicRMWInst::Max;
-  if (match(N, m_SMin(m_Value(A), m_Value(B))))
-    return AtomicRMWInst::Min;
-  if (match(N, m_UMax(m_Value(A), m_Value(B))))
-    return AtomicRMWInst::UMax;
-  if (match(N, m_UMin(m_Value(A), m_Value(B))))
-    return AtomicRMWInst::UMin;
-  CmpPredicate P;
-  Value *T, *F;
-  if (!match(N, m_Select(m_ICmp(P, m_Value(A), m_Value(B)), m_Value(T),
-                         m_Value(F))))
-    return std::nullopt;
-  bool Same = T == A && F == B, Swapped = T == B && F == A;
-  if (!Same && !Swapped)
-    return std::nullopt;
-  std::optional<AtomicRMWInst::BinOp> Op;
-  switch (ICmpInst::Predicate(P)) {
-  case ICmpInst::ICMP_UGT:
-  case ICmpInst::ICMP_UGE:
-    Op = Same ? AtomicRMWInst::UMax : AtomicRMWInst::UMin;
-    break;
-  case ICmpInst::ICMP_ULT:
-  case ICmpInst::ICMP_ULE:
-    Op = Same ? AtomicRMWInst::UMin : AtomicRMWInst::UMax;
-    break;
-  case ICmpInst::ICMP_SGT:
-  case ICmpInst::ICMP_SGE:
-    Op = Same ? AtomicRMWInst::Max : AtomicRMWInst::Min;
-    break;
-  case ICmpInst::ICMP_SLT:
-  case ICmpInst::ICMP_SLE:
-    Op = Same ? AtomicRMWInst::Min : AtomicRMWInst::Max;
-    break;
-  default:
-    return std::nullopt;
-  }
-  return Op;
-}
-
 // A 64-bit atomic operation the Metal pipeline emulates under a spin lock
 // (AIRLowerAtomicRMW: Metal's atomics are 32-bit), as it writes it:
 //
@@ -1961,8 +1910,7 @@ static bool recoverLockedAtomic(BasicBlock &Held) {
     return false;
   // The value read, and the value written.
   auto Half = [](Value *Read, unsigned Shift) {
-    return Shift ? m_Shl(m_ZExt(m_Specific(Read)), m_SpecificInt(Shift))
-                 : m_Shl(m_ZExt(m_Specific(Read)), m_SpecificInt(Shift));
+    return m_Shl(m_ZExt(m_Specific(Read)), m_SpecificInt(Shift));
   };
   Value *N;
   if (!match(WLo->getValOperand(),
@@ -2011,7 +1959,7 @@ static bool recoverLockedAtomic(BasicBlock &Held) {
       (match(N, m_Xor(m_Value(A), m_Value(B))) &&
        Pick(AtomicRMWInst::Xor, true)) ||
       [&] {
-        std::optional<AtomicRMWInst::BinOp> MM = matchIntMinMax(N, A, B);
+        std::optional<AtomicRMWInst::BinOp> MM = AGX::matchIntMinMax(N, A, B);
         return MM && Pick(*MM, true);
       }();
   if (!Matched) {
@@ -2140,21 +2088,18 @@ static void deviceCoherentVolatiles(Function &F) {
   LLVMContext &Ctx = F.getContext();
   SyncScope::ID Device = Ctx.getOrInsertSyncScopeID("device");
   const DataLayout &DL = F.getDataLayout();
-  auto Eligible = [&](Type *T, Align A, unsigned AS) {
-    return AS == AGX::DEVICE_ADDRESS && (T->isIntegerTy(32) || T->isFloatTy()) &&
-           A >= Align(DL.getTypeStoreSize(T));
-  };
   for (Instruction &I : instructions(F)) {
-    if (auto *L = dyn_cast<LoadInst>(&I)) {
-      if (L->isVolatile() && !L->isAtomic() &&
-          Eligible(L->getType(), L->getAlign(), L->getPointerAddressSpace()))
-        L->setAtomic(AtomicOrdering::Monotonic, Device);
-    } else if (auto *S = dyn_cast<StoreInst>(&I)) {
-      if (S->isVolatile() && !S->isAtomic() &&
-          Eligible(S->getValueOperand()->getType(), S->getAlign(),
-                   S->getPointerAddressSpace()))
-        S->setAtomic(AtomicOrdering::Monotonic, Device);
-    }
+    if (!isa<LoadInst, StoreInst>(I) || !I.isVolatile() || I.isAtomic())
+      continue;
+    Type *T = getLoadStoreType(&I);
+    if (getLoadStoreAddressSpace(&I) != AGX::DEVICE_ADDRESS ||
+        !(T->isIntegerTy(32) || T->isFloatTy()) ||
+        getLoadStoreAlignment(&I) < Align(DL.getTypeStoreSize(T)))
+      continue;
+    if (auto *L = dyn_cast<LoadInst>(&I))
+      L->setAtomic(AtomicOrdering::Monotonic, Device);
+    else
+      cast<StoreInst>(I).setAtomic(AtomicOrdering::Monotonic, Device);
   }
 }
 
@@ -2597,8 +2542,7 @@ static bool recoverAtomicLoop(CallInst *CI, bool Sub) {
     if (&I != Old && &I != CI && &I != CX && &I != Loaded && &I != Ok && &I != Br)
       return false;
   // the loop's values used after it: the loaded value (the old one)
-  for (Instruction *V : {(Instruction *)Old, (Instruction *)CI, (Instruction *)CX,
-                         (Instruction *)Ok})
+  for (Instruction *V : std::initializer_list<Instruction *>{Old, CI, CX, Ok})
     for (User *U : V->users())
       if (cast<Instruction>(U)->getParent() != Loop)
         return false;
@@ -2665,10 +2609,9 @@ void LowerAIR::recoverDoubles() {
       // (the emulation of a subnormal-preserving float atomic in a flushing
       // function relies on them).
       bool Conversion = Name.starts_with("from_") || Name.starts_with("to_");
-      if (!NativeF64 && Conversion) {
-        if (Calls.lookup(CI->getFunction()) > NativeF64ConversionsMax)
-          continue;
-      }
+      if (!NativeF64 && Conversion &&
+          Calls.lookup(CI->getFunction()) > NativeF64ConversionsMax)
+        continue;
       if (!NativeF64 && (Name == "from_f32" || Name == "to_f32") &&
           CI->getFunction()->getDenormalMode(APFloat::IEEEsingle()) !=
               DenormalMode::getIEEE())
@@ -2684,23 +2627,31 @@ void LowerAIR::recoverDoubles() {
         return B.CreateBitCast(CI->getArgOperand(I), F64);
       };
       auto Bits = [&](Value *V) { return B.CreateBitCast(V, I64); };
+      auto Arith = StringSwitch<unsigned>(Name)
+                       .Case("add", Instruction::FAdd)
+                       .Case("sub", Instruction::FSub)
+                       .Case("mul", Instruction::FMul)
+                       .Case("div", Instruction::FDiv)
+                       .Default(0);
+      auto Unary = StringSwitch<Intrinsic::ID>(Name)
+                       .Case("sqrt", Intrinsic::sqrt)
+                       .Case("floor", Intrinsic::floor)
+                       .Case("roundeven", Intrinsic::roundeven)
+                       .Default(Intrinsic::not_intrinsic);
+      auto Pred = StringSwitch<CmpInst::Predicate>(Name)
+                      .Case("unord", CmpInst::FCMP_UNO)
+                      .Case("eq", CmpInst::FCMP_OEQ)
+                      .Case("lt", CmpInst::FCMP_OLT)
+                      .Default(CmpInst::BAD_FCMP_PREDICATE);
       Value *R = nullptr;
-      if (Name == "add" && NArgs == 2)
-        R = Bits(B.CreateFAdd(D(0), D(1)));
-      else if (Name == "sub" && NArgs == 2)
-        R = Bits(B.CreateFSub(D(0), D(1)));
-      else if (Name == "mul" && NArgs == 2)
-        R = Bits(B.CreateFMul(D(0), D(1)));
-      else if (Name == "div" && NArgs == 2)
-        R = Bits(B.CreateFDiv(D(0), D(1)));
+      if (Arith && NArgs == 2)
+        R = Bits(B.CreateBinOp(Instruction::BinaryOps(Arith), D(0), D(1)));
       else if (Name == "fma" && NArgs == 3)
         R = Bits(B.CreateIntrinsic(Intrinsic::fma, F64, {D(0), D(1), D(2)}));
-      else if (Name == "sqrt" && NArgs == 1)
-        R = Bits(B.CreateUnaryIntrinsic(Intrinsic::sqrt, D(0)));
-      else if (Name == "floor" && NArgs == 1)
-        R = Bits(B.CreateUnaryIntrinsic(Intrinsic::floor, D(0)));
-      else if (Name == "roundeven" && NArgs == 1)
-        R = Bits(B.CreateUnaryIntrinsic(Intrinsic::roundeven, D(0)));
+      else if (Unary && NArgs == 1)
+        R = Bits(B.CreateUnaryIntrinsic(Unary, D(0)));
+      else if (Pred != CmpInst::BAD_FCMP_PREDICATE && NArgs == 2)
+        R = B.CreateZExt(B.CreateFCmp(Pred, D(0), D(1)), I32);
       else if (Name == "from_i64" && NArgs == 1)
         R = Bits(B.CreateSIToFP(CI->getArgOperand(0), F64));
       else if (Name == "from_u64" && NArgs == 1)
@@ -2723,12 +2674,6 @@ void LowerAIR::recoverDoubles() {
         R = B.CreateIntrinsic(Intrinsic::fptosi_sat, {I64, F64}, {D(0)});
       else if (Name == "to_u64" && NArgs == 1)
         R = B.CreateIntrinsic(Intrinsic::fptoui_sat, {I64, F64}, {D(0)});
-      else if (Name == "unord" && NArgs == 2)
-        R = B.CreateZExt(B.CreateFCmpUNO(D(0), D(1)), I32);
-      else if (Name == "eq" && NArgs == 2)
-        R = B.CreateZExt(B.CreateFCmpOEQ(D(0), D(1)), I32);
-      else if (Name == "lt" && NArgs == 2)
-        R = B.CreateZExt(B.CreateFCmpOLT(D(0), D(1)), I32);
       if (!R || R->getType() != CI->getType())
         continue;
       CI->replaceAllUsesWith(R);
@@ -2828,23 +2773,19 @@ void LowerAIR::lowerCalls() {
       Value *Result = nullptr;
       if (!CI || CI->getCalledFunction() != &F ||
           !lowerCall(*CI, Name, Result)) {
-        const Function *In =
-            isa<Instruction>(U) ? cast<Instruction>(U)->getFunction() : nullptr;
-        error(In, "the AIR function " + Name + " has no AGX lowering");
+        auto *UI = dyn_cast<Instruction>(U);
+        error(UI ? UI->getFunction() : nullptr,
+              "the AIR function " + Name + " has no AGX lowering");
         continue;
       }
       if (Result) {
         Result->takeName(CI);
-        // (a front end's promise that a flush does not change the result)
-        if (auto *RI = dyn_cast<Instruction>(Result);
-            RI && CI->hasMetadata("air.flush.harmless"))
-          RI->setMetadata("air.flush.harmless",
-                          CI->getMetadata("air.flush.harmless"));
-        // (a front end's IEEE operation in flushing code: AGXUsage.rst)
-        if (auto *RI = dyn_cast<Instruction>(Result);
-            RI && CI->hasMetadata("agx.keep-denormals"))
-          RI->setMetadata("agx.keep-denormals",
-                          CI->getMetadata("agx.keep-denormals"));
+        // (a front end's promise that a flush does not change the result,
+        // and its IEEE operation in flushing code: AGXUsage.rst)
+        if (auto *RI = dyn_cast<Instruction>(Result))
+          for (const char *Kind : {"air.flush.harmless", "agx.keep-denormals"})
+            if (MDNode *MD = CI->getMetadata(Kind))
+              RI->setMetadata(Kind, MD);
         CI->replaceAllUsesWith(Result);
       }
       CI->eraseFromParent();
@@ -3064,18 +3005,16 @@ bool LowerAIR::run() {
     Old->dropAllReferences();
   for (auto [Old, New] : Globals)
     Old->setInitializer(nullptr);
-  for (auto [Old, New] : Functions) {
+  auto Replace = [](GlobalValue *Old, GlobalValue *New) {
     std::string Name = Old->getName().str();
     Old->replaceAllUsesWith(PoisonValue::get(Old->getType()));
     Old->eraseFromParent();
     New->setName(Name);
-  }
-  for (auto [Old, New] : Globals) {
-    std::string Name = Old->getName().str();
-    Old->replaceAllUsesWith(PoisonValue::get(Old->getType()));
-    Old->eraseFromParent();
-    New->setName(Name);
-  }
+  };
+  for (auto [Old, New] : Functions)
+    Replace(Old, New);
+  for (auto [Old, New] : Globals)
+    Replace(Old, New);
   // The globals in their order (it decides the layout of the global data).
   for (GlobalVariable *GV : Order) {
     GV->removeFromParent();

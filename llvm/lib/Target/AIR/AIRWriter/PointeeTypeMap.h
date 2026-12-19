@@ -13,7 +13,6 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/IR/Module.h"
-#include "llvm/IR/PassManager.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Value.h"
 
@@ -35,7 +34,7 @@ namespace metal {
 // %p = getelementptr float, ptr addrspace(1) %buf, i32 %idx
 // %v = load float, ptr addrspace(1) %p
 //
-// PointeeTypeMap after InferTypedPointersPass:
+// PointeeTypeMap (buildPointeeTypeMap):
 // %buf → float (inferred from GEP source type)
 // %p → float (inferred from load type)
 //
@@ -57,30 +56,7 @@ namespace metal {
 // 4. i1* crashes GPU JIT - remap to i8*
 // 5. Constant buffer ptrs (addrspace 2) follow scalar packing rules
 //
-// ── Two-stage design: Analysis vs Pass (READ THIS BEFORE EDITING) ─────────
-//
-// The pointee-type logic deliberately lives in TWO places, and they overlap.
-// This is intentional, but fragile - keep them in sync.
-//
-// * PointeeTypeAnalysis::run (PointeeTypeMap.cpp) is a cached LLVM Analysis.
-// It builds the map from scratch and MUST be fully self-contained: the pass
-// manager may invalidate and recompute it at any point, so every
-// AIR-specific override (MMA collapse, async-copy event_t, i1->i8) has to
-// be reproducible here with no outside state.
-//
-// * InferTypedPointersPass::run (InferTypedPointers.cpp) is a Transform Pass.
-// It calls getResult<PointeeTypeAnalysis>() to get the map, then REFINES it
-// after doing IR mutations the analysis can't do (e.g. the
-// ptrtoint+inttoptr atomic fixup). Because those mutations create new SSA
-// values, the MMA/async overrides must be re-applied here too.
-//
-// Net effect: the MMA + async-copy override blocks are near-duplicated across
-// the two files. If you change one (e.g. add a new MMA intrinsic variant),
-// change BOTH. The shared intrinsic-name constants below exist so at least
-// those can't silently diverge.
-
-// Shared MMA intrinsic names, used by both PointeeTypeAnalysis and
-// InferTypedPointersPass. Keep additions here, not copy-pasted per file.
+// The MMA intrinsic names the map's rules go by.
 namespace mma_intrinsics {
 inline constexpr const char *kLoad =
     "air.simdgroup_matrix_8x8_load.v64f32.p3f32";
@@ -110,11 +86,6 @@ public:
   // Remove a pointer's entry (used when erasing instructions).
   void remove(llvm::Value *ptr) { map.erase(ptr); }
 
-  // Iterate all entries.
-  auto begin() const { return map.begin(); }
-  auto end() const { return map.end(); }
-  size_t size() const { return map.size(); }
-
   // ── Inference helpers ────────────────────────────────────────────────
 
   // Infer pointee type from how a pointer is used (loads, stores, GEPs).
@@ -124,9 +95,6 @@ public:
   inferFromUsage(llvm::Value *Ptr,
                  llvm::SmallPtrSetImpl<llvm::Value *> &Visited);
 
-  // Apply the "MMA present → all device ptrs are float*" rule.
-  void collapseDevicePointersToFloat(llvm::Module &M);
-
   // Apply the "i1* → i8*" rule.
   void remapI1ToI8(llvm::Module &M);
 
@@ -134,20 +102,12 @@ private:
   llvm::DenseMap<llvm::Value *, llvm::Type *> map;
 };
 
-// Compute the pointee-type side table for a module. This is a pure function of
-// the module (no analysis-manager state), so callers that aren't running under
-// the new-PM analysis machinery -- e.g. the legacy metallib writer pass -- can
-// call it directly.
+// Compute the pointee-type side table for a module: a pure function of the
+// module.
 PointeeTypeMap buildPointeeTypeMap(llvm::Module &M);
 
 inline constexpr llvm::StringRef kEventTypeName = "event_t";
 llvm::StructType *getOrCreateEventType(llvm::LLVMContext &Ctx);
-
-struct PointeeTypeAnalysis : llvm::AnalysisInfoMixin<PointeeTypeAnalysis> {
-  using Result = PointeeTypeMap;
-  Result run(llvm::Module &M, llvm::ModuleAnalysisManager &AM);
-  static llvm::AnalysisKey Key;
-};
 
 } // namespace metal
 } // namespace llvm

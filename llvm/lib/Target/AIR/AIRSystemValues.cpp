@@ -7,16 +7,17 @@
 //===----------------------------------------------------------------------===//
 
 #include "AIRSystemValues.h"
+#include "AIR.h"
+#include "AIRAddressSpaces.h"
 #include "AIRKernelParams.h"
 #include "AIRLowerAtomicRMW.h"
 #include "AIRWriter/AIRVersion.h"
 #include "AIRWriter/PointeeTypeMap.h"
-#include "AIR.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
-#include "llvm/Support/StringSaver.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/DiagnosticInfo.h"
@@ -25,106 +26,36 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
-#include "llvm/InitializePasses.h"
-
-#include <cstdio>
+#include "llvm/Support/StringSaver.h"
 
 using namespace llvm;
 
 #define DEBUG_TYPE "air-air-system-values"
 
-// AIR system value intrinsic-name prefixes.
-static constexpr StringLiteral kCallPid("air.threadgroup_position_in_grid");
-static constexpr StringLiteral kCallTid("air.thread_position_in_grid");
-static constexpr StringLiteral kCallTidTG("air.thread_position_in_threadgroup");
-static constexpr StringLiteral kCallSimdlane("air.thread_index_in_simdgroup");
-static constexpr StringLiteral kCallNumProg("air.threadgroups_per_grid");
-static constexpr StringLiteral kCallTGSize("air.threads_per_threadgroup");
-static constexpr StringLiteral kCallSimdSize("air.threads_per_simdgroup");
-static constexpr StringLiteral kCallGridSize("air.threads_per_grid");
-static constexpr StringLiteral
-    kCallTGIndex("air.thread_index_in_threadgroup");
-static constexpr StringLiteral
-    kCallNumSimd("air.simdgroups_per_threadgroup");
-static constexpr StringLiteral
-    kCallSimdId("air.simdgroup_index_in_threadgroup");
-
-// AIR metadata-tag strings.
-static constexpr StringLiteral
-    kMDThreadPositionInGrid("air.thread_position_in_grid");
-static constexpr StringLiteral
-    kMDThreadgroupPositionInGrid("air.threadgroup_position_in_grid");
-static constexpr StringLiteral
-    kMDThreadPositionInTG("air.thread_position_in_threadgroup");
-static constexpr StringLiteral
-    kMDThreadIndexInSimdgroup("air.thread_index_in_simdgroup");
-static constexpr StringLiteral
-    kMDThreadgroupsPerGrid("air.threadgroups_per_grid");
-static constexpr StringLiteral
-    kMDThreadsPerThreadgroup("air.threads_per_threadgroup");
-static constexpr StringLiteral
-    kMDThreadsPerSimdgroup("air.threads_per_simdgroup");
-static constexpr StringLiteral kMDThreadsPerGrid("air.threads_per_grid");
-static constexpr StringLiteral
-    kMDThreadIndexInThreadgroup("air.thread_index_in_threadgroup");
-static constexpr StringLiteral
-    kMDSimdgroupsPerThreadgroup("air.simdgroups_per_threadgroup");
-static constexpr StringLiteral
-    kMDSimdgroupIndexInThreadgroup("air.simdgroup_index_in_threadgroup");
-
-static constexpr StringLiteral kMDBuffer("air.buffer");
-static constexpr StringLiteral kMDLocationIndex("air.location_index");
-static constexpr StringLiteral kMDRead("air.read");
-static constexpr StringLiteral kMDReadWrite("air.read_write");
-static constexpr StringLiteral kMDAddressSpace("air.address_space");
-static constexpr StringLiteral kMDArgTypeSize("air.arg_type_size");
-static constexpr StringLiteral kMDArgTypeAlignSize("air.arg_type_align_size");
-static constexpr StringLiteral kMDArgTypeName("air.arg_type_name");
-static constexpr StringLiteral kMDArgName("air.arg_name");
-
-static constexpr StringLiteral kNMDKernel("air.kernel");
-static constexpr StringLiteral kNMDVersion("air.version");
-static constexpr StringLiteral kNMDLanguageVersion("air.language_version");
-
 namespace {
+/// A system value: the AIR function that returns it has the name of its role
+/// in !air.kernel (possibly with a type suffix).
 struct SysValParam {
-  StringRef IntrinsicName;
+  StringRef Tag;
   StringRef ParamName;
-  StringRef MDTag; // the parameter's role in !air.kernel
-  bool IsVector;   // true = <3 x i32>, false = i32
-  const char *Dims[3];
-};
+  bool IsVector; // true = <3 x i32>, false = i32
 
-/// A system-value parameter this pass added to a kernel.
-struct AddedSysVal {
-  unsigned ArgNo;
-  const SysValParam *Info;
+  StringRef typeName() const { return IsVector ? "uint3" : "uint"; }
 };
 } // namespace
 
 static const SysValParam kSysVals[] = {
-    {kCallPid, "pid", kMDThreadgroupPositionInGrid, true,
-     {"pid_x", "pid_y", "pid_z"}},
-    {kCallTid, "tid", kMDThreadPositionInGrid, true,
-     {"tid_x", "tid_y", "tid_z"}},
-    {kCallTidTG, "tidtg", kMDThreadPositionInTG, true,
-     {"tidtg_x", "tidtg_y", "tidtg_z"}},
-    {kCallSimdlane, "simdlane", kMDThreadIndexInSimdgroup, false,
-     {"simdlane", "", ""}},
-    {kCallNumProg, "numprog", kMDThreadgroupsPerGrid, true,
-     {"numprog_x", "numprog_y", "numprog_z"}},
-    {kCallTGSize, "tgsize", kMDThreadsPerThreadgroup, true,
-     {"tgsize_x", "tgsize_y", "tgsize_z"}},
-    {kCallSimdSize, "simdsize", kMDThreadsPerSimdgroup, false,
-     {"simdsize", "", ""}},
-    {kCallNumSimd, "numsimd", kMDSimdgroupsPerThreadgroup, false,
-     {"numsimd", "", ""}},
-    {kCallSimdId, "simdid", kMDSimdgroupIndexInThreadgroup, false,
-     {"simdid", "", ""}},
-    {kCallGridSize, "gridsize", kMDThreadsPerGrid, true,
-     {"gridsize_x", "gridsize_y", "gridsize_z"}},
-    {kCallTGIndex, "tgindex", kMDThreadIndexInThreadgroup, false,
-     {"tgindex", "", ""}},
+    {air::ThreadgroupPositionInGrid, "pid", true},
+    {air::ThreadPositionInGrid, "tid", true},
+    {air::ThreadPositionInThreadgroup, "tidtg", true},
+    {air::ThreadIndexInSimdgroup, "simdlane", false},
+    {air::ThreadgroupsPerGrid, "numprog", true},
+    {air::ThreadsPerThreadgroup, "tgsize", true},
+    {air::ThreadsPerSimdgroup, "simdsize", false},
+    {air::SimdgroupsPerThreadgroup, "numsimd", false},
+    {air::SimdgroupIndexInThreadgroup, "simdid", false},
+    {air::ThreadsPerGrid, "gridsize", true},
+    {air::ThreadIndexInThreadgroup, "tgindex", false},
 };
 
 namespace {
@@ -200,12 +131,18 @@ static bool airSystemValues(Module &M) {
   const DataLayout &DL = M.getDataLayout();
   BumpPtrAllocator Alloc;
   StringSaver Names(Alloc);
+  auto Int = [&](uint64_t V) {
+    return ConstantAsMetadata::get(ConstantInt::get(I32, V));
+  };
+  auto Str = [&](StringRef S) { return MDString::get(Ctx, S); };
+  // How !air.kernel describes system-value parameter A.
+  auto SysValNode = [&](const Argument &A, const SysValParam &SV) {
+    return MDNode::get(Ctx, {Int(A.getArgNo()), Str(SV.Tag),
+                             Str(air::ArgTypeName), Str(SV.typeName()),
+                             Str(air::ArgName), Str(airArgName(A))});
+  };
 
   bool Changed = false;
-  // The system-value parameters added to each kernel. They, not argument
-  // names, say which parameters are system values: a kernel's own argument
-  // may be named tid.
-  DenseMap<Function *, SmallVector<AddedSysVal, 4>> SysValArgs;
 
   // The system-value calls in each function.
   struct UsedSysVal {
@@ -215,7 +152,7 @@ static bool airSystemValues(Module &M) {
   };
   SmallVector<UsedSysVal, 8> UsedSysVals;
   for (const SysValParam &SV : kSysVals) {
-    Function *Decl = findDeclByPrefix(M, SV.IntrinsicName);
+    Function *Decl = findDeclByPrefix(M, SV.Tag);
     if (!Decl)
       continue;
     MapVector<Function *, SmallVector<CallInst *, 4>> Calls;
@@ -234,18 +171,18 @@ static bool airSystemValues(Module &M) {
   // Each function using a system value gets it as a parameter, from its
   // callers, up to the kernel's parameter (a pre-baked !air.kernel's when it
   // has one already).
-  NamedMDNode *PreBaked = M.getNamedMetadata(kNMDKernel);
-  auto KernelNode = [&](Function &F) -> MDNode * {
+  NamedMDNode *PreBaked = M.getNamedMetadata(air::KernelMD);
+  // The parameters of F that a pre-baked !air.kernel describes.
+  auto KernelArgs = [&](Function &F) -> std::pair<MDNode *, MDNode *> {
     if (PreBaked)
       for (MDNode *K : PreBaked->operands())
         if (K->getNumOperands() == 3 &&
             mdconst::dyn_extract_or_null<Function>(K->getOperand(0)) == &F)
-          return K;
-    return nullptr;
+          return {K, dyn_cast<MDNode>(K->getOperand(2))};
+    return {nullptr, nullptr};
   };
   auto Existing = [&](Function &F, StringRef Key) -> Argument * {
-    MDNode *K = KernelNode(F);
-    auto *Args = K ? dyn_cast<MDNode>(K->getOperand(2)) : nullptr;
+    MDNode *Args = KernelArgs(F).second;
     if (!Args)
       return nullptr;
     for (const MDOperand &Op : Args->operands()) {
@@ -262,267 +199,186 @@ static bool airSystemValues(Module &M) {
   };
   SmallVector<AIRKernelParamRequest, 8> Requests;
   for (const UsedSysVal &USV : UsedSysVals)
-    Requests.push_back({USV.F, USV.Info->MDTag,
-                        USV.Info->IsVector ? Vec3 : I32,
+    Requests.push_back({USV.F, USV.Info->Tag, USV.Info->IsVector ? Vec3 : I32,
                         USV.Info->ParamName});
   AIRKernelParams Params = addKernelParams(M, Requests, Existing);
   Changed |= !UsedSysVals.empty();
 
-  // The parameters added to kernels, described in !air.kernel: by the code
-  // below, or, pre-baked, here.
+  // The system-value parameters added to each kernel, described in
+  // !air.kernel: by the code below, or, pre-baked, here. They, not argument
+  // names, say which parameters are system values: a kernel's own argument
+  // may be named tid.
+  DenseMap<Function *,
+           SmallVector<std::pair<Argument *, const SysValParam *>, 4>>
+      SysValArgs;
   for (auto &[F, Key, A] : Params.Added) {
-    const SysValParam *Info = nullptr;
-    for (const SysValParam &SV : kSysVals)
-      if (SV.MDTag == Key)
-        Info = &SV;
-    SysValArgs[F].push_back({A->getArgNo(), Info});
-    MDNode *K = KernelNode(*F);
-    auto *Args = K ? dyn_cast<MDNode>(K->getOperand(2)) : nullptr;
+    const SysValParam *Info =
+        find_if(kSysVals, [Tag = StringRef(Key)](const SysValParam &SV) {
+          return SV.Tag == Tag;
+        });
+    SysValArgs[F].push_back({A, Info});
+    auto [K, Args] = KernelArgs(*F);
     if (!Args)
       continue;
     SmallVector<Metadata *, 8> Ops(Args->operands());
-    Ops.push_back(MDNode::get(
-        Ctx, {ConstantAsMetadata::get(ConstantInt::get(I32, A->getArgNo())),
-              MDString::get(Ctx, Info->MDTag),
-              MDString::get(Ctx, kMDArgTypeName),
-              MDString::get(Ctx, Info->IsVector ? "uint3" : "uint"),
-              MDString::get(Ctx, kMDArgName), MDString::get(Ctx, airArgName(*A))}));
+    Ops.push_back(SysValNode(*A, *Info));
     K->replaceOperandWith(2, MDNode::get(Ctx, Ops));
   }
 
   for (UsedSysVal &USV : UsedSysVals) {
     Function *NewF = Params.get(USV.F);
-    Argument *SysArg = Params.Args[NewF].lookup(USV.Info->MDTag);
-    BasicBlock &EntryBB = NewF->getEntryBlock();
-    {
-      if (USV.Info->IsVector) {
-        // The components, extracted at the entry only for the calls that
-        // return an array (a vector result is the parameter itself, and its
-        // users' extractions stay where the calls were).
-        Value *Components[3] = {};
-        auto Component = [&](unsigned K) {
-          if (!Components[K]) {
-            IRBuilder<> B(&*EntryBB.getFirstInsertionPt());
-            Components[K] = B.CreateExtractElement(
-                SysArg, ConstantInt::get(I32, K), USV.Info->Dims[K]);
-          }
-          return Components[K];
-        };
-        for (CallInst *CI : USV.Calls) {
-          // The sysval call may return a <3 x i32> vector (extractelement
-          // users) instead of the [3 x i32] array aggregate (extractvalue
-          // users).  SysArg is the vector form, so it is the exact replacement;
-          // the array reconstruction below would assert on a vector type.
-          if (CI->getType()->isVectorTy()) {
-            CI->replaceAllUsesWith(SysArg);
-            CI->eraseFromParent();
-            continue;
-          }
-          SmallVector<ExtractValueInst *, 4> Extracts;
-          for (User *U : CI->users())
-            if (auto *EV = dyn_cast<ExtractValueInst>(U))
-              Extracts.push_back(EV);
-          for (ExtractValueInst *EV : Extracts) {
-            unsigned Idx = EV->getIndices()[0];
-            EV->replaceAllUsesWith(Component(std::min(Idx, 2u)));
-            EV->eraseFromParent();
-          }
-          // Any remaining users (e.g. a `freeze [3 x i32]` inserted by the
-          // mid-end between the call and its extractvalue, or the call passed
-          // around as a whole aggregate) must see the REAL system value, not
-          // undef.  Reconstruct the [3 x i32] aggregate from Components and
-          // replace the call with it.  Building it right before the call keeps
-          // it dominating every use.  (Previously this RAUW'd undef, which
-          // poisoned a freeze-separated extractvalue -> garbage div/rem inputs
-          // for any kernel whose program-id / thread-position feeds integer
-          // math; the freeze appears at -O2/-O3.)
-          if (!CI->use_empty()) {
-            IRBuilder<> B(CI);
-            Value *Agg = UndefValue::get(CI->getType());
-            for (unsigned K = 0; K < 3; ++K)
-              Agg = B.CreateInsertValue(Agg, Component(K), {K});
-            CI->replaceAllUsesWith(Agg);
-          }
-          CI->eraseFromParent();
-        }
-      } else {
-        for (CallInst *CI : USV.Calls) {
-          CI->replaceAllUsesWith(SysArg);
-          CI->eraseFromParent();
-        }
+    Argument *SysArg = Params.Args[NewF].lookup(USV.Info->Tag);
+    // The components, extracted at the entry only for the calls that return
+    // an array (a vector result is the parameter itself, and its users'
+    // extractions stay where the calls were).
+    Value *Components[3] = {};
+    auto Component = [&](unsigned K) {
+      if (!Components[K]) {
+        IRBuilder<> B(&*NewF->getEntryBlock().getFirstInsertionPt());
+        Components[K] = B.CreateExtractElement(
+            SysArg, ConstantInt::get(I32, K),
+            USV.Info->ParamName + "_" + StringRef("xyz").substr(K, 1));
       }
+      return Components[K];
+    };
+    for (CallInst *CI : USV.Calls) {
+      // A scalar, or a sysval call that returns a <3 x i32> vector
+      // (extractelement users) instead of the [3 x i32] array aggregate
+      // (extractvalue users): SysArg is the exact replacement; the array
+      // reconstruction below would assert on a vector type.
+      if (!USV.Info->IsVector || CI->getType()->isVectorTy()) {
+        CI->replaceAllUsesWith(SysArg);
+        CI->eraseFromParent();
+        continue;
+      }
+      SmallVector<ExtractValueInst *, 4> Extracts;
+      for (User *U : CI->users())
+        if (auto *EV = dyn_cast<ExtractValueInst>(U))
+          Extracts.push_back(EV);
+      for (ExtractValueInst *EV : Extracts) {
+        unsigned Idx = EV->getIndices()[0];
+        EV->replaceAllUsesWith(Component(std::min(Idx, 2u)));
+        EV->eraseFromParent();
+      }
+      // Any remaining users (e.g. a `freeze [3 x i32]` inserted by the
+      // mid-end between the call and its extractvalue, or the call passed
+      // around as a whole aggregate) must see the REAL system value, not
+      // undef.  Reconstruct the [3 x i32] aggregate from Components and
+      // replace the call with it.  Building it right before the call keeps
+      // it dominating every use.  (Previously this RAUW'd undef, which
+      // poisoned a freeze-separated extractvalue -> garbage div/rem inputs
+      // for any kernel whose program-id / thread-position feeds integer
+      // math; the freeze appears at -O2/-O3.)
+      if (!CI->use_empty()) {
+        IRBuilder<> B(CI);
+        Value *Agg = UndefValue::get(CI->getType());
+        for (unsigned K = 0; K < 3; ++K)
+          Agg = B.CreateInsertValue(Agg, Component(K), {K});
+        CI->replaceAllUsesWith(Agg);
+      }
+      CI->eraseFromParent();
     }
   }
 
   // Remove unused intrinsic declarations.
-  for (const SysValParam &SV : kSysVals) {
-    if (auto *F = findDeclByPrefix(M, SV.IntrinsicName))
+  for (const SysValParam &SV : kSysVals)
+    if (auto *F = findDeclByPrefix(M, SV.Tag))
       if (F->use_empty())
         F->eraseFromParent();
-  }
 
   // Emit !air.kernel metadata (always; skip if pre-baked).
-  if (!M.getNamedMetadata(kNMDKernel)) {
-    auto *KernelMD = M.getOrInsertNamedMetadata(kNMDKernel);
+  if (!PreBaked) {
+    auto *KernelMD = M.getOrInsertNamedMetadata(air::KernelMD);
     // Kernels are the functions marked "air-kernel" when the module marks
     // any (as in AIRInlineNonKernel and AIRScalarArgsToConstantBuffers).
-    bool HaveKernelAttr = any_of(M, [](const Function &F) {
-      return !F.isDeclaration() && F.hasFnAttribute("air-kernel");
-    });
+    bool HaveKernelAttr = marksKernels(M);
+    // How !air.kernel describes a buffer.
+    auto BufferNode = [&](unsigned ArgNo, unsigned Location, unsigned AS,
+                          unsigned Size, unsigned Alignment, StringRef TypeName,
+                          StringRef Name) {
+      return MDNode::get(
+          Ctx,
+          {Int(ArgNo), Str(air::Buffer), Str(air::LocationIndex), Int(Location),
+           Int(1), Str(AS == metal::AS::Constant ? air::Read : air::ReadWrite),
+           Str(air::AddressSpace), Int(AS), Str(air::ArgTypeSize), Int(Size),
+           Str(air::ArgTypeAlignSize), Int(Alignment),
+           Str(air::ArgTypeName), Str(TypeName), Str(air::ArgName), Str(Name)});
+    };
 
     for (Function &F : M) {
-      if (F.isDeclaration())
-        continue;
-      if (HaveKernelAttr && !F.hasFnAttribute("air-kernel"))
-        continue;
-
-      bool IsCalled = false;
-      for (User *U : F.users()) {
-        if (auto *CB = dyn_cast<CallBase>(U)) {
-          if (CB->getCalledFunction() == &F) {
-            IsCalled = true;
-            break;
-          }
-        }
-      }
-      if (IsCalled)
+      if (F.isDeclaration() || isCalledDirectly(F) ||
+          (HaveKernelAttr && !F.hasFnAttribute("air-kernel")))
         continue;
 
       SmallVector<Metadata *, 16> ParamNodes;
       unsigned ArgIdx = 0;  // device/constant buffer location-index space
       unsigned TGIdx = 0;   // threadgroup buffers have their own index space
-      auto *FTy = F.getFunctionType();
 
-      bool HasArgBuf = false;
-      if (auto *MAS = F.getMetadata("air.argbuf.member_as")) {
-        HasArgBuf = true;
+      MDNode *MAS = F.getMetadata("air.argbuf.member_as");
+      if (MAS) {
         // The argument buffer takes location 0; the other buffers follow it.
         ArgIdx = 1;
-        unsigned PtrSize = M.getDataLayout().getPointerSize(/*AS=*/1);
-        unsigned PtrAlign = PtrSize;
+        unsigned PtrSize = DL.getPointerSize(metal::AS::Device);
         SmallVector<Metadata *, 32> StructInfo;
         for (unsigned Fld = 0; Fld < MAS->getNumOperands(); ++Fld) {
           unsigned MemAS =
               mdconst::extract<ConstantInt>(MAS->getOperand(Fld))->getZExtValue();
-          unsigned Offset = Fld * PtrSize;
-          char NameBuf[16];
-          std::snprintf(NameBuf, sizeof(NameBuf), "%u", Fld);
-          StringRef MemName(NameBuf);
-          StringRef AccessMode = (MemAS == 2) ? kMDRead : kMDReadWrite;
-          MDNode *Detail = MDNode::get(
-              Ctx,
-              {ConstantAsMetadata::get(ConstantInt::get(I32, Fld)),
-               MDString::get(Ctx, kMDBuffer),
-               MDString::get(Ctx, kMDLocationIndex),
-               ConstantAsMetadata::get(ConstantInt::get(I32, Fld)),
-               ConstantAsMetadata::get(ConstantInt::get(I32, 1)),
-               MDString::get(Ctx, AccessMode),
-               MDString::get(Ctx, kMDAddressSpace),
-               ConstantAsMetadata::get(ConstantInt::get(I32, MemAS)),
-               MDString::get(Ctx, kMDArgTypeSize),
-               ConstantAsMetadata::get(ConstantInt::get(I32, 4)),
-               MDString::get(Ctx, kMDArgTypeAlignSize),
-               ConstantAsMetadata::get(ConstantInt::get(I32, 4)),
-               MDString::get(Ctx, kMDArgTypeName), MDString::get(Ctx, "float"),
-               MDString::get(Ctx, kMDArgName), MDString::get(Ctx, MemName)});
-          StructInfo.push_back(
-              ConstantAsMetadata::get(ConstantInt::get(I32, Offset)));
-          StructInfo.push_back(
-              ConstantAsMetadata::get(ConstantInt::get(I32, PtrSize)));
-          StructInfo.push_back(ConstantAsMetadata::get(ConstantInt::get(I32, 0)));
-          StructInfo.push_back(MDString::get(Ctx, "float"));
-          StructInfo.push_back(MDString::get(Ctx, MemName));
-          StructInfo.push_back(MDString::get(Ctx, "air.indirect_argument"));
-          StructInfo.push_back(Detail);
+          std::string MemName = utostr(Fld);
+          StructInfo.append({Int(Fld * PtrSize), Int(PtrSize), Int(0),
+                             Str("float"), Str(MemName),
+                             Str("air.indirect_argument"),
+                             BufferNode(Fld, Fld, MemAS, 4, 4, "float",
+                                        MemName)});
         }
-        MDNode *StructTypeInfo = MDNode::get(Ctx, StructInfo);
         unsigned BufSize = MAS->getNumOperands() * PtrSize;
         ParamNodes.push_back(MDNode::get(
             Ctx,
-            {ConstantAsMetadata::get(ConstantInt::get(I32, 0)),
-             MDString::get(Ctx, "air.indirect_buffer"),
-             MDString::get(Ctx, "air.buffer_size"),
-             ConstantAsMetadata::get(ConstantInt::get(I32, BufSize)),
-             MDString::get(Ctx, kMDLocationIndex),
-             ConstantAsMetadata::get(ConstantInt::get(I32, 0)),
-             ConstantAsMetadata::get(ConstantInt::get(I32, 1)),
-             MDString::get(Ctx, kMDRead),
-             MDString::get(Ctx, kMDAddressSpace),
-             ConstantAsMetadata::get(ConstantInt::get(I32, 2)),
-             MDString::get(Ctx, "air.struct_type_info"), StructTypeInfo,
-             MDString::get(Ctx, kMDArgTypeSize),
-             ConstantAsMetadata::get(ConstantInt::get(I32, BufSize)),
-             MDString::get(Ctx, kMDArgTypeAlignSize),
-             ConstantAsMetadata::get(ConstantInt::get(I32, PtrAlign)),
-             MDString::get(Ctx, kMDArgTypeName), MDString::get(Ctx, "argbuf"),
-             MDString::get(Ctx, kMDArgName), MDString::get(Ctx, "argbuf")}));
+            {Int(0), Str(air::IndirectBuffer), Str("air.buffer_size"),
+             Int(BufSize), Str(air::LocationIndex), Int(0), Int(1),
+             Str(air::Read), Str(air::AddressSpace), Int(metal::AS::Constant),
+             Str("air.struct_type_info"), MDNode::get(Ctx, StructInfo),
+             Str(air::ArgTypeSize), Int(BufSize), Str(air::ArgTypeAlignSize),
+             Int(PtrSize), Str(air::ArgTypeName), Str("argbuf"),
+             Str(air::ArgName), Str("argbuf")}));
       }
 
       // Buffer params: device AS=1, constant AS=2, threadgroup AS=3. Apple
       // tags all three as "air.buffer" but threadgroup args carry
       // air.address_space=3 and live in a separate location_index counter
       // (xcrun's reduce gives the 3rd buffer, a threadgroup arg, index 0).
-      for (unsigned I = 0; I < FTy->getNumParams(); ++I) {
-        if (HasArgBuf && I == 0)
+      for (Argument &A : F.args()) {
+        unsigned I = A.getArgNo();
+        if ((MAS && I == 0) || !A.getType()->isPointerTy())
           continue;
-        Type *ParamTy = FTy->getParamType(I);
-        if (!ParamTy->isPointerTy())
-          continue;
-        unsigned AS = cast<PointerType>(ParamTy)->getAddressSpace();
-        if (AS != 1 && AS != 2 && AS != 3)
+        unsigned AS = A.getType()->getPointerAddressSpace();
+        if (AS != metal::AS::Device && AS != metal::AS::Constant &&
+            AS != metal::AS::Threadgroup)
           continue;
 
-        BufferType BT = describeBuffer(*F.getArg(I), DL, Names);
-        StringRef ArgName = airArgName(*F.getArg(I));
-        char NameBuf[16];
-        if (ArgName.empty()) {
-          std::snprintf(NameBuf, sizeof(NameBuf), "%u", I);
-          ArgName = NameBuf;
-        }
-        unsigned &LocIdx = (AS == 3) ? TGIdx : ArgIdx;
+        BufferType BT = describeBuffer(A, DL, Names);
+        std::string Number;
+        StringRef ArgName = airArgName(A);
+        if (ArgName.empty())
+          ArgName = Number = utostr(I);
+        unsigned &LocIdx = AS == metal::AS::Threadgroup ? TGIdx : ArgIdx;
         // The lock table of emulated atomics (AIRLowerAtomicRMW) has a
         // location index of its own.
-        bool LockTable = AS == 1 && ArgName == kAtomicLockTableName;
-        StringRef AccessMode = (AS == 2) ? kMDRead : kMDReadWrite;
-        ParamNodes.push_back(MDNode::get(
-            Ctx,
-            {ConstantAsMetadata::get(ConstantInt::get(I32, I)),
-             MDString::get(Ctx, kMDBuffer),
-             MDString::get(Ctx, kMDLocationIndex),
-             ConstantAsMetadata::get(ConstantInt::get(
-                 I32, LockTable ? kAtomicLockTableIndex : LocIdx)),
-             ConstantAsMetadata::get(ConstantInt::get(I32, 1)),
-             MDString::get(Ctx, AccessMode),
-             MDString::get(Ctx, kMDAddressSpace),
-             ConstantAsMetadata::get(ConstantInt::get(I32, AS)),
-             MDString::get(Ctx, kMDArgTypeSize),
-             ConstantAsMetadata::get(ConstantInt::get(I32, BT.Size)),
-             MDString::get(Ctx, kMDArgTypeAlignSize),
-             ConstantAsMetadata::get(ConstantInt::get(I32, BT.Align)),
-             MDString::get(Ctx, kMDArgTypeName), MDString::get(Ctx, BT.Name),
-             MDString::get(Ctx, kMDArgName), MDString::get(Ctx, ArgName)}));
+        bool LockTable =
+            AS == metal::AS::Device && ArgName == kAtomicLockTableName;
+        ParamNodes.push_back(
+            BufferNode(I, LockTable ? kAtomicLockTableIndex : LocIdx, AS,
+                       BT.Size, BT.Align, BT.Name, ArgName));
         if (!LockTable)
           LocIdx++;
       }
 
       // System-value params, in parameter order.
-      auto It = SysValArgs.find(&F);
-      if (It != SysValArgs.end()) {
-        for (const AddedSysVal &SV : It->second) {
-          StringRef TypeName = SV.Info->IsVector ? "uint3" : "uint";
-          ParamNodes.push_back(MDNode::get(
-              Ctx, {ConstantAsMetadata::get(ConstantInt::get(I32, SV.ArgNo)),
-                    MDString::get(Ctx, SV.Info->MDTag),
-                    MDString::get(Ctx, kMDArgTypeName),
-                    MDString::get(Ctx, TypeName), MDString::get(Ctx, kMDArgName),
-                    MDString::get(Ctx, airArgName(*F.getArg(SV.ArgNo)))}));
-        }
-      }
+      for (auto [A, Info] : SysValArgs.lookup(&F))
+        ParamNodes.push_back(SysValNode(*A, *Info));
 
-      auto *EmptyNode = MDNode::get(Ctx, {});
-      auto *ParamsNode = MDNode::get(Ctx, ParamNodes);
       KernelMD->addOperand(
-          MDNode::get(Ctx, {ValueAsMetadata::get(&F), EmptyNode, ParamsNode}));
+          MDNode::get(Ctx, {ValueAsMetadata::get(&F), MDNode::get(Ctx, {}),
+                            MDNode::get(Ctx, ParamNodes)}));
     }
 
     Changed = true;
@@ -554,25 +410,19 @@ static bool airSystemValues(Module &M) {
           DS_Warning));
     }
 
-  auto *VerMD = M.getOrInsertNamedMetadata(kNMDVersion);
+  auto *VerMD = M.getOrInsertNamedMetadata("air.version");
   if (VerMD->getNumOperands() == 0) {
     VerMD->addOperand(MDNode::get(
-        Ctx, {ConstantAsMetadata::get(
-                  ConstantInt::get(I32, metal::AIRVersion::AIRMajor)),
-              ConstantAsMetadata::get(ConstantInt::get(I32, AIRMinor)),
-              ConstantAsMetadata::get(ConstantInt::get(I32, 0))}));
+        Ctx, {Int(metal::AIRVersion::AIRMajor), Int(AIRMinor), Int(0)}));
     Changed = true;
   }
 
   // Language version metadata = ("Metal", MSLMajor, MSLMinor, 0). The MSL
   // version the target macOS supports: 13->3.0, 14->3.1, 15->3.2, 16->4.0.
-  if (!M.getNamedMetadata(kNMDLanguageVersion)) {
-    auto *LangMD = M.getOrInsertNamedMetadata(kNMDLanguageVersion);
-    LangMD->addOperand(MDNode::get(
-        Ctx, {MDString::get(Ctx, "Metal"),
-              ConstantAsMetadata::get(ConstantInt::get(I32, MSLMajor)),
-              ConstantAsMetadata::get(ConstantInt::get(I32, MSLMinor)),
-              ConstantAsMetadata::get(ConstantInt::get(I32, 0))}));
+  if (!M.getNamedMetadata("air.language_version")) {
+    M.getOrInsertNamedMetadata("air.language_version")
+        ->addOperand(MDNode::get(
+            Ctx, {Str("Metal"), Int(MSLMajor), Int(MSLMinor), Int(0)}));
     Changed = true;
   }
 
@@ -582,64 +432,41 @@ static bool airSystemValues(Module &M) {
   // lenient. Empirically required for the older-OS path.
   if (!M.getNamedMetadata("air.compile_options")) {
     auto *OptsMD = M.getOrInsertNamedMetadata("air.compile_options");
+    auto AddOption = [&](StringRef Option) {
+      OptsMD->addOperand(MDNode::get(Ctx, {Str(Option)}));
+    };
+    auto FlagIsSet = [&](StringRef Flag) {
+      auto *V = mdconst::extract_or_null<ConstantInt>(M.getModuleFlag(Flag));
+      return V && !V->isZero();
+    };
     // Denormals kept where the module asks for IEEE f32 (air.ieee-fp32): with
     // denorms_disable the Metal compiler may treat a denormal as zero even
     // where the AIR only moves its bits.
-    auto *IEEE = mdconst::extract_or_null<ConstantInt>(
-        M.getModuleFlag("air.ieee-fp32"));
-    OptsMD->addOperand(MDNode::get(
-        Ctx, {MDString::get(Ctx, IEEE && !IEEE->isZero()
-                                     ? "air.compile.denorms_enable"
-                                     : "air.compile.denorms_disable")}));
+    AddOption(FlagIsSet("air.ieee-fp32") ? "air.compile.denorms_enable"
+                                         : "air.compile.denorms_disable");
     // Fast math (no NaNs or infinities, reassociation) unless the module asks
     // for IEEE math (the module flag air.precise-math, as a front end for a
     // language without fast math by default sets it): under fast math the
     // Metal compiler may fold the error-free transformations the AIR
     // emulations of directed rounding are made of.
-    auto *Precise = mdconst::extract_or_null<ConstantInt>(
-        M.getModuleFlag("air.precise-math"));
-    OptsMD->addOperand(MDNode::get(
-        Ctx, {MDString::get(Ctx, Precise && !Precise->isZero()
-                                     ? "air.compile.fast_math_disable"
-                                     : "air.compile.fast_math_enable")}));
-    OptsMD->addOperand(MDNode::get(
-        Ctx, {MDString::get(Ctx, "air.compile.framebuffer_fetch_enable")}));
+    AddOption(FlagIsSet("air.precise-math") ? "air.compile.fast_math_disable"
+                                            : "air.compile.fast_math_enable");
+    AddOption("air.compile.framebuffer_fetch_enable");
     Changed = true;
   }
 
   // Module flags: air.max_* limits.
   if (!M.getModuleFlag("air.max_device_buffers")) {
-    M.addModuleFlag(Module::Max, "air.max_device_buffers",
-                    ConstantInt::get(I32, 31));
-    M.addModuleFlag(Module::Max, "air.max_constant_buffers",
-                    ConstantInt::get(I32, 31));
-    M.addModuleFlag(Module::Max, "air.max_threadgroup_buffers",
-                    ConstantInt::get(I32, 31));
-    M.addModuleFlag(Module::Max, "air.max_textures",
-                    ConstantInt::get(I32, 128));
-    M.addModuleFlag(Module::Max, "air.max_read_write_textures",
-                    ConstantInt::get(I32, 8));
-    M.addModuleFlag(Module::Max, "air.max_samplers", ConstantInt::get(I32, 16));
+    static const std::pair<StringRef, unsigned> Limits[] = {
+        {"air.max_device_buffers", 31},      {"air.max_constant_buffers", 31},
+        {"air.max_threadgroup_buffers", 31}, {"air.max_textures", 128},
+        {"air.max_read_write_textures", 8},  {"air.max_samplers", 16}};
+    for (auto [Name, Limit] : Limits)
+      M.addModuleFlag(Module::Max, Name, ConstantInt::get(I32, Limit));
   }
 
   return Changed;
 }
 
-PreservedAnalyses AIRSystemValuesPass::run(Module &M,
-                                                ModuleAnalysisManager &AM) {
-  return airSystemValues(M) ? PreservedAnalyses::none()
-                            : PreservedAnalyses::all();
-}
-
-bool AIRSystemValuesLegacy::runOnModule(Module &M) {
-  return airSystemValues(M);
-}
-
-char AIRSystemValuesLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRSystemValuesLegacy, DEBUG_TYPE,
-                "AIR System Values", false, false)
-
-ModulePass *llvm::createAIRSystemValuesLegacyPass() {
-  return new AIRSystemValuesLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRSystemValues, airSystemValues, DEBUG_TYPE,
+                       "AIR System Values")

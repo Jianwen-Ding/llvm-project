@@ -17,7 +17,6 @@
 #define LLVM_LIB_TARGET_AIR_AIRSCALARSTOREGUARD_H
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
@@ -25,13 +24,6 @@ class AIRScalarStoreGuardPass
     : public RequiredPassInfoMixin<AIRScalarStoreGuardPass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-};
-
-class AIRScalarStoreGuardLegacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  AIRScalarStoreGuardLegacy() : ModulePass(ID) {}
-  static char ID;
 };
 
 } // namespace llvm

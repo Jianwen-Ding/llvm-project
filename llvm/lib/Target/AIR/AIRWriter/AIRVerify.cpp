@@ -130,10 +130,10 @@ static bool isGraphicsArgumentRole(StringRef Role) {
 /// An LLVM intrinsic that Metal's compiler fails on or reports undefined. Only those seen to fail: an
 /// allowlist rejected valid modules (llvm.umul.with.overflow.i32).
 static bool isLLVMIntrinsicMetalRejects(StringRef Name) {
-  for (StringRef Prefix : {"llvm.readcyclecounter", "llvm.stacksave", "llvm.stackrestore", "llvm.ubsantrap"})
-    if (Name.starts_with(Prefix))
-      return true;
-  return false;
+  return any_of(
+      std::initializer_list<StringRef>{"llvm.readcyclecounter", "llvm.stacksave",
+                                       "llvm.stackrestore", "llvm.ubsantrap"},
+      [&](StringRef Prefix) { return Name.starts_with(Prefix); });
 }
 
 /// A type no AIR has, at any depth of a vector (Metal's reader: "Invalid bitcode file").
@@ -281,6 +281,10 @@ class Checker {
           continue;
         }
         uint64_t I = Idx->getZExtValue();
+        StringRef R = Role->getString();
+        auto AddRole = [&](const Twine &What) {
+          add(*F, "argument " + Twine(I) + " has the role '" + R + "'" + What);
+        };
         if (I >= F->arg_size()) {
           add(*F, "!air.kernel describes argument " + Twine(I) +
                       ", which the kernel does not have");
@@ -289,20 +293,16 @@ class Checker {
         if (Described[I])
           add(*F, "!air.kernel describes argument " + Twine(I) + " twice");
         Described[I] = true;
-        if (!Role->getString().starts_with("air."))
-          add(*F, "argument " + Twine(I) + " has the role '" + Role->getString() +
-                      "', which is not AIR's");
-        else if (!isKnownAIRArgumentRole(Role->getString()))
-          add(*F, "argument " + Twine(I) + " has the role '" + Role->getString() +
-                      "', which AIR does not have");
-        if (isGraphicsArgumentRole(Role->getString()))
-          add(*F, "argument " + Twine(I) + " has the role '" + Role->getString() +
-                      "', of a graphics stage, in a kernel");
-        if ((Role->getString() == "air.texture" || Role->getString() == "air.sampler") &&
-            F->getArg(I)->getType()->isPointerTy() &&
-            F->getArg(I)->getType()->getPointerAddressSpace() == 1)
-          add(*F, "argument " + Twine(I) + " has the role '" + Role->getString() +
-                      "' on a device pointer");
+        Type *ArgTy = F->getArg(I)->getType();
+        if (!R.starts_with("air."))
+          AddRole(", which is not AIR's");
+        else if (!isKnownAIRArgumentRole(R))
+          AddRole(", which AIR does not have");
+        if (isGraphicsArgumentRole(R))
+          AddRole(", of a graphics stage, in a kernel");
+        if ((R == "air.texture" || R == "air.sampler") && ArgTy->isPointerTy() &&
+            ArgTy->getPointerAddressSpace() == 1)
+          AddRole(" on a device pointer");
         for (unsigned J = 2; J + 1 < Node->getNumOperands(); ++J) {
           auto *Key = dyn_cast_or_null<MDString>(Node->getOperand(J));
           if (!Key)
@@ -314,35 +314,34 @@ class Checker {
               !isa_and_nonnull<MDString>(V))
             add(*F, "a name of argument " + Twine(I) + " is not a string");
         }
-        if (Role->getString() != "air.buffer")
+        if (R != "air.buffer")
           continue;
-        if (!F->getArg(I)->getType()->isPointerTy())
+        if (!ArgTy->isPointerTy())
           add(*F, "the air.buffer argument " + Twine(I) + " is not a pointer");
+        bool Threadgroup =
+            ArgTy->isPointerTy() && ArgTy->getPointerAddressSpace() == 3;
         for (unsigned J = 2; J + 1 < Node->getNumOperands(); ++J) {
           auto *Key = dyn_cast_or_null<MDString>(Node->getOperand(J));
-          if (!Key)
+          if (!Key || Key->getString() != "air.location_index")
             continue;
           auto *Value =
               mdconst::dyn_extract_or_null<ConstantInt>(Node->getOperand(J + 1));
           if (!Value)
             continue;
-          bool Threadgroup = F->getArg(I)->getType()->isPointerTy() &&
-                             F->getArg(I)->getType()->getPointerAddressSpace() == 3;
           // (the 31 of !air.max_device_buffers and !air.max_threadgroup_buffers: Metal's limits, for the AIR
           // given to Metal only; portable AIR also feeds the AGX backend, which binds any number of buffers, as
           // CUDA kernels with many pointer arguments need, llama.cpp's k_bin_bcast_unravel)
-          if (isMetal() && Key->getString() == "air.location_index" && Value->getValue().uge(31))
+          if (isMetal() && Value->getValue().uge(31))
             add(*F, "a buffer argument at location " + Twine(Value->getSExtValue()) +
                         ", outside 0..30");
           // (the location is followed by how many it takes)
-          if (isMetal() && Key->getString() == "air.location_index" && J + 2 < Node->getNumOperands()) {
+          if (isMetal() && J + 2 < Node->getNumOperands()) {
             auto *Count = mdconst::dyn_extract_or_null<ConstantInt>(Node->getOperand(J + 2));
             if (!Count || Count->isZero() || Count->getValue().uge(32) ||
                 Value->getValue().getLimitedValue(32) + Count->getLimitedValue(32) > 31)
               add(*F, "a buffer argument whose location and count are outside 0..30");
           }
-          if (Key->getString() == "air.location_index" &&
-              !(Threadgroup ? ThreadgroupLocations : Locations)
+          if (!(Threadgroup ? ThreadgroupLocations : Locations)
                    .insert(Value->getZExtValue())
                    .second)
             add(*F, "two buffer arguments at location " +
@@ -419,9 +418,7 @@ class Checker {
           checkCall(F, *C);
         if (isMetal()) {
           const Value *Ptr = getLoadStorePointerOperand(&I);
-          Type *Accessed = isa<LoadInst>(I)    ? I.getType()
-                           : isa<StoreInst>(I) ? cast<StoreInst>(I).getValueOperand()->getType()
-                                               : nullptr;
+          Type *Accessed = Ptr ? getLoadStoreType(&I) : nullptr;
           if (Accessed && Accessed->isVectorTy() && Accessed->getScalarType()->isIntegerTy(1))
             add(F, "a memory access of a vector of i1");
           if (Accessed && Accessed->isIntegerTy(1))
@@ -465,8 +462,7 @@ class Checker {
         }
         // (not a rejection: the writer has no atomic load or store, so one reaching it
         // would lose its atomicity and a load polling for a write may never see it)
-        if (isMetal() && ((isa<LoadInst>(I) && cast<LoadInst>(I).isAtomic()) ||
-                          (isa<StoreInst>(I) && cast<StoreInst>(I).isAtomic())))
+        if (isMetal() && isa<LoadInst, StoreInst>(I) && I.isAtomic())
           add(F, "an atomic load or store that was not lowered");
       }
     }
@@ -519,6 +515,11 @@ std::string llvm::metal::verifyAIRBitcode(ArrayRef<uint8_t> Bytes) {
   if (verifyModule(**M, &OS))
     return "the written file is broken: " + Err;
   return "";
+}
+
+void llvm::metal::reportDeviceRejection(const Twine &Why) {
+  report_fatal_error("AIRWriter: the device would reject this library: " + Why,
+                     /*gen_crash_diag=*/false);
 }
 
 PreservedAnalyses AIRVerifyPass::run(Module &M, ModuleAnalysisManager &) {

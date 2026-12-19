@@ -29,6 +29,16 @@ using namespace llvm;
 namespace llvm {
 namespace metal {
 
+// A null pointer written with the pointee Pointee: an inttoptr of zero before
+// Before (a constant has its one written type).
+static Value *typedNull(Type *PtrTy, Type *Pointee, Instruction *Before,
+                        PointeeTypeMap &PTM) {
+  auto *Zero = ConstantInt::get(Type::getInt64Ty(PtrTy->getContext()), 0);
+  auto *I2P = new IntToPtrInst(Zero, PtrTy, "", Before->getIterator());
+  PTM.set(I2P, Pointee);
+  return I2P;
+}
+
 void fixPhiIncomingTypes(Module &M, PointeeTypeMap &PTM) {
   for (auto &F : M) {
     if (F.isDeclaration())
@@ -46,34 +56,16 @@ void fixPhiIncomingTypes(Module &M, PointeeTypeMap &PTM) {
           continue;
         for (unsigned J = 0; J < PN->getNumIncomingValues(); ++J) {
           Value *In = PN->getIncomingValue(J);
-          Type *InPointee = nullptr;
-          if (isa<ConstantPointerNull>(In)) {
-
-            auto &Ctx = M.getContext();
-            auto *Zero = ConstantInt::get(Type::getInt64Ty(Ctx), 0);
-            auto *I2P = new IntToPtrInst(
-                Zero, In->getType(), "",
-                PN->getIncomingBlock(J)->getTerminator()->getIterator());
-            PTM.set(I2P, PhiPointee);
-            PN->setIncomingValue(J, I2P);
-            continue;
-          }
+          Instruction *Before = PN->getIncomingBlock(J)->getTerminator();
           // (a global variable is a Constant too: it is retyped like any
-          // other incoming pointer; other constants stay)
-          if (isa<Constant>(In) && !isa<GlobalVariable>(In))
-            continue;
-          if (auto *GV = dyn_cast<GlobalVariable>(In))
-            InPointee = GV->getValueType();
-          else if (auto *G = dyn_cast<GetElementPtrInst>(In))
-            InPointee = G->getResultElementType();
-          else
-            InPointee = PTM.get(In);
-          if (InPointee == PhiPointee)
-            continue;
-          PN->setIncomingValue(
-              J,
-              retypePointerVia(In, PhiPointee,
-                               PN->getIncomingBlock(J)->getTerminator(), PTM));
+          // other incoming pointer; other constants but null stay)
+          if (isa<ConstantPointerNull>(In))
+            PN->setIncomingValue(
+                J, typedNull(In->getType(), PhiPointee, Before, PTM));
+          else if ((!isa<Constant>(In) || isa<GlobalVariable>(In)) &&
+                   writtenPointee(In, PTM) != PhiPointee)
+            PN->setIncomingValue(
+                J, retypePointerVia(In, PhiPointee, Before, PTM));
         }
 
         PTM.set(PN, PhiPointee);
@@ -113,45 +105,22 @@ void fixSelectPointerArms(Module &M, PointeeTypeMap &PTM) {
 }
 
 void fixAccessTypeMismatch(Module &M, PointeeTypeMap &PTM) {
-  auto accessTypeOf = [](Instruction *I) -> Type * {
-    if (auto *LI = dyn_cast<LoadInst>(I))
-      return LI->getType();
-    if (auto *SI = dyn_cast<StoreInst>(I))
-      return SI->getValueOperand()->getType();
-    return nullptr;
-  };
-  auto pointerOf = [](Instruction *I) -> Value * {
-    if (auto *LI = dyn_cast<LoadInst>(I))
-      return LI->getPointerOperand();
-    return cast<StoreInst>(I)->getPointerOperand();
-  };
   auto Fix = collectInsts<Instruction>(M, [&](Instruction *I) {
-    Type *AccessTy = accessTypeOf(I);
-    if (!AccessTy)
+    Value *Ptr = getLoadStorePointerOperand(I);
+    if (!Ptr || isa<BitCastInst>(Ptr))
       return false;
-    Value *Ptr = pointerOf(I);
-    if (isa<BitCastInst>(Ptr))
-      return false;
-
-    if (!AccessTy->isVectorTy()) {
-      if (!isa<IntToPtrInst>(Ptr) && !isa<ConstantPointerNull>(Ptr)) {
-        Type *Pointee = effectivePointee(Ptr, PTM);
-        if (!Pointee || Pointee == AccessTy)
-          return false;
-      }
-    }
-    return true;
+    Type *AccessTy = getLoadStoreType(I);
+    if (AccessTy->isVectorTy() || isa<IntToPtrInst>(Ptr) ||
+        isa<ConstantPointerNull>(Ptr))
+      return true;
+    Type *Pointee = effectivePointee(Ptr, PTM);
+    return Pointee && Pointee != AccessTy;
   });
   for (Instruction *I : Fix) {
-    if (auto *LI = dyn_cast<LoadInst>(I))
-      LI->setOperand(
-          0, retypePointerVia(LI->getPointerOperand(), LI->getType(), LI, PTM));
-    else {
-      auto *SI = cast<StoreInst>(I);
-      SI->setOperand(1, retypePointerVia(SI->getPointerOperand(),
-                                         SI->getValueOperand()->getType(), SI,
-                                         PTM));
-    }
+    unsigned PtrIdx = isa<LoadInst>(I) ? LoadInst::getPointerOperandIndex()
+                                       : StoreInst::getPointerOperandIndex();
+    I->setOperand(PtrIdx, retypePointerVia(I->getOperand(PtrIdx),
+                                           getLoadStoreType(I), I, PTM));
   }
 }
 
@@ -192,18 +161,13 @@ void fixAtomicPointerArgs(Module &M, PointeeTypeMap &PTM) {
            CI->arg_size() > 0 && CI->getArgOperand(0)->getType()->isPointerTy();
   });
   for (auto *CI : Calls) {
-    StringRef Name = CI->getCalledFunction()->getName();
-    Type *Want = Name.ends_with(".i32")   ? Type::getInt32Ty(Ctx)
-                 : Name.ends_with(".i64") ? Type::getInt64Ty(Ctx)
-                 : Name.ends_with(".f32") ? Type::getFloatTy(Ctx)
-                                          : nullptr;
+    Type *Want =
+        atomicPointeeFromName(CI->getCalledFunction()->getName(), Ctx);
     Value *Ptr = CI->getArgOperand(0);
     unsigned AS = Ptr->getType()->getPointerAddressSpace();
     if (!Want || (AS != 1 && AS != 3) || isa<ConstantPointerNull>(Ptr))
       continue;
-    Type *Have = isa<GlobalVariable>(Ptr)
-                     ? cast<GlobalVariable>(Ptr)->getValueType()
-                     : effectivePointee(Ptr, PTM);
+    Type *Have = writtenPointee(Ptr, PTM);
     if (!Have || Have == Want)
       continue;
     CI->setArgOperand(0, retypePointerVia(Ptr, Want, CI, PTM));
@@ -228,9 +192,7 @@ void fixMemIntrinsicPointers(Module &M, PointeeTypeMap &PTM) {
       Value *A = MI->getArgOperand(J);
       if (!A->getType()->isPointerTy() || isa<ConstantPointerNull>(A))
         continue;
-      Type *Have = isa<GlobalVariable>(A) ? cast<GlobalVariable>(A)->getValueType()
-                                          : effectivePointee(A, PTM);
-      if (Have != I8)
+      if (writtenPointee(A, PTM) != I8)
         MI->setArgOperand(J, retypePointerVia(A, I8, MI, PTM));
     }
 }
@@ -239,68 +201,36 @@ void fixComparePointerTypes(Module &M, PointeeTypeMap &PTM) {
   auto Cmps = collectInsts<ICmpInst>(M, [](ICmpInst *C) {
     return C->getOperand(0)->getType()->isPointerTy();
   });
-  auto PointeeOf = [&](Value *V) -> Type * {
-    if (auto *GV = dyn_cast<GlobalVariable>(V))
-      return GV->getValueType();
-    return effectivePointee(V, PTM);
-  };
   for (auto *C : Cmps) {
     Value *A = C->getOperand(0), *B = C->getOperand(1);
-    // (a constant has its one written type: null takes the other's with an
-    // inttoptr of zero, as a phi's does)
-    auto NullAs = [&](Value *Other) -> Value * {
-      Type *Pointee = PointeeOf(Other);
-      if (!Pointee)
-        return nullptr;
-      auto *Zero = ConstantInt::get(Type::getInt64Ty(C->getContext()), 0);
-      auto *I2P = new IntToPtrInst(Zero, Other->getType(), "", C->getIterator());
-      PTM.set(I2P, Pointee);
-      return I2P;
-    };
-    if (isa<ConstantPointerNull>(A) && isa<ConstantPointerNull>(B))
+    bool NullA = isa<ConstantPointerNull>(A), NullB = isa<ConstantPointerNull>(B);
+    if (NullA && NullB)
       continue;
-    if (isa<ConstantPointerNull>(B)) {
-      if (Value *N = NullAs(A))
-        C->setOperand(1, N);
+    // (null takes the other's type, as a phi's does)
+    if (NullA || NullB) {
+      Value *Other = NullA ? B : A;
+      if (Type *Pointee = writtenPointee(Other, PTM))
+        C->setOperand(NullA ? 0 : 1,
+                      typedNull(Other->getType(), Pointee, C, PTM));
       continue;
     }
-    if (isa<ConstantPointerNull>(A)) {
-      if (Value *N = NullAs(B))
-        C->setOperand(0, N);
-      continue;
-    }
-    Type *PA = PointeeOf(A), *PB = PointeeOf(B);
+    Type *PA = writtenPointee(A, PTM), *PB = writtenPointee(B, PTM);
     if (PA && PB && PA != PB)
       C->setOperand(1, retypePointerVia(B, PA, C, PTM));
   }
 }
 
 void removeRedundantBitcasts(Module &M, PointeeTypeMap &PTM) {
-  for (auto &F : M) {
-    if (F.isDeclaration())
-      continue;
-    SmallVector<BitCastInst *, 16> ToRemove;
-    for (auto &BB : F) {
-      for (auto &I : BB) {
-        auto *BC = dyn_cast<BitCastInst>(&I);
-        if (!BC || BC->getSrcTy() != BC->getDestTy())
-          continue;
-        Type *SrcPT = PTM.get(BC->getOperand(0));
-        Type *DstPT = PTM.get(BC);
-        if (!SrcPT || !DstPT)
-          continue;
-        if (SrcPT != DstPT)
-          continue;
-        ToRemove.push_back(BC);
-      }
-    }
-    for (auto *BC : ToRemove) {
-      PTM.remove(BC);
-      BC->replaceAllUsesWith(BC->getOperand(0));
-      BC->eraseFromParent();
-    }
+  auto ToRemove = collectInsts<BitCastInst>(M, [&](BitCastInst *BC) {
+    Type *SrcPT = PTM.get(BC->getOperand(0));
+    return BC->getSrcTy() == BC->getDestTy() && SrcPT && SrcPT == PTM.get(BC);
+  });
+  for (auto *BC : ToRemove) {
+    PTM.remove(BC);
+    BC->replaceAllUsesWith(BC->getOperand(0));
+    BC->eraseFromParent();
   }
 }
 
-}
-}
+} // namespace metal
+} // namespace llvm

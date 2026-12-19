@@ -27,13 +27,6 @@ public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
 };
 
-class AIRBFloat16CastDecomposeLegacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  AIRBFloat16CastDecomposeLegacy() : ModulePass(ID) {}
-  static char ID;
-};
-
 } // namespace llvm
 
 #endif // LLVM_LIB_TARGET_AIR_AIRBFLOAT16CASTDECOMPOSE_H

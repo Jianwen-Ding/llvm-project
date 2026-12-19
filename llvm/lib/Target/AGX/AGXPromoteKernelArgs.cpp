@@ -22,6 +22,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
+#include "AGXIRUtils.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
@@ -92,9 +93,8 @@ static bool collectLoads(Value *Ptr, uint64_t Base, uint64_t Bytes,
       if (GEP->getPointerOperand() != Ptr ||
           !GEP->accumulateConstantOffset(DL, Off) || Off.isNegative())
         return false;
-      if (!collectLoads(GEP, Base + Off.getZExtValue(), Bytes, DL, Loads))
-        return false;
-      continue;
+      if (collectLoads(GEP, Base + Off.getZExtValue(), Bytes, DL, Loads))
+        continue;
     }
     return false;
   }
@@ -187,7 +187,7 @@ static bool promote(Function &F) {
       continue;
     }
     P.Promote = true;
-    Budget = Budget + 8 - Words * 4;
+    Budget += 8 - Words * 4;
     Any = true;
   }
   if (!Any)
@@ -211,15 +211,7 @@ static bool promote(Function &F) {
       ParamAttrs.push_back(AttributeSet());
     }
   }
-  FunctionType *NFTy = FunctionType::get(F.getReturnType(), Params, false);
-  Function *NF = Function::Create(NFTy, F.getLinkage(), F.getAddressSpace());
-  NF->copyAttributesFrom(&F);
-  NF->setAttributes(AttributeList::get(Ctx, Attrs.getFnAttrs(),
-                                       Attrs.getRetAttrs(), ParamAttrs));
-  NF->copyMetadata(&F, 0);
-  NF->takeName(&F);
-  F.getParent()->getFunctionList().insert(F.getIterator(), NF);
-  NF->splice(NF->begin(), &F);
+  Function *NF = AGX::recreateWithParams(F, Params, ParamAttrs);
 
   std::string Desc;
   raw_string_ostream OS(Desc);

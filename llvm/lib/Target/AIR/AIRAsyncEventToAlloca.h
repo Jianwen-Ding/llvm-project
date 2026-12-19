@@ -17,7 +17,6 @@
 #define LLVM_LIB_TARGET_AIR_AIRASYNCEVENTTOALLOCA_H
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
@@ -25,13 +24,6 @@ class AIRAsyncEventToAllocaPass
     : public RequiredPassInfoMixin<AIRAsyncEventToAllocaPass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-};
-
-class AIRAsyncEventToAllocaLegacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  AIRAsyncEventToAllocaLegacy() : ModulePass(ID) {}
-  static char ID;
 };
 
 } // namespace llvm

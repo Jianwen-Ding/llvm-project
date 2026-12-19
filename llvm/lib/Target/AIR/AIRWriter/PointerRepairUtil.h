@@ -25,6 +25,13 @@ inline Type *effectivePointee(Value *Base, const PointeeTypeMap &PTM) {
   return PTM.get(Base);
 }
 
+/// As effectivePointee, but a global variable's is its value type.
+inline Type *writtenPointee(Value *V, const PointeeTypeMap &PTM) {
+  if (auto *GV = dyn_cast<GlobalVariable>(V))
+    return GV->getValueType();
+  return effectivePointee(V, PTM);
+}
+
 inline Value *retypePointerVia(Value *Ptr, Type *NewPointee,
                                Instruction *BeforeI, PointeeTypeMap &PTM) {
   if (effectivePointee(Ptr, PTM) == NewPointee &&
@@ -36,15 +43,29 @@ inline Value *retypePointerVia(Value *Ptr, Type *NewPointee,
   return BC;
 }
 
+/// The instructions of class Inst in F (or in every function of M) that
+/// satisfy Pred, in order: collected first, so that they can be rewritten.
+template <typename Inst, typename PredT>
+void collectInsts(Function &F, PredT Pred, SmallVectorImpl<Inst *> &Out) {
+  for (auto &BB : F)
+    for (auto &I : BB)
+      if (auto *Cast = dyn_cast<Inst>(&I))
+        if (Pred(Cast))
+          Out.push_back(Cast);
+}
+
+template <typename Inst, typename PredT>
+SmallVector<Inst *, 8> collectInsts(Function &F, PredT Pred) {
+  SmallVector<Inst *, 8> Out;
+  collectInsts<Inst>(F, Pred, Out);
+  return Out;
+}
+
 template <typename Inst, typename PredT>
 SmallVector<Inst *, 8> collectInsts(Module &M, PredT Pred) {
   SmallVector<Inst *, 8> Out;
   for (auto &F : M)
-    for (auto &BB : F)
-      for (auto &I : BB)
-        if (auto *Cast = dyn_cast<Inst>(&I))
-          if (Pred(Cast))
-            Out.push_back(Cast);
+    collectInsts<Inst>(F, Pred, Out);
   return Out;
 }
 

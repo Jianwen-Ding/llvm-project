@@ -7,7 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "PointeeRules.h"
-#include "AIRConstraints.h"
+#include "AIRAddressSpaces.h"
 #include "PointerRepairUtil.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -17,22 +17,27 @@ using namespace llvm;
 namespace llvm {
 namespace metal {
 
+Type *atomicPointeeFromName(StringRef Name, LLVMContext &Ctx) {
+  if (!Name.starts_with("air.atomic."))
+    return nullptr;
+  if (Name.ends_with(".i32"))
+    return Type::getInt32Ty(Ctx);
+  if (Name.ends_with(".i64"))
+    return Type::getInt64Ty(Ctx);
+  if (Name.ends_with(".f32"))
+    return Type::getFloatTy(Ctx);
+  return nullptr;
+}
+
 Type *atomicPointeeFromUsers(Value *Ptr) {
   for (auto *U : Ptr->users()) {
     auto *CI = dyn_cast<CallInst>(U);
-    if (!CI || !CI->getCalledFunction())
+    if (!CI || !CI->getCalledFunction() || CI->arg_size() == 0 ||
+        CI->getArgOperand(0) != Ptr)
       continue;
-    StringRef Name = CI->getCalledFunction()->getName();
-    if (!Name.starts_with("air.atomic."))
-      continue;
-    if (CI->arg_size() == 0 || CI->getArgOperand(0) != Ptr)
-      continue;
-    if (Name.ends_with(".i32"))
-      return Type::getInt32Ty(Ptr->getContext());
-    if (Name.ends_with(".i64"))
-      return Type::getInt64Ty(Ptr->getContext());
-    if (Name.ends_with(".f32"))
-      return Type::getFloatTy(Ptr->getContext());
+    if (Type *T = atomicPointeeFromName(CI->getCalledFunction()->getName(),
+                                        Ptr->getContext()))
+      return T;
   }
   return nullptr;
 }
@@ -75,8 +80,6 @@ Type *requiredPhiPointee(PHINode *PN, const PointeeTypeMap &PTM) {
     Value *In = PN->getIncomingValue(J);
     if (isa<Constant>(In))
       continue;
-    if (auto *GV = dyn_cast<GlobalVariable>(In))
-      return GV->getValueType();
     if (auto *G = dyn_cast<GetElementPtrInst>(In))
       return G->getResultElementType();
     if (Type *T = PTM.get(In))

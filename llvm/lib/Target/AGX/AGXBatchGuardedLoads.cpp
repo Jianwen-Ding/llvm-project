@@ -36,12 +36,13 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
+#include "AGXIRUtils.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
-#include "llvm/IR/IntrinsicInst.h"
+
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
@@ -88,26 +89,10 @@ FunctionPass *llvm::createAGXBatchGuardedLoadsPass() {
 }
 
 /// Work that may move and run unguarded: no memory access, no side effect,
-/// nothing that may trap or is convergent.
+/// nothing that may trap or is convergent. (A division that may trap stays:
+/// AGX expands divisions, but keep the guard's meaning for them.)
 static bool isPureWork(const Instruction &I) {
-  if (isa<PHINode>(I) || I.isTerminator() || I.mayReadOrWriteMemory() ||
-      I.mayHaveSideEffects() || isa<AllocaInst>(I))
-    return false;
-  if (auto *CB = dyn_cast<CallBase>(&I)) {
-    if (CB->isConvergent() || !isa<IntrinsicInst>(CB))
-      return false;
-  }
-  // (a division that may trap stays: AGX expands divisions, but keep the
-  // guard's meaning for them)
-  switch (I.getOpcode()) {
-  case Instruction::UDiv:
-  case Instruction::SDiv:
-  case Instruction::URem:
-  case Instruction::SRem:
-    return false;
-  default:
-    return true;
-  }
+  return !isa<AllocaInst>(I) && AGX::isPureArithmetic(I);
 }
 
 /// B ends in a conditional branch to T and M, T has B as its only
@@ -119,7 +104,7 @@ static std::optional<Tap> matchTap(BasicBlock *B) {
   for (unsigned K = 0; K < 2; ++K) {
     BasicBlock *T = Br->getSuccessor(K), *M = Br->getSuccessor(1 - K);
     if (T == M || T == B || M == B || T->getSinglePredecessor() != B ||
-        T->getSingleSuccessor() != M || M->hasNPredecessors(2) == false)
+        T->getSingleSuccessor() != M || !M->hasNPredecessors(2))
       continue;
     return Tap{B, T, M, K == 0};
   }

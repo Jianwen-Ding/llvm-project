@@ -17,7 +17,6 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
-#include "llvm/InitializePasses.h"
 
 using namespace llvm;
 
@@ -34,9 +33,7 @@ struct AIRFunction {
   uint8_t NumArgs;
   bool Invertible;
 };
-} // namespace
 
-namespace {
 #define GET_AIRFunctions_IMPL
 #include "AIRGenAIRIntrinsicMappings.inc"
 } // namespace
@@ -156,21 +153,5 @@ static bool llvmToAIRIntrinsics(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses LLVMToAIRIntrinsicsPass::run(Module &M,
-                                                    ModuleAnalysisManager &AM) {
-  return llvmToAIRIntrinsics(M) ? PreservedAnalyses::none()
-                                : PreservedAnalyses::all();
-}
-
-bool LLVMToAIRIntrinsicsLegacy::runOnModule(Module &M) {
-  return llvmToAIRIntrinsics(M);
-}
-
-char LLVMToAIRIntrinsicsLegacy::ID = 0;
-
-INITIALIZE_PASS(LLVMToAIRIntrinsicsLegacy, DEBUG_TYPE,
-                "AIR Lower LLVM Intrinsics to AIR", false, false)
-
-ModulePass *llvm::createLLVMToAIRIntrinsicsLegacyPass() {
-  return new LLVMToAIRIntrinsicsLegacy();
-}
+AIR_DEFINE_MODULE_PASS(LLVMToAIRIntrinsics, llvmToAIRIntrinsics, DEBUG_TYPE,
+                       "AIR Lower LLVM Intrinsics to AIR")

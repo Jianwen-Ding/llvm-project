@@ -12,6 +12,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
+#include "AGXIRUtils.h"
 #include "AGXISelLowering.h"
 #include "AGXSubtarget.h"
 #include "AGXTargetMachine.h"
@@ -55,7 +56,6 @@ class AGXDAGToDAGISel : public SelectionDAGISel {
   std::unique_ptr<LoopInfo> Loops;
 
 public:
-  AGXDAGToDAGISel() = delete;
   explicit AGXDAGToDAGISel(AGXTargetMachine &TM) : SelectionDAGISel(TM) {}
 
   bool runOnMachineFunction(MachineFunction &MF) override {
@@ -101,6 +101,16 @@ private:
     return CurDAG->getTargetConstant(Imm, DL, MVT::i32);
   }
 
+  /// A register of class RC and type VT made of Lo and Hi, its subregisters
+  /// LoIdx and HiIdx.
+  SDValue getRegPair(unsigned RC, MVT VT, SDValue Lo, unsigned LoIdx,
+                     SDValue Hi, unsigned HiIdx, const SDLoc &DL) {
+    SDValue Ops[] = {getI32Imm(RC, DL), Lo, getI32Imm(LoIdx, DL), Hi,
+                     getI32Imm(HiIdx, DL)};
+    return SDValue(
+        CurDAG->getMachineNode(TargetOpcode::REG_SEQUENCE, DL, VT, Ops), 0);
+  }
+
   // Complex patterns.
   bool SelectIntSrc(SDValue N, SDValue &Src);
   bool SelectFPSrc(SDValue N, SDValue &Src, SDValue &Mods);
@@ -136,6 +146,9 @@ private:
     return SelectLocalAddr(Addr, Base, Index, 16);
   }
   bool SelectStackAddr(SDValue Addr, SDValue &Offset);
+  bool selectWordVectorAddr(SDValue Addr, unsigned NumElts, SDValue &Base,
+                            SDValue &Index, SDValue &Signed, SDValue &Shift,
+                            SDValue &Fmt, SDValue &Mask);
 
   void selectVectorLoad(SDNode *N, unsigned NumElts);
   void selectByteVectorLoad(SDNode *N, unsigned NumElts);
@@ -195,26 +208,17 @@ void AGXDAGToDAGISel::Select(SDNode *N) {
     while (V.getOpcode() == ISD::BITCAST)
       V = V.getOperand(0);
     bool Fixed = V.getOpcode() == ISD::LOAD;
-    if (V.getOpcode() == ISD::INTRINSIC_WO_CHAIN)
-      switch (V.getConstantOperandVal(0)) {
-      case Intrinsic::agx_simd_shuffle:
-      case Intrinsic::agx_simd_shuffle_xor:
-      case Intrinsic::agx_simd_shuffle_up:
-      case Intrinsic::agx_simd_shuffle_down:
-      case Intrinsic::agx_quad_shuffle:
-      case Intrinsic::agx_quad_shuffle_xor:
-      case Intrinsic::agx_quad_shuffle_up:
-      case Intrinsic::agx_quad_shuffle_down:
-      case Intrinsic::agx_simd_shuffle_rotate_up:
-      case Intrinsic::agx_quad_shuffle_rotate_up:
-      case Intrinsic::agx_simd_ballot:
-      case Intrinsic::agx_quad_ballot:
-      case Intrinsic::agx_simd_reduce:
-      case Intrinsic::agx_simd_prefix:
-      case Intrinsic::agx_quad_reduce:
-      case Intrinsic::agx_quad_prefix:
-        Fixed = true;
-      }
+    if (V.getOpcode() == ISD::INTRINSIC_WO_CHAIN) {
+      Intrinsic::ID ID = V.getConstantOperandVal(0);
+      Fixed = AGX::isShuffleIntrinsic(ID) ||
+              is_contained({Intrinsic::agx_simd_ballot,
+                            Intrinsic::agx_quad_ballot,
+                            Intrinsic::agx_simd_reduce,
+                            Intrinsic::agx_simd_prefix,
+                            Intrinsic::agx_quad_reduce,
+                            Intrinsic::agx_quad_prefix},
+                           ID);
+    }
     if (FreezeAsUse && Fixed) {
       ReplaceUses(SDValue(N, 0), N->getOperand(0));
       CurDAG->RemoveDeadNode(N);
@@ -226,8 +230,8 @@ void AGXDAGToDAGISel::Select(SDNode *N) {
     SDLoc DL(N);
     // Mesa's push_exec r0l, 2 is if_fcmp r0l, eq, 0.0, 0.0, 2.
     // Reserve the caller's masked lanes before RET changes its counters.
-    SDValue Zero = CurDAG->getTargetConstant(0, DL, MVT::i32);
-    SDValue Two = CurDAG->getTargetConstant(2, DL, MVT::i32);
+    SDValue Zero = getI32Imm(0, DL);
+    SDValue Two = getI32Imm(2, DL);
     bool HasGlue = N->getOperand(N->getNumOperands() - 1).getValueType() ==
                    MVT::Glue;
     SmallVector<SDValue, 10> PushOps = {Zero, Zero, Zero, Zero,
@@ -279,16 +283,11 @@ void AGXDAGToDAGISel::Select(SDNode *N) {
     return selectVectorStore(N, N->getNumOperands() - 2);
   case AGXISD::TEXTURE_SAMPLE:
     return selectTextureSample(N);
-  case ISD::BUILD_PAIR: {
-    SDLoc DL(N);
-    SDValue Ops[] = {
-        CurDAG->getTargetConstant(AGX::GPR64RegClassID, DL, MVT::i32),
-        N->getOperand(0), CurDAG->getTargetConstant(AGX::sub0, DL, MVT::i32),
-        N->getOperand(1), CurDAG->getTargetConstant(AGX::sub1, DL, MVT::i32)};
-    ReplaceNode(N, CurDAG->getMachineNode(TargetOpcode::REG_SEQUENCE, DL,
-                                          MVT::i64, Ops));
+  case ISD::BUILD_PAIR:
+    ReplaceNode(N, getRegPair(AGX::GPR64RegClassID, MVT::i64, N->getOperand(0),
+                              AGX::sub0, N->getOperand(1), AGX::sub1, SDLoc(N))
+                       .getNode());
     return;
-  }
   case ISD::SHL:
   case ISD::SRL:
   case ISD::SRA:
@@ -421,14 +420,32 @@ static unsigned tupleClass(unsigned NumElts) {
 
 static const unsigned SubRegs[] = {AGX::sub0, AGX::sub1, AGX::sub2, AGX::sub3};
 
+/// The device address of a LOAD_V / STORE_V of NumElts words. True where it
+/// is one of the 16-bit format (-agx-via16-addresses), with that format's Fmt
+/// and Mask.
+bool AGXDAGToDAGISel::selectWordVectorAddr(SDValue Addr, unsigned NumElts,
+                                           SDValue &Base, SDValue &Index,
+                                           SDValue &Signed, SDValue &Shift,
+                                           SDValue &Fmt, SDValue &Mask) {
+  if (NumElts != 2 || !Via16Addresses ||
+      !SelectDeviceAddr32Via16(Addr, Base, Index, Signed, Shift)) {
+    SelectDeviceAddr32(Addr, Base, Index, Signed, Shift);
+    return false;
+  }
+  SDLoc DL(Addr);
+  Fmt = getI32Imm(1, DL);
+  Mask = getI32Imm(vectorMask(4), DL);
+  return true;
+}
+
 /// LOAD_V2/3/4: one device_load / threadgroup_load of the register tuple, and
 /// its elements as subregisters.
 void AGXDAGToDAGISel::selectVectorLoad(SDNode *N, unsigned NumElts) {
   SDLoc DL(N);
   auto *M = cast<MemSDNode>(N);
   SDValue Chain = N->getOperand(0), Addr = N->getOperand(1);
-  SDValue Mask = CurDAG->getTargetConstant(vectorMask(NumElts), DL, MVT::i32);
-  SDValue Fmt = CurDAG->getTargetConstant(FmtI32, DL, MVT::i32);
+  SDValue Mask = getI32Imm(vectorMask(NumElts), DL);
+  SDValue Fmt = getI32Imm(FmtI32, DL);
   MachineSDNode *Load;
   if (M->getAddressSpace() == AGX::THREADGROUP_ADDRESS) {
     SDValue Base, Index;
@@ -443,15 +460,10 @@ void AGXDAGToDAGISel::selectVectorLoad(SDNode *N, unsigned NumElts) {
     unsigned Opc = NumElts == 2   ? AGX::DEVICE_LOAD_64
                    : NumElts == 3 ? AGX::DEVICE_LOAD_96
                                   : AGX::DEVICE_LOAD_128;
-    if (NumElts == 2 && Via16Addresses &&
-        SelectDeviceAddr32Via16(Addr, Base, Index, Signed, Shift)) {
+    if (selectWordVectorAddr(Addr, NumElts, Base, Index, Signed, Shift, Fmt,
+                             Mask))
       Opc = AGX::DEVICE_LOAD_64_H16;
-      Fmt = CurDAG->getTargetConstant(1, DL, MVT::i32);
-      Mask = CurDAG->getTargetConstant(vectorMask(4), DL, MVT::i32);
-    } else {
-      SelectDeviceAddr32(Addr, Base, Index, Signed, Shift);
-    }
-    SDValue G = CurDAG->getTargetConstant(0, DL, MVT::i32);
+    SDValue G = getI32Imm(0, DL);
     Load = CurDAG->getMachineNode(
         Opc, DL, MVT::Untyped, MVT::Other,
         {G, Fmt, Mask, Base, Index, Signed, Shift, Chain});
@@ -478,9 +490,9 @@ void AGXDAGToDAGISel::selectByteVectorLoad(SDNode *N, unsigned NumElts) {
     SelectDeviceAddr16(Addr, Base, Index, Signed, Shift);
   else
     SelectDeviceAddr8(Addr, Base, Index, Signed, Shift);
-  SDValue G = CurDAG->getTargetConstant(0, DL, MVT::i32);
-  SDValue Fmt = CurDAG->getTargetConstant(Halves ? 1 : 0, DL, MVT::i32);
-  SDValue Mask = CurDAG->getTargetConstant(vectorMask(NumElts), DL, MVT::i32);
+  SDValue G = getI32Imm(0, DL);
+  SDValue Fmt = getI32Imm(Halves ? 1 : 0, DL);
+  SDValue Mask = getI32Imm(vectorMask(NumElts), DL);
   MachineSDNode *Load = CurDAG->getMachineNode(
       NumElts == 2 ? AGX::DEVICE_LOAD_32_H16 : AGX::DEVICE_LOAD_64_H16, DL,
       NumElts == 2 ? MVT::i32 : MVT::Untyped, MVT::Other,
@@ -506,30 +518,18 @@ void AGXDAGToDAGISel::selectByteVectorStore(SDNode *N, unsigned NumElts) {
   auto *M = cast<MemSDNode>(N);
   SDValue Chain = N->getOperand(0), Addr = N->getOperand(NumElts + 1);
   auto Word = [&](unsigned I) {
-    SDValue Lo = CurDAG->getTargetConstant(AGX::lo16, DL, MVT::i32);
-    SDValue Hi = CurDAG->getTargetConstant(AGX::hi16, DL, MVT::i32);
-    SDValue Ops[] = {
-        CurDAG->getTargetConstant(AGX::GPR32RegClassID, DL, MVT::i32),
-        N->getOperand(1 + I), Lo, N->getOperand(2 + I), Hi};
-    return SDValue(CurDAG->getMachineNode(TargetOpcode::REG_SEQUENCE, DL,
-                                          MVT::i32, Ops),
-                   0);
+    return getRegPair(AGX::GPR32RegClassID, MVT::i32, N->getOperand(1 + I),
+                      AGX::lo16, N->getOperand(2 + I), AGX::hi16, DL);
   };
   SDValue Val = Word(0);
-  if (NumElts == 4) {
-    SDValue Ops[] = {
-        CurDAG->getTargetConstant(AGX::GPR32x2RegClassID, DL, MVT::i32), Val,
-        CurDAG->getTargetConstant(AGX::sub0, DL, MVT::i32), Word(2),
-        CurDAG->getTargetConstant(AGX::sub1, DL, MVT::i32)};
-    Val = SDValue(CurDAG->getMachineNode(TargetOpcode::REG_SEQUENCE, DL,
-                                         MVT::Untyped, Ops),
-                  0);
-  }
+  if (NumElts == 4)
+    Val = getRegPair(AGX::GPR32x2RegClassID, MVT::Untyped, Val, AGX::sub0,
+                     Word(2), AGX::sub1, DL);
   SDValue Base, Index, Signed, Shift;
   SelectDeviceAddr8(Addr, Base, Index, Signed, Shift);
-  SDValue G = CurDAG->getTargetConstant(0, DL, MVT::i32);
-  SDValue Fmt = CurDAG->getTargetConstant(0, DL, MVT::i32); // i8
-  SDValue Mask = CurDAG->getTargetConstant(vectorMask(NumElts), DL, MVT::i32);
+  SDValue G = getI32Imm(0, DL);
+  SDValue Fmt = getI32Imm(0, DL); // i8
+  SDValue Mask = getI32Imm(vectorMask(NumElts), DL);
   MachineSDNode *Store = CurDAG->getMachineNode(
       NumElts == 2 ? AGX::DEVICE_STORE_32_H16 : AGX::DEVICE_STORE_64_H16, DL,
       MVT::Other, {G, Fmt, Mask, Val, Base, Index, Signed, Shift, Chain});
@@ -543,17 +543,16 @@ void AGXDAGToDAGISel::selectVectorStore(SDNode *N, unsigned NumElts) {
   SDLoc DL(N);
   auto *M = cast<MemSDNode>(N);
   SDValue Chain = N->getOperand(0), Addr = N->getOperand(NumElts + 1);
-  SmallVector<SDValue, 9> Seq{
-      CurDAG->getTargetConstant(tupleClass(NumElts), DL, MVT::i32)};
+  SmallVector<SDValue, 9> Seq{getI32Imm(tupleClass(NumElts), DL)};
   for (unsigned I = 0; I < NumElts; ++I) {
     Seq.push_back(N->getOperand(1 + I));
-    Seq.push_back(CurDAG->getTargetConstant(SubRegs[I], DL, MVT::i32));
+    Seq.push_back(getI32Imm(SubRegs[I], DL));
   }
   SDValue Val(CurDAG->getMachineNode(TargetOpcode::REG_SEQUENCE, DL,
                                      MVT::Untyped, Seq),
               0);
-  SDValue Mask = CurDAG->getTargetConstant(vectorMask(NumElts), DL, MVT::i32);
-  SDValue Fmt = CurDAG->getTargetConstant(FmtI32, DL, MVT::i32);
+  SDValue Mask = getI32Imm(vectorMask(NumElts), DL);
+  SDValue Fmt = getI32Imm(FmtI32, DL);
   MachineSDNode *Store;
   if (M->getAddressSpace() == AGX::THREADGROUP_ADDRESS) {
     SDValue Base, Index;
@@ -568,15 +567,10 @@ void AGXDAGToDAGISel::selectVectorStore(SDNode *N, unsigned NumElts) {
     unsigned Opc = NumElts == 2   ? AGX::DEVICE_STORE_64
                    : NumElts == 3 ? AGX::DEVICE_STORE_96
                                   : AGX::DEVICE_STORE_128;
-    if (NumElts == 2 && Via16Addresses &&
-        SelectDeviceAddr32Via16(Addr, Base, Index, Signed, Shift)) {
+    if (selectWordVectorAddr(Addr, NumElts, Base, Index, Signed, Shift, Fmt,
+                             Mask))
       Opc = AGX::DEVICE_STORE_64_H16;
-      Fmt = CurDAG->getTargetConstant(1, DL, MVT::i32);
-      Mask = CurDAG->getTargetConstant(vectorMask(4), DL, MVT::i32);
-    } else {
-      SelectDeviceAddr32(Addr, Base, Index, Signed, Shift);
-    }
-    SDValue G = CurDAG->getTargetConstant(0, DL, MVT::i32);
+    SDValue G = getI32Imm(0, DL);
     Store = CurDAG->getMachineNode(
         Opc, DL, MVT::Other,
         {G, Fmt, Mask, Val, Base, Index, Signed, Shift, Chain});
@@ -594,20 +588,14 @@ void AGXDAGToDAGISel::selectTextureSample(SDNode *N) {
   SDValue C = N->getOperand(3);
   unsigned Opc = AGX::TEXTURE_SAMPLE_1D;
   if (Dim == 2) {
-    SDValue Seq[] = {
-        CurDAG->getTargetConstant(AGX::GPR32x2RegClassID, DL, MVT::i32), C,
-        CurDAG->getTargetConstant(AGX::sub0, DL, MVT::i32), N->getOperand(4),
-        CurDAG->getTargetConstant(AGX::sub1, DL, MVT::i32)};
-    C = SDValue(CurDAG->getMachineNode(TargetOpcode::REG_SEQUENCE, DL,
-                                       MVT::Untyped, Seq),
-                0);
+    C = getRegPair(AGX::GPR32x2RegClassID, MVT::Untyped, C, AGX::sub0,
+                   N->getOperand(4), AGX::sub1, DL);
     Opc = AGX::TEXTURE_SAMPLE_2D;
   }
   MachineSDNode *Sample = CurDAG->getMachineNode(
       Opc, DL, MVT::Untyped, MVT::Other,
-      {CurDAG->getTargetConstant(0, DL, MVT::i32), T, S, C,
-       CurDAG->getTargetConstant(Dim, DL, MVT::i32),
-       CurDAG->getTargetConstant(vectorMask(4), DL, MVT::i32), Chain});
+      {getI32Imm(0, DL), T, S, C, getI32Imm(Dim, DL),
+       getI32Imm(vectorMask(4), DL), Chain});
   for (unsigned I = 0; I < 4; ++I)
     ReplaceUses(SDValue(N, I), CurDAG->getTargetExtractSubreg(
                                    SubRegs[I], DL, MVT::i32, SDValue(Sample, 0)));
@@ -617,14 +605,11 @@ void AGXDAGToDAGISel::selectTextureSample(SDNode *N) {
 
 /// Integer immediates 0-255 are encoded in the instruction.
 bool AGXDAGToDAGISel::SelectIntSrc(SDValue N, SDValue &Src) {
-  if (auto *C = dyn_cast<ConstantSDNode>(N)) {
-    if (C->getZExtValue() <= 0xff) {
-      Src = CurDAG->getTargetConstant(C->getZExtValue(), SDLoc(N),
-                                      N.getValueType());
-      return true;
-    }
-  }
-  Src = N;
+  auto *C = dyn_cast<ConstantSDNode>(N);
+  Src = C && C->getZExtValue() <= 0xff
+            ? CurDAG->getTargetConstant(C->getZExtValue(), SDLoc(N),
+                                        N.getValueType())
+            : N;
   return true;
 }
 
@@ -757,7 +742,7 @@ bool AGXDAGToDAGISel::SelectFPSrc(SDValue N, SDValue &Src, SDValue &Mods) {
               &LosesInfo);
     if (!LosesInfo) {
       if (std::optional<unsigned> Enc = AGX::encodeFPImm8(V.convertToDouble())) {
-        Src = CurDAG->getTargetConstant(*Enc, DL, MVT::i32);
+        Src = getI32Imm(*Enc, DL);
         Mods = getI32Imm(0, DL);
         return true;
       }
@@ -781,8 +766,7 @@ bool AGXDAGToDAGISel::SelectFPSrc(SDValue N, SDValue &Src, SDValue &Mods) {
       }
       Src = SDValue(CurDAG->getMachineNode(
                         VT == MVT::f32 ? AGX::MOV_IMM32 : AGX::MOV_IMM16, DL, VT,
-                        CurDAG->getTargetConstant(
-                            Mag.bitcastToAPInt().getZExtValue(), DL, MVT::i32)),
+                        getI32Imm(Mag.bitcastToAPInt().getZExtValue(), DL)),
                     0);
       Mods = getI32Imm(M ^ AGX::SRC_MOD_NEG, DL);
       return true;
@@ -874,12 +858,9 @@ bool AGXDAGToDAGISel::trySelectShift64(SDNode *N) {
   default:
     return false;
   }
-  SDValue Ops[] = {
-      CurDAG->getTargetConstant(AGX::GPR64RegClassID, DL, MVT::i32), NewLo,
-      CurDAG->getTargetConstant(AGX::sub0, DL, MVT::i32), NewHi,
-      CurDAG->getTargetConstant(AGX::sub1, DL, MVT::i32)};
-  ReplaceNode(N, CurDAG->getMachineNode(TargetOpcode::REG_SEQUENCE, DL,
-                                        MVT::i64, Ops));
+  ReplaceNode(N, getRegPair(AGX::GPR64RegClassID, MVT::i64, NewLo, AGX::sub0,
+                            NewHi, AGX::sub1, DL)
+                     .getNode());
   return true;
 }
 
@@ -908,8 +889,15 @@ bool AGXDAGToDAGISel::SelectDeviceAddr(SDValue Addr, unsigned ElemLog2,
   Signed = getI32Imm(0, DL);
   Shift = getI32Imm(0, DL);
 
-  if (Addr.getOpcode() == ISD::ADD ||
-      (Addr.getOpcode() == ISD::OR && Addr->getFlags().hasDisjoint())) {
+  auto IsAdd = [](SDValue V) {
+    return V.getOpcode() == ISD::ADD ||
+           (V.getOpcode() == ISD::OR && V->getFlags().hasDisjoint());
+  };
+  // A byte offset the immediate index takes.
+  auto IsImmIndex = [&](int64_t Off) {
+    return Off % (int64_t(1) << ElemLog2) == 0 && isInt<16>(Off >> ElemLog2);
+  };
+  if (IsAdd(Addr)) {
     for (unsigned I = 0; I < 2; ++I) {
       SDValue B = Addr.getOperand(I);
       SDValue O = Addr.getOperand(1 - I);
@@ -920,19 +908,15 @@ bool AGXDAGToDAGISel::SelectDeviceAddr(SDValue Addr, unsigned ElemLog2,
         // (b + c1) + c2 with b + c1 used elsewhere too (the combiner folds
         // only a single use): b and c1 + c2, without the 64-bit add for
         // this access.
-        while (FoldConstantChains &&
-               (B.getOpcode() == ISD::ADD ||
-                (B.getOpcode() == ISD::OR && B->getFlags().hasDisjoint())) &&
+        while (FoldConstantChains && IsAdd(B) &&
                isa<ConstantSDNode>(B.getOperand(1))) {
           int64_t Sum = Off + B.getConstantOperandAPInt(1).getSExtValue();
-          if (Sum % (int64_t(1) << ElemLog2) != 0 ||
-              !isInt<16>(Sum >> ElemLog2))
+          if (!IsImmIndex(Sum))
             break;
           Off = Sum;
           B = B.getOperand(0);
         }
-        if (Off % (int64_t(1) << ElemLog2) == 0 &&
-            isInt<16>(Off >> ElemLog2)) {
+        if (IsImmIndex(Off)) {
           Base = B;
           Index = CurDAG->getSignedTargetConstant(Off >> ElemLog2, DL, MVT::i32);
           return true;
@@ -987,7 +971,7 @@ bool AGXDAGToDAGISel::SelectDeviceAddr(SDValue Addr, unsigned ElemLog2,
       if (Inner)
         I32 = Inner;
       else if ((IsSExt || O.getOpcode() == ISD::ZERO_EXTEND) &&
-          O.getOperand(0).getValueType() == MVT::i32)
+               O.getOperand(0).getValueType() == MVT::i32)
         I32 = O.getOperand(0);
       // A 64-bit index whose high word is known zero (a zero-extending load
       // of a byte, a masked value) is its low word unsigned.
@@ -1007,7 +991,7 @@ bool AGXDAGToDAGISel::SelectDeviceAddr(SDValue Addr, unsigned ElemLog2,
   }
 
   Base = Addr;
-  Index = CurDAG->getTargetConstant(0, DL, MVT::i32);
+  Index = getI32Imm(0, DL);
   return true;
 }
 
@@ -1034,7 +1018,7 @@ bool AGXDAGToDAGISel::SelectAtomicAddr(SDValue Addr, SDValue &Base,
     return true;
   }
   Base = Addr;
-  Index = CurDAG->getTargetConstant(0, DL, MVT::i32);
+  Index = getI32Imm(0, DL);
   Signed = getI32Imm(0, DL);
   return true;
 }
@@ -1061,13 +1045,16 @@ bool AGXDAGToDAGISel::SelectDeviceAddr32Via16(SDValue Addr, SDValue &Base,
 bool AGXDAGToDAGISel::SelectLocalAddr(SDValue Addr, SDValue &Base,
                                       SDValue &Index, unsigned Unit) {
   SDLoc DL(Addr);
+  auto Low16 = [&](SDValue V) {
+    return isNullConstant(V)
+               ? CurDAG->getTargetConstant(0, DL, MVT::i16)
+               : CurDAG->getTargetExtractSubreg(AGX::lo16, DL, MVT::i16, V);
+  };
   if (CurDAG->isBaseWithConstantOffset(Addr)) {
     int64_t Offset = cast<ConstantSDNode>(Addr.getOperand(1))->getSExtValue();
     SDValue B = Addr.getOperand(0);
     if (Offset > 0 && Offset % Unit == 0 && isUInt<15>(Offset / Unit)) {
-      Base = isNullConstant(B)
-                 ? CurDAG->getTargetConstant(0, DL, MVT::i16)
-                 : CurDAG->getTargetExtractSubreg(AGX::lo16, DL, MVT::i16, B);
+      Base = Low16(B);
       Index = CurDAG->getTargetConstant(Offset / Unit, DL, MVT::i16);
       return true;
     }
@@ -1084,10 +1071,7 @@ bool AGXDAGToDAGISel::SelectLocalAddr(SDValue Addr, SDValue &Base,
       }
     }
   }
-  if (isNullConstant(Addr))
-    Base = CurDAG->getTargetConstant(0, DL, MVT::i16);
-  else
-    Base = CurDAG->getTargetExtractSubreg(AGX::lo16, DL, MVT::i16, Addr);
+  Base = Low16(Addr);
   Index = CurDAG->getTargetConstant(0, DL, MVT::i16);
   return true;
 }
@@ -1100,12 +1084,9 @@ bool AGXDAGToDAGISel::SelectStackAddr(SDValue Addr, SDValue &Offset) {
     Offset = CurDAG->getTargetFrameIndex(FI->getIndex(), MVT::i32);
     return true;
   }
-  if (auto *C = dyn_cast<ConstantSDNode>(Addr)) {
-    if (isInt<16>(C->getSExtValue())) {
-      Offset = CurDAG->getTargetConstant(C->getSExtValue(), DL, MVT::i32);
-      return true;
-    }
-  }
-  Offset = Addr;
+  auto *C = dyn_cast<ConstantSDNode>(Addr);
+  Offset = C && isInt<16>(C->getSExtValue())
+               ? getI32Imm(C->getSExtValue(), DL)
+               : Addr;
   return true;
 }

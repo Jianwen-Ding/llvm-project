@@ -33,6 +33,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
+#include "AGXIRUtils.h"
 #include "AGXTargetMachine.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/CodeGen/TargetLowering.h"
@@ -57,64 +58,11 @@ static cl::opt<bool> EnableCmpXchgLoops(
     cl::desc("Compile compare-exchange loops that apply an operation the "
              "target has natively as that atomic operation"));
 
-namespace {
-struct LoopOp {
-  AtomicRMWInst::BinOp Op;
-  Value *Operand; // In the RMW's type (the compare-exchange's).
-};
-} // namespace
-
 /// Strips bitcasts between the compare-exchange's integer and a float.
 static Value *stripBitCasts(Value *V) {
   while (auto *BC = dyn_cast<BitCastInst>(V))
     V = BC->getOperand(0);
   return V;
-}
-
-/// An integer min or max of A and B: the intrinsic, or a select of the
-/// operands of its compare (select (icmp ugt a, b), a, b is umax(a, b); with
-/// the operands swapped, umin).
-static std::optional<AtomicRMWInst::BinOp> matchIntMinMax(Value *N, Value *&A,
-                                                         Value *&B) {
-  using namespace PatternMatch;
-  if (match(N, m_SMax(m_Value(A), m_Value(B))))
-    return AtomicRMWInst::Max;
-  if (match(N, m_SMin(m_Value(A), m_Value(B))))
-    return AtomicRMWInst::Min;
-  if (match(N, m_UMax(m_Value(A), m_Value(B))))
-    return AtomicRMWInst::UMax;
-  if (match(N, m_UMin(m_Value(A), m_Value(B))))
-    return AtomicRMWInst::UMin;
-  CmpPredicate P;
-  Value *T, *F;
-  if (!match(N, m_Select(m_ICmp(P, m_Value(A), m_Value(B)), m_Value(T),
-                         m_Value(F))))
-    return std::nullopt;
-  bool Same = T == A && F == B, Swapped = T == B && F == A;
-  if (!Same && !Swapped)
-    return std::nullopt;
-  std::optional<AtomicRMWInst::BinOp> Op;
-  switch (ICmpInst::Predicate(P)) {
-  case ICmpInst::ICMP_UGT:
-  case ICmpInst::ICMP_UGE:
-    Op = Same ? AtomicRMWInst::UMax : AtomicRMWInst::UMin;
-    break;
-  case ICmpInst::ICMP_ULT:
-  case ICmpInst::ICMP_ULE:
-    Op = Same ? AtomicRMWInst::UMin : AtomicRMWInst::UMax;
-    break;
-  case ICmpInst::ICMP_SGT:
-  case ICmpInst::ICMP_SGE:
-    Op = Same ? AtomicRMWInst::Max : AtomicRMWInst::Min;
-    break;
-  case ICmpInst::ICMP_SLT:
-  case ICmpInst::ICMP_SLE:
-    Op = Same ? AtomicRMWInst::Min : AtomicRMWInst::Max;
-    break;
-  default:
-    return std::nullopt;
-  }
-  return Op;
 }
 
 /// What %new is of %old: an operation with an operand defined outside the
@@ -132,9 +80,6 @@ matchOp(Value *New, PHINode *Old, BasicBlock *Loop) {
   auto IsOld = [&](Value *V) { return stripBitCasts(V) == Old; };
   if (Outside(N))
     return std::make_pair(AtomicRMWInst::Xchg, N);
-  auto *I = dyn_cast<Instruction>(N);
-  if (!I || I->getParent() != Loop)
-    return std::nullopt;
   Value *A, *B;
   auto Pick = [&](AtomicRMWInst::BinOp Op, bool Commutes)
       -> std::optional<std::pair<AtomicRMWInst::BinOp, Value *>> {
@@ -144,32 +89,29 @@ matchOp(Value *New, PHINode *Old, BasicBlock *Loop) {
       return std::make_pair(Op, A);
     return std::nullopt;
   };
-  if (match(I, m_Add(m_Value(A), m_Value(B))))
-    return Pick(AtomicRMWInst::Add, true);
-  if (match(I, m_Sub(m_Value(A), m_Value(B))))
-    return Pick(AtomicRMWInst::Sub, false);
-  if (match(I, m_And(m_Value(A), m_Value(B))))
-    return Pick(AtomicRMWInst::And, true);
-  if (match(I, m_Or(m_Value(A), m_Value(B))))
-    return Pick(AtomicRMWInst::Or, true);
-  if (match(I, m_Xor(m_Value(A), m_Value(B))))
-    return Pick(AtomicRMWInst::Xor, true);
-  if (std::optional<AtomicRMWInst::BinOp> MM = matchIntMinMax(I, A, B))
+  static const struct {
+    unsigned Opcode;
+    AtomicRMWInst::BinOp Op;
+    bool Commutes;
+  } BinOps[] = {
+      {Instruction::Add, AtomicRMWInst::Add, true},
+      {Instruction::Sub, AtomicRMWInst::Sub, false},
+      {Instruction::And, AtomicRMWInst::And, true},
+      {Instruction::Or, AtomicRMWInst::Or, true},
+      {Instruction::Xor, AtomicRMWInst::Xor, true},
+      {Instruction::FAdd, AtomicRMWInst::FAdd, true},
+      {Instruction::FSub, AtomicRMWInst::FSub, false},
+  };
+  for (const auto &E : BinOps)
+    if (match(N, m_BinOp(E.Opcode, m_Value(A), m_Value(B))))
+      return Pick(E.Op, E.Commutes);
+  if (std::optional<AtomicRMWInst::BinOp> MM = AGX::matchIntMinMax(N, A, B))
     return Pick(*MM, true);
-  if (match(I, m_FAdd(m_Value(A), m_Value(B))))
-    return Pick(AtomicRMWInst::FAdd, true);
-  if (match(I, m_FSub(m_Value(A), m_Value(B))))
-    return Pick(AtomicRMWInst::FSub, false);
-  if (match(I, m_Intrinsic<Intrinsic::maxnum>(m_Value(A), m_Value(B))))
+  if (match(N, m_Intrinsic<Intrinsic::maxnum>(m_Value(A), m_Value(B))))
     return Pick(AtomicRMWInst::FMax, true);
-  if (match(I, m_Intrinsic<Intrinsic::minnum>(m_Value(A), m_Value(B))))
+  if (match(N, m_Intrinsic<Intrinsic::minnum>(m_Value(A), m_Value(B))))
     return Pick(AtomicRMWInst::FMin, true);
   return std::nullopt;
-}
-
-static bool isFloatOp(AtomicRMWInst::BinOp Op) {
-  return Op == AtomicRMWInst::FAdd || Op == AtomicRMWInst::FSub ||
-         Op == AtomicRMWInst::FMax || Op == AtomicRMWInst::FMin;
 }
 
 /// Loop, a block that branches to itself, as an atomic RMW in its
@@ -234,8 +176,7 @@ static bool convertLoop(BasicBlock &Loop, const TargetLowering &TLI) {
   // The exit condition: success, by the flag, or (for a strong one) by the
   // value found being the one expected.
   Value *Cond = Br->getCondition();
-  bool ExitsOnTrue = Back == 1;
-  if (!ExitsOnTrue)
+  if (Back != 1)
     return false;
   bool Success = false;
   if (auto *EV = dyn_cast<ExtractValueInst>(Cond))
@@ -256,21 +197,12 @@ static bool convertLoop(BasicBlock &Loop, const TargetLowering &TLI) {
     return false;
   // Float operations take a float of the integer's width, by bitcasts; the
   // integer ones the integer itself.
-  Type *RMWTy = IntTy;
-  if (isFloatOp(Op)) {
+  if (AtomicRMWInst::isFPOperation(Op)) {
     if (!IntTy->isIntegerTy(32) || !Operand->getType()->isFloatTy())
       return false;
-    RMWTy = Operand->getType();
-    // The float operation is of %old as a float.
-    Value *NewF = stripBitCasts(CX->getNewValOperand());
-    if (NewF->getType() != RMWTy)
-      return false;
-  } else if (Op == AtomicRMWInst::Xchg) {
-    if (Operand->getType() != IntTy) {
-      if (!CastInst::isBitCastable(Operand->getType(), IntTy))
-        return false;
-    }
-  } else if (Operand->getType() != IntTy) {
+  } else if (Operand->getType() != IntTy &&
+             (Op != AtomicRMWInst::Xchg ||
+              !CastInst::isBitCastable(Operand->getType(), IntTy))) {
     return false;
   }
   // Only the loop's value found leaves it (as the old value).

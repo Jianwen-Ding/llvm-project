@@ -24,6 +24,7 @@
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Operator.h"
+#include <optional>
 
 namespace llvm {
 namespace metal {
@@ -174,10 +175,14 @@ inline uint64_t encodeFastMathFlags(const llvm::Instruction &I) {
 }
 
 /// Emit a string (e.g. a symbol name) as a single bitstream record under
-/// `Code`, one VBR-encoded character per operand.
+/// `Code`, one VBR-encoded character per operand, after the operand `Prefix`
+/// if one is given (the ID a name is of).
 inline void emitString(llvm::BitstreamWriter &W, unsigned Code,
-                       llvm::StringRef S) {
+                       llvm::StringRef S,
+                       std::optional<uint64_t> Prefix = std::nullopt) {
   llvm::SmallVector<uint64_t, 64> V;
+  if (Prefix)
+    V.push_back(*Prefix);
   for (char C : S)
     V.push_back((uint64_t)(unsigned char)C);
   W.EmitRecord(Code, V);

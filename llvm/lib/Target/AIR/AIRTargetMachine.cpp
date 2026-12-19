@@ -75,7 +75,6 @@ cl::opt<bool> llvm::AIRBufferPerArgument(
              "memory (Metal's convention) instead of packing them"),
     cl::init(false));
 
-
 cl::opt<bool> llvm::AIRLookupTables(
     "air-lookup-tables", cl::init(true), cl::Hidden,
     cl::desc("Let SimplifyCFG turn switches into lookup tables in AIR "
@@ -146,8 +145,6 @@ protected:
   }
 };
 
-
-
 static cl::opt<bool> AIRPrelowered(
     "air-prelowered",
     cl::desc("The module is Metal AIR already (a front end's own lowering): "
@@ -159,10 +156,6 @@ class AIRPassConfig : public TargetPassConfig {
 public:
   AIRPassConfig(AIRTargetMachine &TM, PassManagerBase &PM)
       : TargetPassConfig(TM, PM) {}
-
-  AIRTargetMachine &getAIRTargetMachine() const {
-    return getTM<AIRTargetMachine>();
-  }
 
   FunctionPass *createTargetRegisterAllocator(bool) override { return nullptr; }
 
@@ -243,7 +236,6 @@ public:
     addPass(createAIRSimdDivergenceGuardLegacyPass());
     // Final pre-serialization normalizations.
     addPass(createAIRPrepareLegacyPass());
-    // (AGX-1 cross-buffer store separation now runs early, after LowerSwitch.)
     // AIRPrepare's mergeByteGlobals now emits the identity bitcast
     // inline on bfloat/half/float-through-bfloat typed-base GEPs, so the
     // post-Prepare NormalizeAllocas re-run is no longer needed.
@@ -265,7 +257,7 @@ AIRTargetMachine::AIRTargetMachine(const Target &T, const Triple &TT,
   initAsmInfo();
 }
 
-AIRTargetMachine::~AIRTargetMachine() {}
+AIRTargetMachine::~AIRTargetMachine() = default;
 
 static cl::opt<bool> AIRPortable(
     "air-portable",
@@ -422,13 +414,5 @@ bool AIRTargetLowering::isLegalAddressingMode(const DataLayout &DL,
   if (AM.BaseGV)
     return !AM.BaseOffs && !AM.HasBaseReg && !AM.Scale;
 
-  switch (AM.Scale) {
-  case 0:
-    break;
-  case 1:
-    break;
-  default:
-    return false;
-  }
-  return true;
+  return AM.Scale == 0 || AM.Scale == 1;
 }

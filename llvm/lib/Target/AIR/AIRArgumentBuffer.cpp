@@ -7,13 +7,12 @@
 //===----------------------------------------------------------------------===//
 
 #include "AIRArgumentBuffer.h"
-
+#include "AIR.h"
+#include "AIRAddressSpaces.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
-#include "llvm/InitializePasses.h"
-#include "llvm/Transforms/Utils/ValueMapper.h"
 
 using namespace llvm;
 
@@ -21,38 +20,36 @@ using namespace llvm;
 
 namespace {
 
-static bool isArgBufferParam(Type *T) {
-  if (!T->isPointerTy())
-    return false;
-  unsigned AS = cast<PointerType>(T)->getAddressSpace();
-  return AS == 1 || AS == 2;
+// A device or constant buffer parameter.
+static bool isArgBufferParam(const Argument &A) {
+  Type *T = A.getType();
+  return T->isPointerTy() &&
+         (T->getPointerAddressSpace() == metal::AS::Device ||
+          T->getPointerAddressSpace() == metal::AS::Constant);
 }
 
-static Function *packKernel(Module &M, Function &F) {
-  SmallVector<unsigned, 8> BufIdx;
-  for (unsigned I = 0; I < F.arg_size(); ++I)
-    if (isArgBufferParam(F.getArg(I)->getType()))
-      BufIdx.push_back(I);
-
-  if (BufIdx.empty())
-    return &F;
+// Packs the buffer parameters of kernel F, if it has any.
+static bool packKernel(Module &M, Function &F) {
+  // The buffers (the argument buffer's members) and the other parameters.
+  SmallVector<Argument *, 8> Buffers, Others;
+  for (Argument &A : F.args())
+    (isArgBufferParam(A) ? Buffers : Others).push_back(&A);
+  if (Buffers.empty())
+    return false;
 
   LLVMContext &Ctx = M.getContext();
 
   SmallVector<Type *, 8> Members;
-  for (unsigned I : BufIdx)
-    Members.push_back(F.getArg(I)->getType());
+  for (Argument *A : Buffers)
+    Members.push_back(A->getType());
 
   StructType *ArgStructTy =
       StructType::create(Ctx, Members, ("argbuf." + F.getName()).str());
-  auto *ArgBufPtrTy = PointerType::get(Ctx, 2);
 
   SmallVector<Type *, 8> NewParams;
-  NewParams.push_back(ArgBufPtrTy);
-  SmallDenseSet<unsigned, 8> BufSet(BufIdx.begin(), BufIdx.end());
-  for (unsigned I = 0; I < F.arg_size(); ++I)
-    if (!BufSet.count(I))
-      NewParams.push_back(F.getArg(I)->getType());
+  NewParams.push_back(PointerType::get(Ctx, metal::AS::Constant));
+  for (Argument *A : Others)
+    NewParams.push_back(A->getType());
 
   auto *NewFTy = FunctionType::get(F.getReturnType(), NewParams, F.isVarArg());
   auto *NewF =
@@ -66,74 +63,44 @@ static Function *packKernel(Module &M, Function &F) {
   Argument *ArgBuf = NewF->getArg(0);
   ArgBuf->setName("argbuf");
 
-  {
-    unsigned NewI = 1;
-    for (unsigned I = 0; I < F.arg_size(); ++I) {
-      if (BufSet.count(I))
-        continue;
-      Argument *Old = F.getArg(I);
-      Argument *New = NewF->getArg(NewI++);
-      New->takeName(Old);
-      Old->replaceAllUsesWith(New);
-    }
+  for (auto [Old, New] : zip(Others, drop_begin(NewF->args()))) {
+    New.takeName(Old);
+    Old->replaceAllUsesWith(&New);
   }
 
   BasicBlock &Entry = NewF->getEntryBlock();
-  IRBuilder<> B(&Entry, Entry.begin());
-  for (auto [Field, OrigArgNo] : enumerate(BufIdx)) {
-    Argument *Old = F.getArg(OrigArgNo);
+  IRBuilder<> B(Entry.begin());
+  SmallVector<Metadata *, 8> MemberAS;
+  for (auto [Field, Old] : enumerate(Buffers)) {
     Value *GEP = B.CreateInBoundsGEP(
         ArgStructTy, ArgBuf,
         {B.getInt32(0), B.getInt32(static_cast<uint32_t>(Field))},
         Old->getName() + ".addr");
     LoadInst *Ld = B.CreateLoad(Old->getType(), GEP, Old->getName());
     Old->replaceAllUsesWith(Ld);
+    MemberAS.push_back(ConstantAsMetadata::get(
+        B.getInt32(Old->getType()->getPointerAddressSpace())));
   }
-
-  auto *I32 = Type::getInt32Ty(Ctx);
-  SmallVector<Metadata *, 8> MemberAS;
-  for (Type *M : Members)
-    MemberAS.push_back(ConstantAsMetadata::get(ConstantInt::get(
-        I32, cast<PointerType>(M)->getAddressSpace())));
   NewF->setMetadata("air.argbuf.member_as", MDNode::get(Ctx, MemberAS));
 
-  if (!F.use_empty())
-    F.replaceAllUsesWith(UndefValue::get(F.getType()));
+  F.replaceAllUsesWith(UndefValue::get(F.getType()));
   F.eraseFromParent();
-
-  return NewF;
+  return true;
 }
 
-static bool runImpl(Module &M) {
+static bool argumentBuffer(Module &M) {
   SmallVector<Function *, 2> Kernels;
-  for (Function &F : M) {
-    if (F.isDeclaration())
-      continue;
-    if (!F.hasFnAttribute("air-from-generic-gpu"))
-      continue;
-    Kernels.push_back(&F);
-  }
+  for (Function &F : M)
+    if (!F.isDeclaration() && F.hasFnAttribute("air-from-generic-gpu"))
+      Kernels.push_back(&F);
 
   bool Changed = false;
   for (Function *F : Kernels)
-    Changed |= (packKernel(M, *F) != F);
+    Changed |= packKernel(M, *F);
   return Changed;
 }
 
 } // namespace
 
-PreservedAnalyses AIRArgumentBufferPass::run(Module &M,
-                                             ModuleAnalysisManager &) {
-  return runImpl(M) ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
-
-bool AIRArgumentBufferLegacy::runOnModule(Module &M) { return runImpl(M); }
-
-char AIRArgumentBufferLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRArgumentBufferLegacy, DEBUG_TYPE,
-                "Pack kernel buffers into a Metal argument buffer", false, false)
-
-ModulePass *llvm::createAIRArgumentBufferLegacyPass() {
-  return new AIRArgumentBufferLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRArgumentBuffer, argumentBuffer, DEBUG_TYPE,
+                       "Pack kernel buffers into a Metal argument buffer")

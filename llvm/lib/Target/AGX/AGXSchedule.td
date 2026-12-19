@@ -70,24 +70,18 @@ def AGXG14Model : AGXModel;
 def AGXG13Model : AGXModel;
 def AGXApple9Model : AGXModel;
 
-// Execution resources of one scheduler of a core.
-let SchedModel = AGXG14Model in {
-def G14ALU : ProcResource<1>;
-def G14SFU : ProcResource<1>;
-def G14Mem : ProcResource<1>;
-}
-let SchedModel = AGXG13Model in {
-def G13ALU : ProcResource<1>;
-def G13SFU : ProcResource<1>;
-def G13Mem : ProcResource<1>;
-}
-let SchedModel = AGXApple9Model in {
-def A9ALU : ProcResource<1>;
-def A9SFU : ProcResource<1>;
-def A9Mem : ProcResource<1>;
-}
-
-multiclass AGXWrites<ProcResource ALU, ProcResource SFU, ProcResource Mem> {
+// The execution resources of one scheduler of a core, <NAME>ALU, SFU and Mem,
+// and the writes on them.
+multiclass AGXWrites<SchedMachineModel Model> {
+  let SchedModel = Model in {
+  def ALU : ProcResource<1>;
+  def SFU : ProcResource<1>;
+  def Mem : ProcResource<1>;
+  }
+  defvar ALU = !cast<ProcResource>(NAME#"ALU");
+  defvar SFU = !cast<ProcResource>(NAME#"SFU");
+  defvar Mem = !cast<ProcResource>(NAME#"Mem");
+  let SchedModel = Model in {
   def : WriteRes<WriteALU, [ALU]> { let Latency = 2; }
   def : WriteRes<WriteALU64, [SFU]> { let Latency = 5; let ReleaseAtCycles = [4]; }
   def : WriteRes<WriteIMul, [SFU]> { let Latency = 3; let ReleaseAtCycles = [2]; }
@@ -110,8 +104,9 @@ multiclass AGXWrites<ProcResource ALU, ProcResource SFU, ProcResource Mem> {
   def : WriteRes<WriteAtomic, [Mem]> { let Latency = 60; }
   def : WriteRes<WriteControl, [ALU]> { let Latency = 2; }
   def : WriteRes<WriteBarrier, [Mem]> { let Latency = 14; }
+  }
 }
 
-let SchedModel = AGXG14Model in defm : AGXWrites<G14ALU, G14SFU, G14Mem>;
-let SchedModel = AGXG13Model in defm : AGXWrites<G13ALU, G13SFU, G13Mem>;
-let SchedModel = AGXApple9Model in defm : AGXWrites<A9ALU, A9SFU, A9Mem>;
+defm G14 : AGXWrites<AGXG14Model>;
+defm G13 : AGXWrites<AGXG13Model>;
+defm A9 : AGXWrites<AGXApple9Model>;

@@ -17,20 +17,12 @@
 #define LLVM_LIB_TARGET_AIR_AIRBARRIERRENAME_H
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
 class AIRBarrierRenamePass : public RequiredPassInfoMixin<AIRBarrierRenamePass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-};
-
-class AIRBarrierRenameLegacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  AIRBarrierRenameLegacy() : ModulePass(ID) {}
-  static char ID;
 };
 
 } // namespace llvm

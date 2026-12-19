@@ -22,16 +22,17 @@
 //===----------------------------------------------------------------------===//
 
 #include "AIRLibWriter.h"
+#include "AIRAddressSpaces.h"
 #include "BitcodeEmitter.h"
 #include "ConstantExprLower.h"
-#include "PointeeTypeMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Support/EndianStream.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/Cloning.h"
-#include <cstring>
 
 using namespace llvm;
 
@@ -40,15 +41,12 @@ namespace metal {
 
 // ── Helpers ──────────────────────────────────────────────────────────────
 
-static void writeU16(raw_ostream &OS, uint16_t V) {
-  OS.write(reinterpret_cast<const char *>(&V), 2);
+template <typename T> static void writeLE(raw_ostream &OS, T V) {
+  support::endian::write(OS, V, endianness::little);
 }
-static void writeU32(raw_ostream &OS, uint32_t V) {
-  OS.write(reinterpret_cast<const char *>(&V), 4);
-}
-static void writeU64(raw_ostream &OS, uint64_t V) {
-  OS.write(reinterpret_cast<const char *>(&V), 8);
-}
+static void writeU16(raw_ostream &OS, uint16_t V) { writeLE(OS, V); }
+static void writeU32(raw_ostream &OS, uint32_t V) { writeLE(OS, V); }
+static void writeU64(raw_ostream &OS, uint64_t V) { writeLE(OS, V); }
 
 static void writeTag(raw_ostream &OS, const char *Name, uint16_t Len) {
   OS.write(Name, 4);
@@ -57,11 +55,14 @@ static void writeTag(raw_ostream &OS, const char *Name, uint16_t Len) {
 
 static void writeENDT(raw_ostream &OS) { OS.write("ENDT", 4); }
 
+static void writeBytes(raw_ostream &OS, ArrayRef<uint8_t> Bytes) {
+  OS.write(reinterpret_cast<const char *>(Bytes.data()), Bytes.size());
+}
+
 // ── Bitcode ──────────────────────────────────────────────────────────────
 
-// generateBitcode is now in BitcodeEmitter.cpp (emitAIRBitcode)
-// It emits typed pointers using the PointeeTypeMap.
-
+// The 0x0B17C0DE wrapper around emitAIRBitcode's bitcode, zero-padded to the
+// next multiple of 16 bytes (a whole 16 when it already is one).
 static std::vector<uint8_t> wrapBitcode(const std::vector<uint8_t> &BC) {
   std::string Buf;
   raw_string_ostream RSO(Buf);
@@ -70,30 +71,22 @@ static std::vector<uint8_t> wrapBitcode(const std::vector<uint8_t> &BC) {
   writeU32(RSO, 20);         // offset to bitcode
   writeU32(RSO, BC.size());  // bitcode size
   writeU32(RSO, 0xFFFFFFFF); // CPU type
-  RSO.write(reinterpret_cast<const char *>(BC.data()), BC.size());
-  size_t SectionSoFar = 20u + BC.size();
-  size_t Pad = (16u - (SectionSoFar % 16u)) % 16u;
-  if (Pad == 0)
-    Pad = 16;
-  for (size_t I = 0; I < Pad; ++I)
-    RSO.write('\0');
-  RSO.flush();
+  writeBytes(RSO, BC);
+  RSO.write_zeros(16 - Buf.size() % 16);
   return std::vector<uint8_t>(Buf.begin(), Buf.end());
 }
 
 // ── Entry header (tags only, no size prefix, no ENDT) ────────────────────
 
 static std::string buildEntryTags(StringRef Name, ArrayRef<uint8_t> Hash,
-                                  uint64_t BitcodeSize, uint64_t Offt0,
-                                  uint64_t Offt1, uint64_t Offt2,
+                                  uint64_t BitcodeSize, uint64_t Intra,
+                                  uint64_t BitcodeOffset,
                                   const AIRLibOptions &Opts) {
   std::string Buf;
   raw_string_ostream OS(Buf);
 
-  // NAME
   writeTag(OS, "NAME", Name.size() + 1);
-  OS << Name;
-  OS.write('\0');
+  OS << Name << '\0';
 
   // TYPE (2 = kernel)
   writeTag(OS, "TYPE", 1);
@@ -101,7 +94,7 @@ static std::string buildEntryTags(StringRef Name, ArrayRef<uint8_t> Hash,
 
   // HASH (SHA256 of wrapped bitcode)
   writeTag(OS, "HASH", 32);
-  OS.write(reinterpret_cast<const char *>(Hash.data()), 32);
+  writeBytes(OS, Hash.take_front(32));
 
   // MDSZ (u64 = bitcode section size)
   writeTag(OS, "MDSZ", 8);
@@ -109,9 +102,9 @@ static std::string buildEntryTags(StringRef Name, ArrayRef<uint8_t> Hash,
 
   // OFFT (3 × u64); OFFT[2] = cumulative blob offset within section 3
   writeTag(OS, "OFFT", 24);
-  writeU64(OS, Offt0);
-  writeU64(OS, Offt1);
-  writeU64(OS, Offt2);
+  writeU64(OS, Intra);
+  writeU64(OS, Intra);
+  writeU64(OS, BitcodeOffset);
 
   // VERS (air_major=2, air_minor=8, metal_major, metal_minor)
   writeTag(OS, "VERS", 8);
@@ -120,30 +113,30 @@ static std::string buildEntryTags(StringRef Name, ArrayRef<uint8_t> Hash,
   writeU16(OS, Opts.AIRMajor);
   writeU16(OS, Opts.AIRMinor);
 
-  OS.flush();
   return Buf;
 }
 
 // ── Kernel collection ────────────────────────────────────────────────────
 
-// Collect kernel names in !air.kernel metadata order.
+// The function an !air.kernel entry names, if any.
+static Function *kernelOf(const MDNode *Node) {
+  return Node->getNumOperands()
+             ? mdconst::dyn_extract_or_null<Function>(Node->getOperand(0))
+             : nullptr;
+}
+
+// The names of the defined functions !air.kernel lists, in module order.
 static SmallVector<std::string, 4> collectKernelNames(Module &M) {
   SmallVector<std::string, 4> KernelNames;
+  NamedMDNode *KMD = M.getNamedMetadata("air.kernel");
+  if (!KMD)
+    return KernelNames;
   for (auto &F : M) {
     if (F.isDeclaration())
       continue;
-    if (auto *KMD = M.getNamedMetadata("air.kernel")) {
-      for (unsigned I = 0; I < KMD->getNumOperands(); I++) {
-        auto *Node = KMD->getOperand(I);
-        if (Node->getNumOperands() > 0) {
-          if (auto *FnMD =
-                  dyn_cast_if_present<ValueAsMetadata>(Node->getOperand(0))) {
-            if (FnMD->getValue() == &F)
-              KernelNames.push_back(F.getName().str());
-          }
-        }
-      }
-    }
+    for (const MDNode *Node : KMD->operands())
+      if (kernelOf(Node) == &F)
+        KernelNames.push_back(F.getName().str());
   }
   return KernelNames;
 }
@@ -161,27 +154,17 @@ static std::unique_ptr<Module> cloneSingleKernel(const Module &M,
 
   ValueToValueMapTy VMap;
   auto Clone = CloneModule(M, VMap, [&](const GlobalValue *GV) {
-    if (auto *F = dyn_cast<Function>(GV))
-      if (F->hasName() && DropNames.count(F->getName()))
-        return false;
-    return true;
+    return !(isa<Function>(GV) && GV->hasName() &&
+             DropNames.count(GV->getName()));
   });
 
   // Strip the dropped kernels from !air.kernel before erasing their functions
   // (the nodes reference those functions via ValueAsMetadata).
   if (auto *KMD = Clone->getNamedMetadata("air.kernel")) {
     SmallVector<MDNode *, 4> Keepers;
-    for (unsigned I = 0; I < KMD->getNumOperands(); I++) {
-      auto *Node = KMD->getOperand(I);
-      bool IsKeep = false;
-      if (Node->getNumOperands() > 0)
-        if (auto *FnMD =
-                dyn_cast_if_present<ValueAsMetadata>(Node->getOperand(0)))
-          if (auto *F = dyn_cast<Function>(FnMD->getValue()))
-            IsKeep = F->getName() == Keep;
-      if (IsKeep)
+    for (MDNode *Node : KMD->operands())
+      if (Function *F = kernelOf(Node); F && F->getName() == Keep)
         Keepers.push_back(Node);
-    }
     KMD->clearOperands();
     for (auto *Node : Keepers)
       KMD->addOperand(Node);
@@ -222,27 +205,29 @@ static std::unique_ptr<Module> cloneSingleKernel(const Module &M,
 // after the last) and the entry list is terminated by two trailing ENDTs in a
 // gap not counted in Sec0Size. This layout is what Apple emits for any kernel
 // count, so the single-kernel case flows through it unchanged.
-bool writeAIRLib(Module &M, PointeeTypeMap &PTM, raw_ostream &OS,
-                   const AIRLibOptions &Opts) {
+void writeAIRLib(Module &M, PointeeTypeMap &PTM, raw_ostream &OS,
+                 const AIRLibOptions &Opts) {
   SmallVector<std::string, 4> KernelNames = collectKernelNames(M);
+  size_t NumKernels = KernelNames.size();
 
-  if (KernelNames.empty()) {
-    auto Bitcode = emitAIRBitcode(M, PTM);
-    OS.write(reinterpret_cast<const char *>(Bitcode.data()), Bitcode.size());
-    return true;
+  if (!NumKernels) {
+    writeBytes(OS, emitAIRBitcode(M, PTM));
+    return;
   }
 
-  // ── Section 3 + per-entry tags ─────────────────────────────────────────
-  // For a single kernel, emit from the module directly with the caller's PTM;
-  // for several, clone each kernel into its own module so the emitter sees a
-  // single-kernel module per blob.
-  bool Single = KernelNames.size() == 1;
-  std::string Sec3;
-  SmallVector<std::string, 4> EntryTags;
-  uint64_t CumOffset = 0;
-  for (size_t I = 0; I < KernelNames.size(); I++) {
+  // ── Sections 0 and 3 ───────────────────────────────────────────────────
+  // Section 0: u32(count) then per entry: u32(blockSize) + tags + (ENDT
+  // separator, all but the last entry). blockSize counts the 4-byte size
+  // field + tags + the 4-byte ENDT.
+  // Section 3: for a single kernel, emitted from the module directly with the
+  // caller's PTM; for several, each kernel is cloned into its own module so
+  // the emitter sees a single-kernel module per blob.
+  std::string Sec0, Sec3;
+  raw_string_ostream S0(Sec0), S3(Sec3);
+  writeU32(S0, NumKernels);
+  for (size_t I = 0; I < NumKernels; I++) {
     std::vector<uint8_t> Bitcode;
-    if (Single) {
+    if (NumKernels == 1) {
       Bitcode = emitAIRBitcode(M, PTM);
     } else {
       auto Clone = cloneSingleKernel(M, KernelNames[I], KernelNames);
@@ -253,68 +238,22 @@ bool writeAIRLib(Module &M, PointeeTypeMap &PTM, raw_ostream &OS,
     auto WrappedBC = wrapBitcode(Bitcode);
     auto Hash = SHA256::hash(ArrayRef<uint8_t>(WrappedBC));
 
-    uint64_t Intra = I == 0 ? 0 : 8;
-    EntryTags.push_back(buildEntryTags(KernelNames[I], Hash, WrappedBC.size(),
-                                       Intra, Intra, CumOffset, Opts));
-    Sec3.append(reinterpret_cast<const char *>(WrappedBC.data()),
-                WrappedBC.size());
-    CumOffset += WrappedBC.size();
-  }
-
-  // ── Build section 0 ────────────────────────────────────────────────────
-  // u32(count) then per entry: u32(blockSize) + tags + (ENDT separator, all
-  // but the last entry). blockSize counts the 4-byte size field + tags + the
-  // 4-byte ENDT.
-  std::string Sec0;
-  {
-    raw_string_ostream S0(Sec0);
-    writeU32(S0, KernelNames.size());
-    S0.flush();
-  }
-  for (size_t I = 0; I < EntryTags.size(); I++) {
-    std::string Entry;
-    raw_string_ostream ES(Entry);
-    uint32_t BlockSize = 4 + EntryTags[I].size() + 4; // size field + tags + ENDT
-    writeU32(ES, BlockSize);
-    ES << EntryTags[I];
-    if (I + 1 < EntryTags.size())
-      writeENDT(ES);
-    ES.flush();
-    Sec0 += Entry;
-  }
-
-  // Two ENDTs terminate section 0; they sit in a gap after the section and are
-  // NOT counted in Sec0Size (Apple writes exactly two, regardless of N).
-  std::string EndtGap;
-  {
-    raw_string_ostream EG(EndtGap);
-    writeENDT(EG);
-    writeENDT(EG);
-    EG.flush();
+    std::string Tags = buildEntryTags(KernelNames[I], Hash, WrappedBC.size(),
+                                      I == 0 ? 0 : 8, Sec3.size(), Opts);
+    writeU32(S0, 4 + Tags.size() + 4);
+    S0 << Tags;
+    if (I + 1 < NumKernels)
+      writeENDT(S0);
+    writeBytes(S3, WrappedBC);
   }
 
   // Section 1 & 2: one (u32(4) + ENDT) pair per kernel.
   std::string Sec12;
-  {
-    raw_string_ostream S12(Sec12);
-    for (size_t I = 0; I < KernelNames.size(); I++) {
-      writeU32(S12, 4);
-      writeENDT(S12);
-    }
-    S12.flush();
+  raw_string_ostream S12(Sec12);
+  for (size_t I = 0; I < NumKernels; I++) {
+    writeU32(S12, 4);
+    writeENDT(S12);
   }
-
-  // ── Compute layout ─────────────────────────────────────────────────────
-  uint64_t HeaderSize = 88;
-  uint64_t Sec0Offset = HeaderSize;
-  uint64_t Sec0Size = Sec0.size();
-  uint64_t Sec1Offset = Sec0Offset + Sec0Size + EndtGap.size();
-  uint64_t Sec1Size = Sec12.size();
-  uint64_t Sec2Offset = Sec1Offset + Sec1Size;
-  uint64_t Sec2Size = Sec12.size();
-  uint64_t Sec3Offset = Sec2Offset + Sec2Size;
-  uint64_t Sec3Size = Sec3.size();
-  uint64_t TotalSize = Sec3Offset + Sec3Size;
 
   // ── Write MTLB header ─────────────────────────────────────────────────
   OS.write("MTLB", 4);
@@ -323,26 +262,32 @@ bool writeAIRLib(Module &M, PointeeTypeMap &PTM, raw_ostream &OS,
                           0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
   Platform[7] = static_cast<uint8_t>(Opts.Platform);
   Platform[8] = Opts.OSMajor & 0xFF;
-  OS.write(reinterpret_cast<const char *>(Platform), 12);
+  writeBytes(OS, Platform);
 
-  writeU64(OS, TotalSize);
+  // Two ENDTs terminate section 0; they sit in a gap after the section and are
+  // NOT counted in its size (Apple writes exactly two, regardless of N).
+  const uint64_t HeaderSize = 88, EndtGapSize = 8;
+  uint64_t Sec0Offset = HeaderSize;
+  uint64_t Sec1Offset = Sec0Offset + Sec0.size() + EndtGapSize;
+  uint64_t Sec2Offset = Sec1Offset + Sec12.size();
+  uint64_t Sec3Offset = Sec2Offset + Sec12.size();
+  writeU64(OS, Sec3Offset + Sec3.size()); // file size
   writeU64(OS, Sec0Offset);
-  writeU64(OS, Sec0Size);
+  writeU64(OS, Sec0.size());
   writeU64(OS, Sec1Offset);
-  writeU64(OS, Sec1Size);
+  writeU64(OS, Sec12.size());
   writeU64(OS, Sec2Offset);
-  writeU64(OS, Sec2Size);
+  writeU64(OS, Sec12.size());
   writeU64(OS, Sec3Offset);
-  writeU64(OS, Sec3Size);
+  writeU64(OS, Sec3.size());
 
   // ── Write body ─────────────────────────────────────────────────────────
   OS << Sec0;
-  OS << EndtGap;
+  writeENDT(OS);
+  writeENDT(OS);
   OS << Sec12; // section 1
   OS << Sec12; // section 2
-  OS.write(Sec3.data(), Sec3.size());
-
-  return true;
+  OS << Sec3;
 }
 
 std::vector<uint8_t> serializeAIRObject(Module &M, PointeeTypeMap &PTM) {
@@ -350,12 +295,54 @@ std::vector<uint8_t> serializeAIRObject(Module &M, PointeeTypeMap &PTM) {
 }
 
 std::vector<uint8_t> serializeAIRLib(Module &M, PointeeTypeMap &PTM,
-                                       const AIRLibOptions &Opts) {
+                                     const AIRLibOptions &Opts) {
   std::string Buf;
   raw_string_ostream RSO(Buf);
   writeAIRLib(M, PTM, RSO, Opts);
-  RSO.flush();
   return std::vector<uint8_t>(Buf.begin(), Buf.end());
+}
+
+// ── Preparation shared by the writer and embedder passes ─────────────────
+
+// Reports the module's total threadgroup memory as a "metal-tg" remark:
+// the globals laid out one after another at their alignments, then the
+// shared-memory block (the global_smem* globals, each at its __off<N>).
+static void emitTGBytesRemark(Module &M) {
+  auto F = find_if(M, [](Function &Fn) { return !Fn.isDeclaration(); });
+  if (F == M.end() || F->empty())
+    return;
+  const DataLayout &DL = M.getDataLayout();
+  uint64_t Total = 0, SmemHigh = 0;
+  Align SmemAlign;
+  for (const GlobalVariable &GV : M.globals()) {
+    if (GV.getAddressSpace() != AS::Threadgroup || GV.isDeclaration())
+      continue;
+    Align A = GV.getAlign().valueOrOne();
+    uint64_t Size = DL.getTypeAllocSize(GV.getValueType());
+    StringRef Name = GV.getName();
+    if (!Name.starts_with("global_smem")) {
+      Total = alignTo(Total, A) + Size;
+      continue;
+    }
+    uint64_t Off = 0;
+    if (size_t P = Name.find("__off"); P != StringRef::npos)
+      Name.substr(P + 5).consumeInteger(10, Off);
+    SmemHigh = std::max(SmemHigh, Off + Size);
+    SmemAlign = std::max(SmemAlign, A);
+  }
+  if (SmemHigh)
+    Total = alignTo(Total, SmemAlign) + SmemHigh;
+  OptimizationRemark R("metal-tg", "TGBytes", DebugLoc(), &F->getEntryBlock());
+  R << "threadgroup memory total "
+    << DiagnosticInfoOptimizationBase::Argument("TGBytes", Total);
+  M.getContext().diagnose(R);
+}
+
+PointeeTypeMap prepareModuleForAIR(Module &M) {
+  lowerConstantExprs(M);
+  PointeeTypeMap PTM = buildPointeeTypeMap(M);
+  emitTGBytesRemark(M);
+  return PTM;
 }
 
 } // namespace metal

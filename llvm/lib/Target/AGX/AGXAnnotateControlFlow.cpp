@@ -198,7 +198,6 @@ bool AGXAnnotateControlFlowImpl::handleLoop(CondBrInst *Term) {
 
   // The structurizer leaves loops with a single latch that branches to the
   // exit when its condition is true.
-  BasicBlock *Header = Term->getSuccessor(1);
   BasicBlock *Pre = L->getLoopPreheader();
   assert(Pre && "loop preheaders are created by prepareLoops");
   IRBuilder<> PreIRB(Pre->getTerminator());
@@ -207,7 +206,6 @@ bool AGXAnnotateControlFlowImpl::handleLoop(CondBrInst *Term) {
   IRBuilder<> IRB(Term);
   Term->setCondition(
       createCall(IRB, Intrinsic::agx_loop, Term->getCondition()));
-  (void)Header;
   Stack.push_back(Term->getSuccessor(0));
   return true;
 }
@@ -227,8 +225,7 @@ bool AGXAnnotateControlFlowImpl::closeControlFlow(BasicBlock *BB) {
   }
 
   Stack.pop_back();
-  BasicBlock::iterator InsertPt = BB->getFirstInsertionPt();
-  IRBuilder<> IRB(BB, InsertPt);
+  IRBuilder<> IRB(BB, BB->getFirstInsertionPt());
   IRB.SetCurrentDebugLocation(DebugLoc());
   createCall(IRB, Intrinsic::agx_end_cf);
   return true;
@@ -424,10 +421,10 @@ bool AGXAnnotateControlFlowImpl::widenBooleanPhis() {
       Value *WV;
       if (auto *C = dyn_cast<ConstantInt>(V))
         WV = ConstantInt::get(I32, C->getZExtValue());
-      else if (isa<UndefValue>(V) || isa<PoisonValue>(V))
+      else if (isa<UndefValue>(V)) // or poison
         WV = UndefValue::get(I32);
-      else if (auto *VP = dyn_cast<PHINode>(V); VP && Wide.count(VP))
-        WV = Wide[VP];
+      else if (PHINode *WP = Wide.lookup(dyn_cast<PHINode>(V)))
+        WV = WP;
       else
         WV = new ZExtInst(V, I32, V->getName() + ".w",
                           From->getTerminator()->getIterator());

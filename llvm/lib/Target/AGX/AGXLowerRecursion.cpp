@@ -121,15 +121,12 @@ bool Machine::prepare(Member &Mb, Function *Original) {
   Function *Clone = CloneFunction(Original, VMap);
   // Frames are plain memory: no lifetimes, and no debug information (the
   // blocks of several functions share one function).
-  SmallVector<Instruction *, 16> Erase;
-  for (Instruction &I : instructions(Clone)) {
+  for (Instruction &I : make_early_inc_range(instructions(Clone))) {
     I.setDebugLoc(DebugLoc());
     I.dropDbgRecords();
     if (isa<DbgInfoIntrinsic>(I) || I.isLifetimeStartOrEnd())
-      Erase.push_back(&I);
+      I.eraseFromParent();
   }
-  for (Instruction *I : Erase)
-    I->eraseFromParent();
 
   BasicBlock &Entry = Clone->getEntryBlock();
   IRBuilder<> B(Entry.getFirstInsertionPt());
@@ -154,9 +151,8 @@ bool Machine::prepare(Member &Mb, Function *Original) {
   for (Instruction &I : instructions(Clone))
     if (isa<ReturnInst, CallBase>(I))
       Sites.push_back(&I);
-  for (Instruction *Site : Sites) {
-    Instruction &I = *Site;
-    if (auto *RI = dyn_cast<ReturnInst>(&I)) {
+  for (Instruction *I : Sites) {
+    if (auto *RI = dyn_cast<ReturnInst>(I)) {
       if (Value *V = RI->getReturnValue()) {
         new StoreInst(V, Result(V->getType()), RI->getIterator());
         RI->setOperand(0, PoisonValue::get(V->getType()));
@@ -164,10 +160,9 @@ bool Machine::prepare(Member &Mb, Function *Original) {
       Mb.Returns.push_back(RI);
       continue;
     }
-    auto *CB = dyn_cast<CallBase>(&I);
-    if (!CB || !Index.contains(CB->getCalledFunction()))
+    if (!Index.contains(cast<CallBase>(I)->getCalledFunction()))
       continue;
-    auto *CI = dyn_cast<CallInst>(CB);
+    auto *CI = dyn_cast<CallInst>(I);
     if (!CI || CI->isMustTailCall())
       return false;
     BasicBlock *After = SplitBlock(CI->getParent(), CI->getNextNode());
@@ -232,12 +227,11 @@ bool Machine::prepare(Member &Mb, Function *Original) {
     Slot->eraseFromParent();
   }
   // A field is at its offset in the frame of the stack pointer at its use.
-  for (auto [AI, Offset] : Mb.Fields) {
+  for (auto [AI, Offset] : Mb.Fields)
     for (Use &U : make_early_inc_range(AI->uses())) {
       IRBuilder<> UB(cast<Instruction>(U.getUser()));
       U.set(field(UB, UB.CreateLoad(i32(), SP), Offset));
     }
-  }
   for (auto [AI, Offset] : Mb.Fields)
     AI->eraseFromParent();
   Mb.Fields.clear();

@@ -20,13 +20,6 @@ public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
 };
 
-class AIRLegalizeUnsupportedIRLegacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  AIRLegalizeUnsupportedIRLegacy() : ModulePass(ID) {}
-  static char ID;
-};
-
 } // namespace llvm
 
 #endif // LLVM_LIB_TARGET_AIR_AIRLEGALIZEUNSUPPORTEDIR_H

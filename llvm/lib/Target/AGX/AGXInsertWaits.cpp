@@ -110,6 +110,20 @@ static bool isPartialWriteBookkeeping(const MachineInstr &MI,
   return false;
 }
 
+/// Whether \p MO is a register operand of \p MI that reads or writes a
+/// register a result may be pending in.
+static bool touchesRegister(const MachineInstr &MI, const MachineOperand &MO,
+                            const TargetRegisterInfo &TRI) {
+  return MO.isReg() && MO.getReg() && MO.getReg() != AGX::R0L &&
+         !isPartialWriteBookkeeping(MI, MO, TRI);
+}
+
+/// Whether every pending result must have arrived before \p MI; \p Carries
+/// says whether the block passes its pending results on to its successors.
+static bool needsAllResults(const MachineInstr &MI, bool Carries) {
+  return isBarrier(MI) || MI.isCall() || (MI.isTerminator() && !Carries);
+}
+
 /// Where the result of each asynchronous instruction of MBB is first needed:
 /// the index of the first later instruction that touches one of its results,
 /// is a barrier or ends the block.
@@ -127,7 +141,7 @@ firstUses(MachineBasicBlock &MBB, const TargetRegisterInfo &TRI,
     unsigned Use = Instrs.size();
     for (unsigned J = I + 1; J < Instrs.size() && Use == Instrs.size(); ++J) {
       const MachineInstr &UI = *Instrs[J];
-      if (isBarrier(UI) || UI.isCall() || (UI.isTerminator() && !Carries)) {
+      if (needsAllResults(UI, Carries)) {
         Use = J;
         break;
       }
@@ -135,8 +149,7 @@ firstUses(MachineBasicBlock &MBB, const TargetRegisterInfo &TRI,
         if (isPartialWriteBookkeeping(MI, D, TRI))
           continue;
         for (const MachineOperand &MO : UI.operands())
-          if (MO.isReg() && MO.getReg() && MO.getReg() != AGX::R0L &&
-              !isPartialWriteBookkeeping(UI, MO, TRI) &&
+          if (touchesRegister(UI, MO, TRI) &&
               TRI.regsOverlap(MO.getReg(), D.getReg()))
             Use = J;
       }
@@ -219,8 +232,7 @@ bool AGXInsertWaits::runOnMachineFunction(MachineFunction &MF) {
     };
     auto Touches = [&](const MachineInstr &MI, unsigned G) {
       for (const MachineOperand &MO : MI.operands()) {
-        if (!MO.isReg() || !MO.getReg() || MO.getReg() == AGX::R0L ||
-            isPartialWriteBookkeeping(MI, MO, TRI))
+        if (!touchesRegister(MI, MO, TRI))
           continue;
         for (MCRegUnit U : TRI.regunits(MO.getReg().asMCReg()))
           if (Groups[G].Pending.test(static_cast<unsigned>(U)))
@@ -228,8 +240,10 @@ bool AGXInsertWaits::runOnMachineFunction(MachineFunction &MF) {
       }
       return false;
     };
-    auto Ends = [&](const MachineInstr &MI) {
-      return isBarrier(MI) || MI.isCall() || (MI.isTerminator() && !Carry);
+    auto WaitAll = [&](MachineBasicBlock::iterator I) {
+      for (unsigned G = 0; G < 2; ++G)
+        if (Groups[G].Count)
+          Wait(I, G);
     };
 
     // The predecessors' pending results, needed at their first touch here.
@@ -248,7 +262,7 @@ bool AGXInsertWaits::runOnMachineFunction(MachineFunction &MF) {
           continue;
         unsigned K = 0;
         for (const MachineInstr &MI : MBB) {
-          if (Ends(MI) || Touches(MI, G))
+          if (needsAllResults(MI, Carry) || Touches(MI, G))
             break;
           ++K;
         }
@@ -261,7 +275,7 @@ bool AGXInsertWaits::runOnMachineFunction(MachineFunction &MF) {
         Clear(MI.getOperand(0).getImm() & 1);
         continue;
       }
-      bool All = Ends(MI);
+      bool All = needsAllResults(MI, Carry);
       for (unsigned G = 0; G < 2; ++G)
         if (Groups[G].Count && (All || Touches(MI, G)))
           Wait(MI.getIterator(), G);
@@ -330,9 +344,7 @@ bool AGXInsertWaits::runOnMachineFunction(MachineFunction &MF) {
         }
         if (!Used) {
           Carry = false;
-          for (unsigned G = 0; G < 2; ++G)
-            if (Groups[G].Count)
-              Wait(MBB.getFirstTerminator(), G);
+          WaitAll(MBB.getFirstTerminator());
           break;
         }
       }
@@ -344,9 +356,7 @@ bool AGXInsertWaits::runOnMachineFunction(MachineFunction &MF) {
       }
       continue;
     }
-    for (unsigned G = 0; G < 2; ++G)
-      if (Groups[G].Count)
-        Wait(MBB.end(), G);
+    WaitAll(MBB.end());
   }
   return Changed;
 }

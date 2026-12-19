@@ -98,10 +98,7 @@ uint64_t extract(const Bits &B, const MesaField &F) {
 
 bool inSet(unsigned Index, uint64_t V) {
   const MesaSet &S = MesaSets[Index];
-  for (unsigned I = 0; I < S.Count; ++I)
-    if (MesaSetValues[S.Start + I] == V)
-      return true;
-  return false;
+  return is_contained(ArrayRef(MesaSetValues).slice(S.Start, S.Count), V);
 }
 
 bool aligned(unsigned Value, unsigned Size) {
@@ -297,14 +294,10 @@ bool AGX::isMesaInstruction(ArrayRef<uint8_t> Bytes, MesaGen Gen,
       return true;
     }
     // Report the first form whose fixed bits match: it has the same opcode.
-    if (!Closest && R != StringRef("fixed bits") &&
-        R != StringRef("generation")) {
+    if (!Closest && R != StringRef("fixed bits")) {
       Closest = Form.Name;
-      ClosestWhy = R;
-    }
-    if (!Closest && R == StringRef("generation")) {
-      Closest = Form.Name;
-      ClosestWhy = "not emitted for this GPU";
+      ClosestWhy =
+          R == StringRef("generation") ? "not emitted for this GPU" : R;
     }
   }
   if (Why) {

@@ -29,32 +29,25 @@ using namespace llvm;
 
 namespace {
 
+// Whether T is double, a vector of double or an array of those.
 static bool hasF64(Type *T) {
-  if (T->isDoubleTy())
-    return true;
-  if (auto *VT = dyn_cast<VectorType>(T))
-    return VT->getElementType()->isDoubleTy();
   if (auto *AT = dyn_cast<ArrayType>(T))
     return hasF64(AT->getElementType());
-  return false;
+  return T->getScalarType()->isDoubleTy();
 }
 
 static Type *demoteTy(Type *T) {
-  LLVMContext &C = T->getContext();
-  if (T->isDoubleTy())
-    return Type::getFloatTy(C);
-  if (auto *VT = dyn_cast<VectorType>(T)) {
-    if (VT->getElementType()->isDoubleTy())
-      return VectorType::get(Type::getFloatTy(C), VT->getElementCount());
+  if (!hasF64(T))
     return T;
-  }
-  if (auto *AT = dyn_cast<ArrayType>(T)) {
-    if (hasF64(AT->getElementType()))
-      return ArrayType::get(demoteTy(AT->getElementType()),
-                            AT->getNumElements());
-    return T;
-  }
-  return T;
+  if (auto *AT = dyn_cast<ArrayType>(T))
+    return ArrayType::get(demoteTy(AT->getElementType()), AT->getNumElements());
+  return T->getWithNewType(Type::getFloatTy(T->getContext()));
+}
+
+static bool instrTouchesF64(const Instruction &I) {
+  return hasF64(I.getType()) || any_of(I.operands(), [](const Value *Op) {
+           return hasF64(Op->getType());
+         });
 }
 
 class F64Demoter {
@@ -70,11 +63,8 @@ public:
       return It->second;
     if (!hasF64(V->getType()))
       return V;
-    if (auto *C = dyn_cast<Constant>(V)) {
-      Value *R = demoteConstant(C);
-      Map[V] = R;
-      return R;
-    }
+    if (auto *C = dyn_cast<Constant>(V))
+      return Map[V] = demoteConstant(C);
     return V;
   }
 
@@ -82,39 +72,31 @@ public:
     Type *DT = demoteTy(C->getType());
     if (DT == C->getType())
       return C;
-    if (auto *CFP = dyn_cast<ConstantFP>(C)) {
-      APFloat V = CFP->getValueAPF();
+    auto ToSingle = [&](APFloat V) {
       bool Lost;
       V.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven, &Lost);
       return ConstantFP::get(DT->getContext(), V);
-    }
+    };
+    if (auto *CFP = dyn_cast<ConstantFP>(C))
+      return ToSingle(CFP->getValueAPF());
     if (isa<UndefValue>(C))
       return UndefValue::get(DT);
     if (isa<PoisonValue>(C))
       return PoisonValue::get(DT);
     if (C->isNullValue())
       return Constant::getNullValue(DT);
-    if (auto *CV = dyn_cast<ConstantVector>(C)) {
-      SmallVector<Constant *, 8> Elts;
-      for (unsigned i = 0, e = CV->getNumOperands(); i != e; ++i)
-        Elts.push_back(demoteConstant(CV->getOperand(i)));
-      return ConstantVector::get(Elts);
-    }
+    SmallVector<Constant *, 8> Elts;
     if (auto *CDV = dyn_cast<ConstantDataVector>(C)) {
-      SmallVector<Constant *, 8> Elts;
-      for (unsigned i = 0, e = CDV->getNumElements(); i != e; ++i) {
-        APFloat V = CDV->getElementAsAPFloat(i);
-        bool Lost;
-        V.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven, &Lost);
-        Elts.push_back(ConstantFP::get(DT->getContext(), V));
-      }
+      for (unsigned I = 0, E = CDV->getNumElements(); I != E; ++I)
+        Elts.push_back(ToSingle(CDV->getElementAsAPFloat(I)));
       return ConstantVector::get(Elts);
     }
-    if (auto *CA = dyn_cast<ConstantArray>(C)) {
-      SmallVector<Constant *, 8> Elts;
-      for (unsigned i = 0, e = CA->getNumOperands(); i != e; ++i)
-        Elts.push_back(demoteConstant(CA->getOperand(i)));
-      return ConstantArray::get(cast<ArrayType>(DT), Elts);
+    if (isa<ConstantVector, ConstantArray>(C)) {
+      for (Value *Op : C->operands())
+        Elts.push_back(demoteConstant(cast<Constant>(Op)));
+      if (auto *AT = dyn_cast<ArrayType>(DT))
+        return ConstantArray::get(AT, Elts);
+      return ConstantVector::get(Elts);
     }
     LLVM_DEBUG(dbgs() << "air-demote-f64: unhandled f64 constant: " << *C
                       << "\n");
@@ -122,46 +104,28 @@ public:
   }
 
   void run() {
-    LLVMContext &Ctx = F.getContext();
-    Type *FloatTy = Type::getFloatTy(Ctx);
-    (void)FloatTy;
-
-    for (Instruction &I : instructions(F)) {
-      if (!instrTouchesF64(&I))
-        continue;
-      processInstruction(&I);
-    }
+    for (Instruction &I : instructions(F))
+      if (instrTouchesF64(I))
+        processInstruction(&I);
 
     for (auto &KV : Map) {
       if (auto *NewPhi = dyn_cast_or_null<PHINode>(KV.second)) {
         auto *OldPhi = cast<PHINode>(KV.first);
-        for (unsigned i = 0, e = OldPhi->getNumIncomingValues(); i != e; ++i) {
-          Value *NV = get(OldPhi->getIncomingValue(i));
-          NewPhi->setIncomingValue(i, NV);
-        }
+        for (unsigned I = 0, E = OldPhi->getNumIncomingValues(); I != E; ++I)
+          NewPhi->setIncomingValue(I, get(OldPhi->getIncomingValue(I)));
       }
     }
 
     for (Instruction *I : reverse(Dead)) {
-      if (!I->use_empty()) {
+      if (!I->use_empty())
         if (Value *R = Map.lookup(I))
           I->replaceAllUsesWith(R);
-      }
       if (I->use_empty())
         I->eraseFromParent();
     }
   }
 
 private:
-  static bool instrTouchesF64(Instruction *I) {
-    if (hasF64(I->getType()))
-      return true;
-    for (Value *Op : I->operands())
-      if (hasF64(Op->getType()))
-        return true;
-    return false;
-  }
-
   void record(Instruction *Old, Value *New) {
     Map[Old] = New;
     Dead.push_back(Old);
@@ -169,92 +133,53 @@ private:
 
   void processInstruction(Instruction *I) {
     IRBuilder<> B(I);
-    LLVMContext &Ctx = I->getContext();
-    Type *FloatTy = Type::getFloatTy(Ctx);
-    (void)FloatTy;
+    auto RecordWithFMF = [&](Value *NV) {
+      if (auto *NI = dyn_cast<Instruction>(NV))
+        NI->copyFastMathFlags(I);
+      record(I, NV);
+    };
 
-    if (auto *FPT = dyn_cast<FPTruncInst>(I)) {
-      Value *Src = get(FPT->getOperand(0));
-      Type *DstTy = demoteTy(FPT->getType());
-      if (Src->getType() == DstTy)
-        record(FPT, Src);
+    switch (I->getOpcode()) {
+    case Instruction::FPTrunc:
+    case Instruction::FPExt:
+    case Instruction::SIToFP:
+    case Instruction::UIToFP:
+    case Instruction::FPToSI:
+    case Instruction::FPToUI:
+    case Instruction::BitCast: {
+      // (CreateCast returns Src itself when it already has the type.)
+      Value *Src = get(I->getOperand(0));
+      if (isa<BitCastInst>(I) && I->getType()->isDoubleTy() &&
+          Src->getType()->isIntegerTy(64))
+        record(I, narrowDoubleBitsToFloat(Src, B));
       else
-        record(FPT, B.CreateFPTrunc(Src, DstTy, FPT->getName()));
+        record(I, B.CreateCast(cast<CastInst>(I)->getOpcode(), Src,
+                               demoteTy(I->getType()), I->getName()));
       return;
     }
-    if (auto *FPE = dyn_cast<FPExtInst>(I)) {
-      Value *Src = get(FPE->getOperand(0));
-      Type *DstTy = demoteTy(FPE->getType());
-      if (Src->getType() == DstTy)
-        record(FPE, Src);
-      else
-        record(FPE, B.CreateFPExt(Src, DstTy, FPE->getName()));
-      return;
-    }
-    if (auto *SI = dyn_cast<SIToFPInst>(I)) {
-      record(SI, B.CreateSIToFP(SI->getOperand(0), demoteTy(SI->getType()),
-                                SI->getName()));
-      return;
-    }
-    if (auto *UI = dyn_cast<UIToFPInst>(I)) {
-      record(UI, B.CreateUIToFP(UI->getOperand(0), demoteTy(UI->getType()),
-                                UI->getName()));
-      return;
-    }
-    if (auto *FTI = dyn_cast<FPToSIInst>(I)) {
-      record(FTI, B.CreateFPToSI(get(FTI->getOperand(0)), FTI->getType(),
-                                 FTI->getName()));
-      return;
-    }
-    if (auto *FTU = dyn_cast<FPToUIInst>(I)) {
-      record(FTU, B.CreateFPToUI(get(FTU->getOperand(0)), FTU->getType(),
-                                 FTU->getName()));
-      return;
-    }
-    if (auto *BC = dyn_cast<BitCastInst>(I)) {
-      Value *Src = get(BC->getOperand(0));
-      Type *DstTy = demoteTy(BC->getType());
-      if (Src->getType() == DstTy)
-        record(BC, Src);
-      else if (BC->getType()->isDoubleTy() && Src->getType()->isIntegerTy(64))
-        record(BC, narrowDoubleBitsToFloat(Src, B));
-      else
-        record(BC, B.CreateBitCast(Src, DstTy, BC->getName()));
-      return;
+    default:
+      break;
     }
 
     if (auto *BO = dyn_cast<BinaryOperator>(I)) {
-      Value *L = get(BO->getOperand(0));
-      Value *R = get(BO->getOperand(1));
-      Value *NV = B.CreateBinOp(BO->getOpcode(), L, R, BO->getName());
-      if (auto *NI = dyn_cast<Instruction>(NV))
-        NI->copyFastMathFlags(BO);
-      record(BO, NV);
+      RecordWithFMF(B.CreateBinOp(BO->getOpcode(), get(BO->getOperand(0)),
+                                  get(BO->getOperand(1)), BO->getName()));
       return;
     }
     if (auto *UO = dyn_cast<UnaryOperator>(I)) {
-      Value *Op = get(UO->getOperand(0));
-      Value *NV = B.CreateUnOp(UO->getOpcode(), Op, UO->getName());
-      if (auto *NI = dyn_cast<Instruction>(NV))
-        NI->copyFastMathFlags(UO);
-      record(UO, NV);
+      RecordWithFMF(
+          B.CreateUnOp(UO->getOpcode(), get(UO->getOperand(0)), UO->getName()));
       return;
     }
-
     if (auto *FC = dyn_cast<FCmpInst>(I)) {
-      Value *L = get(FC->getOperand(0));
-      Value *R = get(FC->getOperand(1));
-      Value *NV = B.CreateFCmp(FC->getPredicate(), L, R, FC->getName());
-      if (auto *NI = dyn_cast<Instruction>(NV))
-        NI->copyFastMathFlags(FC);
-      record(FC, NV);
+      RecordWithFMF(B.CreateFCmp(FC->getPredicate(), get(FC->getOperand(0)),
+                                 get(FC->getOperand(1)), FC->getName()));
       return;
     }
 
     if (auto *Sel = dyn_cast<SelectInst>(I)) {
-      Value *T = get(Sel->getTrueValue());
-      Value *Fa = get(Sel->getFalseValue());
-      record(Sel, B.CreateSelect(Sel->getCondition(), T, Fa, Sel->getName()));
+      record(Sel, B.CreateSelect(Sel->getCondition(), get(Sel->getTrueValue()),
+                                 get(Sel->getFalseValue()), Sel->getName()));
       return;
     }
 
@@ -375,57 +300,13 @@ private:
   void processCall(CallInst *CB, IRBuilder<> &B) {
     Function *Callee = CB->getCalledFunction();
     bool RetF64 = hasF64(CB->getType());
-    bool ArgF64 = false;
-    for (Value *A : CB->args())
-      if (hasF64(A->getType()))
-        ArgF64 = true;
 
     if (Callee && Callee->isIntrinsic()) {
-      Intrinsic::ID ID = Callee->getIntrinsicID();
       SmallVector<Value *, 4> Args;
-      SmallVector<Type *, 2> OverloadTys;
       for (Value *A : CB->args())
         Args.push_back(get(A));
-      Type *NewTy = demoteTy(CB->getType());
-      OverloadTys.push_back(NewTy);
-
-      Module *M = F.getParent();
-      Function *NewFn = nullptr;
-      switch (ID) {
-      case Intrinsic::sqrt:
-      case Intrinsic::sin:
-      case Intrinsic::cos:
-      case Intrinsic::exp:
-      case Intrinsic::exp2:
-      case Intrinsic::log:
-      case Intrinsic::log2:
-      case Intrinsic::log10:
-      case Intrinsic::fabs:
-      case Intrinsic::floor:
-      case Intrinsic::ceil:
-      case Intrinsic::trunc:
-      case Intrinsic::rint:
-      case Intrinsic::nearbyint:
-      case Intrinsic::round:
-      case Intrinsic::roundeven:
-      case Intrinsic::canonicalize:
-      case Intrinsic::pow:
-      case Intrinsic::powi:
-      case Intrinsic::fma:
-      case Intrinsic::fmuladd:
-      case Intrinsic::copysign:
-      case Intrinsic::minnum:
-      case Intrinsic::maxnum:
-      case Intrinsic::minimum:
-      case Intrinsic::maximum: {
-        NewFn = Intrinsic::getOrInsertDeclaration(M, ID, {NewTy});
-        break;
-      }
-      default: {
-        NewFn = Intrinsic::getOrInsertDeclaration(M, ID, OverloadTys);
-        break;
-      }
-      }
+      Function *NewFn = Intrinsic::getOrInsertDeclaration(
+          F.getParent(), Callee->getIntrinsicID(), {demoteTy(CB->getType())});
       CallInst *NC = B.CreateCall(NewFn, Args);
       NC->setName(CB->getName());
       NC->copyFastMathFlags(CB);
@@ -438,7 +319,8 @@ private:
       return;
     }
 
-    if (ArgF64 || RetF64)
+    if (RetF64 ||
+        any_of(CB->args(), [](Value *A) { return hasF64(A->getType()); }))
       LLVM_DEBUG(dbgs() << "air-demote-f64: f64 user call: " << *CB << "\n");
   }
 };
@@ -446,61 +328,22 @@ private:
 static bool demoteF64(Module &M) {
   bool Changed = false;
   for (Function &F : M) {
-    if (F.isDeclaration())
-      continue;
-    bool Any = false;
-    for (Instruction &I : instructions(F)) {
-      if (hasF64(I.getType())) {
-        Any = true;
-        break;
-      }
-      for (Value *Op : I.operands())
-        if (hasF64(Op->getType())) {
-          Any = true;
-          break;
-        }
-      if (Any)
-        break;
-    }
-    if (!Any)
+    if (!any_of(instructions(F), instrTouchesF64))
       continue;
     F64Demoter(F).run();
     Changed = true;
   }
 
-  SmallVector<Function *, 8> DeadDecls;
-  for (Function &Fn : M) {
-    if (Fn.isDeclaration() && Fn.isIntrinsic() && Fn.use_empty()) {
-      if (hasF64(Fn.getReturnType()))
-        DeadDecls.push_back(&Fn);
-      else {
-        for (Type *PT : Fn.getFunctionType()->params())
-          if (hasF64(PT)) {
-            DeadDecls.push_back(&Fn);
-            break;
-          }
-      }
-    }
-  }
-  for (Function *Fn : DeadDecls)
-    Fn->eraseFromParent();
+  for (Function &Fn : make_early_inc_range(M))
+    if (Fn.isDeclaration() && Fn.isIntrinsic() && Fn.use_empty() &&
+        (hasF64(Fn.getReturnType()) ||
+         any_of(Fn.getFunctionType()->params(), hasF64)))
+      Fn.eraseFromParent();
 
   return Changed;
 }
 
 } // namespace
 
-PreservedAnalyses AIRDemoteF64Pass::run(Module &M, ModuleAnalysisManager &AM) {
-  return demoteF64(M) ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
-
-bool AIRDemoteF64Legacy::runOnModule(Module &M) { return demoteF64(M); }
-
-char AIRDemoteF64Legacy::ID = 0;
-
-INITIALIZE_PASS(AIRDemoteF64Legacy, DEBUG_TYPE, "AIR Demote f64 to f32", false,
-                false)
-
-ModulePass *llvm::createAIRDemoteF64LegacyPass() {
-  return new AIRDemoteF64Legacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRDemoteF64, demoteF64, DEBUG_TYPE,
+                       "AIR Demote f64 to f32")

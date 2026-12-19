@@ -33,6 +33,7 @@ add_llvm_target(AGXCodeGen
   AGXUniformConstants.cpp
   AGXLowerRecursion.cpp
   AGXFoldOperands.cpp
+  AGXIRUtils.cpp
   AGXInvariantHalves.cpp
   AGXPairedHalfBitops.cpp
   AGXAdvancePointers.cpp

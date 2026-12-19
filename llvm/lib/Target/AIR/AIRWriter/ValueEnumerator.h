@@ -12,6 +12,7 @@
 #include "PointeeTypeMap.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include <optional>
 #include <vector>
@@ -41,6 +42,16 @@ template <> struct DenseMapInfo<metal::TypeEntry> {
 };
 
 namespace metal {
+
+/// The pointer a load, store or getelementptr goes through and the type it
+/// states for what is there ({null, null} for another instruction).
+inline std::pair<const Value *, Type *> accessedPointer(const Instruction &I) {
+  if (auto *GEP = dyn_cast<GetElementPtrInst>(&I))
+    return {GEP->getPointerOperand(), GEP->getSourceElementType()};
+  if (const Value *Ptr = getLoadStorePointerOperand(&I))
+    return {Ptr, getLoadStoreType(&I)};
+  return {nullptr, nullptr};
+}
 
 class ValueEnumerator {
 public:
@@ -103,6 +114,8 @@ public:
   void addModuleConstant(const llvm::Constant *C);
 
 private:
+  // F's function type as written: its typed variant's placeholder, if any.
+  llvm::Type *writtenFunctionType(const llvm::Function *F) const;
   unsigned addType(llvm::Type *T);
   unsigned addFunctionType(llvm::FunctionType *FT, const llvm::Function *F);
   llvm::SmallVector<unsigned, 8> paramIndices(llvm::FunctionType *FT,

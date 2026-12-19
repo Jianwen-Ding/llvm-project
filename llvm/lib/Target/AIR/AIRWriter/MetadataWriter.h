@@ -18,10 +18,7 @@
 #include <vector>
 
 namespace llvm {
-class Module;
-class MDNode;
-class MDString;
-class ValueAsMetadata;
+class BitstreamWriter;
 namespace metal {
 
 // Metadata ID assignment: strings first, then values, then nodes.
@@ -67,6 +64,21 @@ std::optional<unsigned> airMetadataKind(StringRef Name);
 /// Drops the attachments of kinds the file does not have (the hints for other
 /// consumers of AIR, such as agx.atomic.ordering, which Metal does not read).
 void dropMetadataOutsideAIRKinds(Module &M);
+
+// The writers of the module's blocks (TypeTableWriter.cpp, ConstantsWriter.cpp,
+// MetadataWriter.cpp, FunctionWriter.cpp).
+void emitTypeBlock(BitstreamWriter &W, ValueEnumerator &E);
+void emitConstantsBlock(
+    BitstreamWriter &W, ValueEnumerator &E,
+    ArrayRef<const Constant *> Constants, unsigned CodeSize,
+    const DenseMap<const Constant *, unsigned> *PoisonPtrTypeIdx = nullptr);
+void emitMetadataKindBlock(BitstreamWriter &W);
+void emitMetadataBlock(BitstreamWriter &W, Module &M, ValueEnumerator &E,
+                       MetadataEnumerator &MD);
+void emitOperandBundleTagsBlock(BitstreamWriter &W);
+void emitSinglethreadBlock(BitstreamWriter &W);
+void emitFunctionBlock(BitstreamWriter &W, const Function &F,
+                       ValueEnumerator &E, const MetadataEnumerator &MD);
 
 } // namespace metal
 } // namespace llvm

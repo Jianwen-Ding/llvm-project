@@ -16,6 +16,14 @@ class Value;
 
 namespace AGX {
 
+/// Rounding directions, numbered like FLT_ROUNDS and llvm.get.rounding.
+enum RoundingCode : unsigned {
+  RoundTowardZero = 0,
+  RoundNearestEven = 1,
+  RoundUp = 2,
+  RoundDown = 3,
+};
+
 /// True if I computes with double precision values (beyond moving them).
 bool isDoubleArithmetic(const Instruction &I);
 

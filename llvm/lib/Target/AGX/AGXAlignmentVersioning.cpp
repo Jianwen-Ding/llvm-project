@@ -28,6 +28,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
+#include "AGXIRUtils.h"
 #include <map>
 #include "Utils/AGXBaseInfo.h"
 #include "llvm/ADT/MapVector.h"
@@ -39,7 +40,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/PatternMatch.h"
-#include "llvm/IR/IntrinsicsAGX.h"
+
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
@@ -96,11 +97,9 @@ static cl::opt<bool> VersionMaskBytes(
 /// bytes for a select, L15-E593).
 static bool maskBytes(const Instruction &I) {
   return !I.use_empty() && all_of(I.users(), [](const User *U) {
-    if (isa<ICmpInst>(U))
-      return true;
-    auto *C = dyn_cast<CastInst>(U);
-    return C && (isa<SExtInst>(C) || isa<ZExtInst>(C)) && !C->use_empty() &&
-           all_of(C->users(), [](const User *V) { return isa<ICmpInst>(V); });
+    return isa<ICmpInst>(U) ||
+           (isa<SExtInst, ZExtInst>(U) && !U->use_empty() &&
+            all_of(U->users(), IsaPred<ICmpInst>));
   });
 }
 
@@ -109,9 +108,8 @@ static bool maskBytes(const Instruction &I) {
 /// conversion or a compare reads (q8_matvec, a byte mask's select lost).
 static bool integerBytes(const Instruction &I) {
   return !I.use_empty() && all_of(I.users(), [](const User *U) {
-    auto *C = dyn_cast<CastInst>(U);
-    return C && (isa<SExtInst>(C) || isa<ZExtInst>(C)) && !C->use_empty() &&
-           all_of(C->users(), [](const User *V) {
+    return isa<SExtInst, ZExtInst>(U) && !U->use_empty() &&
+           all_of(U->users(), [](const User *V) {
              auto *B = dyn_cast<BinaryOperator>(V);
              return B && B->getType()->isIntegerTy() &&
                     (B->getOpcode() == Instruction::Mul ||
@@ -229,18 +227,8 @@ static std::pair<Value *, const SCEV *> baseAndOffset(Value *Ptr,
   return {V, SE.getAddExpr(IntOff, Off)};
 }
 
-/// The device accesses of L whose alignment a 4-byte aligned kernel argument
+/// The device accesses of BB whose alignment a 4-byte aligned kernel argument
 /// base would raise, and those bases.
-static void findRaisesIn(BasicBlock &BB, ScalarEvolution &SE,
-                         SmallVectorImpl<Raise> &Raises,
-                         SetVector<Value *> &Bases);
-
-static void findRaises(Loop &L, ScalarEvolution &SE,
-                       SmallVectorImpl<Raise> &Raises,
-                       SetVector<Value *> &Bases) {
-  findRaisesIn(*L.getHeader(), SE, Raises, Bases);
-}
-
 static void findRaisesIn(BasicBlock &BB, ScalarEvolution &SE,
                          SmallVectorImpl<Raise> &Raises,
                          SetVector<Value *> &Bases) {
@@ -251,23 +239,10 @@ static void findRaisesIn(BasicBlock &BB, ScalarEvolution &SE,
     return S && S->getPointerAddressSpace() == AGX::DEVICE_ADDRESS;
   });
   for (Instruction &I : BB) {
-    Value *Ptr;
-    Align Old;
-    if (auto *LI = dyn_cast<LoadInst>(&I)) {
-      if (!LI->isSimple())
-        continue;
-      Ptr = LI->getPointerOperand();
-      Old = LI->getAlign();
-    } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
-      if (!SI->isSimple())
-        continue;
-      Ptr = SI->getPointerOperand();
-      Old = SI->getAlign();
-    } else {
+    if (!isa<LoadInst, StoreInst>(I) || I.isVolatile() || I.isAtomic())
       continue;
-    }
-    if (Old >= Align(4) ||
-        Ptr->getType()->getPointerAddressSpace() != AGX::DEVICE_ADDRESS)
+    Align Old = getLoadStoreAlignment(&I);
+    if (Old >= Align(4) || getLoadStoreAddressSpace(&I) != AGX::DEVICE_ADDRESS)
       continue;
     // Not of bytes: a 4-byte load leaves each in a 16-bit half, which a
     // sign extension copied out first (dot_i8: 29 -> 33 GPRs, tput +6%).
@@ -278,15 +253,16 @@ static void findRaisesIn(BasicBlock &BB, ScalarEvolution &SE,
     // byte format from 16-bit halves (int8 quantization, masks: L15-E547);
     // and bytes that only go, extended, into integer products and sums (an
     // int8 dot product's, a load each: L15-E560).
-    if (getLoadStoreType(&I)->getScalarSizeInBits() < 16 &&
-        !(VersionByteVectors && getLoadStoreType(&I)->isVectorTy()) &&
-        !(VersionByteStores && isa<StoreInst>(I)) &&
-        !(VersionByteLoads && isa<LoadInst>(I) && integerBytes(I)) &&
-        !(VersionMaskBytes && isa<LoadInst>(I) && maskBytes(I)) &&
-        !(VersionConvertedBytes && Stores && isa<LoadInst>(I) &&
-          convertedBytes(I)))
+    Type *Ty = getLoadStoreType(&I);
+    bool IsLoad = isa<LoadInst>(I);
+    if (Ty->getScalarSizeInBits() < 16 &&
+        !(VersionByteVectors && Ty->isVectorTy()) &&
+        !(VersionByteStores && !IsLoad) &&
+        !(VersionByteLoads && IsLoad && integerBytes(I)) &&
+        !(VersionMaskBytes && IsLoad && maskBytes(I)) &&
+        !(VersionConvertedBytes && Stores && IsLoad && convertedBytes(I)))
       continue;
-    auto [Base, Off] = baseAndOffset(Ptr, SE);
+    auto [Base, Off] = baseAndOffset(getLoadStorePointerOperand(&I), SE);
     if (!Base)
       continue;
     Align New(uint64_t(1) << std::min(SE.getMinTrailingZeros(Off), 2u));
@@ -297,18 +273,52 @@ static void findRaisesIn(BasicBlock &BB, ScalarEvolution &SE,
   }
 }
 
+/// The accesses of Raises, a vector access as its elements if asked.
+static unsigned countAccesses(ArrayRef<Raise> Raises, bool VectorElements) {
+  unsigned N = 0;
+  for (const Raise &R : Raises) {
+    auto *VT = dyn_cast<FixedVectorType>(getLoadStoreType(R.I));
+    N += VT && VectorElements ? VT->getNumElements() : 1;
+  }
+  return N;
+}
+
+/// Whether every base of Bases is 4-byte aligned.
+static Value *createAligned4(IRBuilder<> &B, const SetVector<Value *> &Bases) {
+  Value *Cond = nullptr;
+  for (Value *Base : Bases) {
+    Value *Int = Base->getType()->isPointerTy()
+                     ? B.CreatePtrToInt(Base, B.getInt64Ty())
+                     : Base;
+    Value *Ok = B.CreateICmpEQ(B.CreateAnd(Int, 3), B.getInt64(0),
+                               Base->getName() + ".al4");
+    Cond = Cond ? B.CreateAnd(Cond, Ok) : Ok;
+  }
+  return Cond;
+}
+
+/// The copies (VMap's) of Raises' accesses at the raised alignments.
+static void raiseCopies(ArrayRef<Raise> Raises, ValueToValueMapTy &VMap) {
+  for (const Raise &R : Raises)
+    setLoadStoreAlignment(VMap[R.I], R.New);
+}
+
+/// Makes the branch B is at, from a versioning check's block to a loop's
+/// preheader, a choice: the copy's preheader CopyPH where Cond holds.
+static void branchToCopyIf(IRBuilder<> &B, Value *Cond, BasicBlock *CopyPH) {
+  Instruction *Old = &*B.GetInsertPoint();
+  B.CreateCondBr(Cond, CopyPH, Old->getSuccessor(0));
+  Old->eraseFromParent();
+}
+
 static bool versionLoop(Loop &L, Function &F, LoopInfo &LI, DominatorTree &DT,
                         ScalarEvolution &SE) {
   SmallVector<Raise, 16> Raises;
   SetVector<Value *> Bases;
-  findRaises(L, SE, Raises, Bases);
+  findRaisesIn(*L.getHeader(), SE, Raises, Bases);
   // A vector access counts as its elements: below 4 bytes each element is
   // an access of its own (MLIR's vector<4xf16> at align 2: L15-E478).
-  unsigned Accesses = 0;
-  for (const Raise &R : Raises) {
-    auto *VT = dyn_cast<FixedVectorType>(getLoadStoreType(R.I));
-    Accesses += VT && CountVectorElements ? VT->getNumElements() : 1;
-  }
+  unsigned Accesses = countAccesses(Raises, CountVectorElements);
   LLVM_DEBUG(dbgs() << "agx-align-versioning: " << F.getName() << " "
                     << L.getHeader()->getName() << " " << Accesses
                     << " raises\n");
@@ -321,48 +331,16 @@ static bool versionLoop(Loop &L, Function &F, LoopInfo &LI, DominatorTree &DT,
 
   // Values of the loop used after it go through its exit block's phis.
   formLCSSA(L, DT, &LI, &SE);
-  BasicBlock *Exiting = L.getExitingBlock();
-  BasicBlock *Exit = L.getExitBlock();
-
-  // Check -> PH -> loop: the check branches to PH or to the clone's
-  // preheader.
+  // Check -> PH -> loop: the check branches to PH or to the copy's preheader.
   BasicBlock *Check = L.getLoopPreheader();
-  BasicBlock *PH = SplitBlock(Check, Check->getTerminator(), &DT, &LI,
-                              nullptr, Check->getName() + ".unaligned");
   ValueToValueMapTy VMap;
   SmallVector<BasicBlock *, 4> NewBlocks;
-  cloneLoopWithPreheader(PH, Check, &L, VMap, ".aligned", &LI, &DT, NewBlocks);
-  remapInstructionsInBlocks(NewBlocks, VMap);
-  auto *NewPH = cast<BasicBlock>(VMap[PH]);
-  auto *NewExiting = cast<BasicBlock>(VMap[Exiting]);
-  for (PHINode &P : Exit->phis()) {
-    Value *V = P.getIncomingValueForBlock(Exiting);
-    Value *NV = VMap.lookup(V);
-    P.addIncoming(NV ? NV : V, NewExiting);
-  }
-
+  Loop *Copy = AGX::cloneLoopForVersioning(
+      &L, Check->getName() + ".unaligned", ".aligned", VMap, NewBlocks, LI, DT);
   IRBuilder<> B(Check->getTerminator());
-  Value *Cond = nullptr;
-  for (Value *Base : Bases) {
-    Value *Int = Base->getType()->isPointerTy()
-                     ? B.CreatePtrToInt(Base, B.getInt64Ty())
-                     : Base;
-    Value *Low = B.CreateAnd(Int, 3);
-    Value *Ok = B.CreateICmpEQ(Low, B.getInt64(0), Base->getName() + ".al4");
-    Cond = Cond ? B.CreateAnd(Cond, Ok) : Ok;
-  }
-  Instruction *Old = Check->getTerminator();
-  B.CreateCondBr(Cond, NewPH, PH);
-  Old->eraseFromParent();
+  branchToCopyIf(B, createAligned4(B, Bases), Copy->getLoopPreheader());
   DT.recalculate(F);
-
-  for (const Raise &R : Raises) {
-    auto *I = cast<Instruction>(VMap[R.I]);
-    if (auto *LdI = dyn_cast<LoadInst>(I))
-      LdI->setAlignment(R.New);
-    else
-      cast<StoreInst>(I)->setAlignment(R.New);
-  }
+  raiseCopies(Raises, VMap);
   SE.forgetLoop(&L);
   return true;
 }
@@ -417,22 +395,12 @@ static bool versionGuards(Loop &L, Function &F, LoopInfo &LI,
   if (Guards.size() < GuardVersioningMin)
     return false;
   formLCSSA(L, DT, &LI, &SE);
-  Exiting = L.getExitingBlock();
-  Exit = L.getExitBlock();
   BasicBlock *Check = L.getLoopPreheader();
-  BasicBlock *PH = SplitBlock(Check, Check->getTerminator(), &DT, &LI, nullptr,
-                              Check->getName() + ".guarded");
   ValueToValueMapTy VMap;
   SmallVector<BasicBlock *, 16> NewBlocks;
-  cloneLoopWithPreheader(PH, Check, &L, VMap, ".inside", &LI, &DT, NewBlocks);
-  remapInstructionsInBlocks(NewBlocks, VMap);
-  auto *NewPH = cast<BasicBlock>(VMap[PH]);
-  auto *NewExiting = cast<BasicBlock>(VMap[Exiting]);
-  for (PHINode &P : Exit->phis()) {
-    Value *V = P.getIncomingValueForBlock(Exiting);
-    Value *NV = VMap.lookup(V);
-    P.addIncoming(NV ? NV : V, NewExiting);
-  }
+  Loop *Copy = AGX::cloneLoopForVersioning(
+      &L, Check->getName() + ".guarded", ".inside", VMap, NewBlocks, LI, DT);
+  BasicBlock *NewPH = Copy->getLoopPreheader();
   IRBuilder<> B(Check->getTerminator());
   Value *All = nullptr;
   for (const Guard &G : Guards) {
@@ -444,14 +412,8 @@ static bool versionGuards(Loop &L, Function &F, LoopInfo &LI,
   // The same for the whole SIMD-group: the copy only where every active
   // thread may run it, so that no SIMD-group runs both loops (one with a
   // thread at the border runs the original alone).
-  auto *GuardBallot = cast<CallInst>(
-      B.CreateIntrinsic(Intrinsic::agx_simd_ballot, {}, {All}));
-  All = B.CreateICmpEQ(
-      GuardBallot,
-      B.CreateIntrinsic(Intrinsic::agx_simd_ballot, {}, {B.getTrue()}));
-  Instruction *Old = Check->getTerminator();
-  B.CreateCondBr(All, NewPH, PH);
-  Old->eraseFromParent();
+  CallInst *GuardBallot;
+  branchToCopyIf(B, AGX::createSimdGroupAll(B, All, &GuardBallot), NewPH);
   Ballots[cast<BasicBlock>(VMap[L.getHeader()])] = GuardBallot;
   // The copy enters every guarded block.
   for (const Guard &G : Guards) {
@@ -541,20 +503,21 @@ static bool versionTapBases(Loop &L, Function &F, LoopInfo &LI,
     Value *K;
     int64_t C; // bytes past k_j + p
   };
-  auto Accesses = [](Instruction *Ptr, uint64_t &Elt, const DataLayout &DL) {
+  // U's element size if it is a simple load or store at Ptr, else 0.
+  const DataLayout &DL = F.getDataLayout();
+  auto ElementOf = [&DL](User *U, Value *Ptr) -> uint64_t {
+    auto *I = cast<Instruction>(U);
+    if (!isa<LoadInst, StoreInst>(I) || I->isVolatile() || I->isAtomic() ||
+        getLoadStorePointerOperand(I) != Ptr)
+      return 0;
+    Type *Ty = getLoadStoreType(I)->getScalarType();
+    return DL.getTypeStoreSize(Ty).getFixedValue();
+  };
+  auto Accesses = [&](Instruction *Ptr, uint64_t &Elt) {
     Elt = 0;
     for (User *U : Ptr->users()) {
-      Type *Ty;
-      if (auto *Ld = dyn_cast<LoadInst>(U);
-          Ld && Ld->isSimple() && Ld->getPointerOperand() == Ptr)
-        Ty = Ld->getType();
-      else if (auto *St = dyn_cast<StoreInst>(U);
-               St && St->isSimple() && St->getPointerOperand() == Ptr)
-        Ty = St->getValueOperand()->getType();
-      else
-        return false;
-      uint64_t E = DL.getTypeStoreSize(Ty->getScalarType()).getFixedValue();
-      if (Elt && E != Elt)
+      uint64_t E = ElementOf(U, Ptr);
+      if (!E || (Elt && E != Elt))
         return false;
       Elt = E;
     }
@@ -562,7 +525,6 @@ static bool versionTapBases(Loop &L, Function &F, LoopInfo &LI,
   };
   // the access points of each stepped p
   MapVector<Value *, SmallVector<Tap, 8>> Groups;
-  const DataLayout &DL = F.getDataLayout();
   uint64_t Elt = 0;
   for (BasicBlock *BB : L.blocks())
     for (Instruction &I : *BB) {
@@ -593,13 +555,13 @@ static bool versionTapBases(Loop &L, Function &F, LoopInfo &LI,
       SmallVector<Tap, 4> Points;
       bool OK = true;
       for (User *U : P->users()) {
-        if (isa<LoadInst>(U) || isa<StoreInst>(U))
+        if (isa<LoadInst, StoreInst>(U))
           continue;
         auto *G = dyn_cast<GetElementPtrInst>(U);
         APInt Off(64, 0);
         uint64_t E;
         if (!G || G->getPointerOperand() != P ||
-            !G->accumulateConstantOffset(DL, Off) || !Accesses(G, E, DL) ||
+            !G->accumulateConstantOffset(DL, Off) || !Accesses(G, E) ||
             (Elt && E != Elt)) {
           OK = false;
           break;
@@ -607,30 +569,15 @@ static bool versionTapBases(Loop &L, Function &F, LoopInfo &LI,
         Elt = E;
         Points.push_back({G, K, Off.getSExtValue()});
       }
-      bool Direct = any_of(P->users(), [](User *U) {
-        return isa<LoadInst>(U) || isa<StoreInst>(U);
-      });
       if (!OK)
         continue;
-      if (Direct) {
+      if (any_of(P->users(), IsaPred<LoadInst, StoreInst>)) {
         // (the inttoptr's own accesses, its GEPs aside)
         for (User *U : P->users()) {
-          Type *Ty = nullptr;
-          if (auto *Ld = dyn_cast<LoadInst>(U))
-            Ty = Ld->isSimple() && Ld->getPointerOperand() == P ? Ld->getType()
-                                                                 : nullptr;
-          else if (auto *St = dyn_cast<StoreInst>(U))
-            Ty = St->isSimple() && St->getPointerOperand() == P
-                     ? St->getValueOperand()->getType()
-                     : nullptr;
-          else
+          if (!isa<LoadInst, StoreInst>(U))
             continue;
-          if (!Ty) {
-            OK = false;
-            break;
-          }
-          uint64_t T = DL.getTypeStoreSize(Ty->getScalarType()).getFixedValue();
-          if (Elt && T != Elt) {
+          uint64_t T = ElementOf(U, P);
+          if (!T || (Elt && T != Elt)) {
             OK = false;
             break;
           }
@@ -640,8 +587,7 @@ static bool versionTapBases(Loop &L, Function &F, LoopInfo &LI,
           continue;
         Points.push_back({P, K, 0});
       }
-      auto &G = Groups[V];
-      G.append(Points.begin(), Points.end());
+      Groups[V].append(Points.begin(), Points.end());
     }
   if (Elt != 1 && Elt != 2 && Elt != 4 && Elt != 8)
     return false;
@@ -703,31 +649,14 @@ static bool versionTapBases(Loop &L, Function &F, LoopInfo &LI,
     NewHeader = L.getHeader();
   } else {
     formLCSSA(L, DT, &LI, &SE);
-    Exiting = L.getExitingBlock();
-    Exit = L.getExitBlock();
     BasicBlock *Check = L.getLoopPreheader();
-    BasicBlock *PH = SplitBlock(Check, Check->getTerminator(), &DT, &LI,
-                                nullptr, Check->getName() + ".taps");
     SmallVector<BasicBlock *, 16> NewBlocks;
-    cloneLoopWithPreheader(PH, Check, &L, VMap, ".onebase", &LI, &DT,
-                           NewBlocks);
-    remapInstructionsInBlocks(NewBlocks, VMap);
-    auto *NewPH = cast<BasicBlock>(VMap[PH]);
-    auto *NewExiting = cast<BasicBlock>(VMap[Exiting]);
-    for (PHINode &Phi : Exit->phis()) {
-      Value *V = Phi.getIncomingValueForBlock(Exiting);
-      Value *NV = VMap.lookup(V);
-      Phi.addIncoming(NV ? NV : V, NewExiting);
-    }
+    Loop *Copy = AGX::cloneLoopForVersioning(
+        &L, Check->getName() + ".taps", ".onebase", VMap, NewBlocks, LI, DT);
     IRBuilder<> B(Check->getTerminator());
-    Value *All = Checks(B);
-    All = B.CreateICmpEQ(
-        B.CreateIntrinsic(Intrinsic::agx_simd_ballot, {}, {All}),
-        B.CreateIntrinsic(Intrinsic::agx_simd_ballot, {}, {B.getTrue()}));
-    Instruction *Old = Check->getTerminator();
-    B.CreateCondBr(All, NewPH, PH);
-    Old->eraseFromParent();
-    NewHeader = cast<BasicBlock>(VMap[L.getHeader()]);
+    branchToCopyIf(B, AGX::createSimdGroupAll(B, Checks(B)),
+                   Copy->getLoopPreheader());
+    NewHeader = Copy->getHeader();
   }
   // the copy's accesses from one base, inttoptr(k_0 + p) where p is
   Value *NewStep = VMap.lookup(Step);
@@ -780,44 +709,24 @@ static bool versionBody(Function &F, ScalarEvolution &SE) {
       !isa<ReturnInst>(F.getEntryBlock().getTerminator()))
     return false;
   BasicBlock *BB = &F.getEntryBlock();
-  if (any_of(*BB, [](Instruction &I) { return isa<AllocaInst>(I); }))
+  if (any_of(*BB, IsaPred<AllocaInst>))
     return false;
   SmallVector<Raise, 16> Raises;
   SetVector<Value *> Bases;
   findRaisesIn(*BB, SE, Raises, Bases);
-  unsigned Elements = 0;
-  for (const Raise &R : Raises) {
-    auto *VT = dyn_cast<FixedVectorType>(getLoadStoreType(R.I));
-    Elements += VT ? VT->getNumElements() : 1;
-  }
-  if (Elements < StraightLineVersioningMin ||
+  if (countAccesses(Raises, /*VectorElements=*/true) <
+          StraightLineVersioningMin ||
       any_of(Bases, [](Value *B) { return !isa<Argument>(B); }))
     return false;
-  LLVMContext &Ctx = F.getContext();
   ValueToValueMapTy VMap;
   BasicBlock *Al = CloneBasicBlock(BB, VMap, ".aligned", &F);
   for (Instruction &I : *Al)
     RemapInstruction(&I, VMap,
                      RF_NoModuleLevelChanges | RF_IgnoreMissingLocals);
-  for (const Raise &R : Raises) {
-    auto *I = cast<Instruction>(VMap[R.I]);
-    if (auto *LdI = dyn_cast<LoadInst>(I))
-      LdI->setAlignment(R.New);
-    else
-      cast<StoreInst>(I)->setAlignment(R.New);
-  }
-  BasicBlock *Check = BasicBlock::Create(Ctx, "align.check", &F, BB);
+  raiseCopies(Raises, VMap);
+  BasicBlock *Check = BasicBlock::Create(F.getContext(), "align.check", &F, BB);
   IRBuilder<> B(Check);
-  Value *Cond = nullptr;
-  for (Value *Base : Bases) {
-    Value *Int = Base->getType()->isPointerTy()
-                     ? B.CreatePtrToInt(Base, B.getInt64Ty())
-                     : Base;
-    Value *Ok = B.CreateICmpEQ(B.CreateAnd(Int, 3), B.getInt64(0),
-                               Base->getName() + ".al4");
-    Cond = Cond ? B.CreateAnd(Cond, Ok) : Ok;
-  }
-  B.CreateCondBr(Cond, Al, BB);
+  B.CreateCondBr(createAligned4(B, Bases), Al, BB);
   return true;
 }
 
@@ -832,10 +741,9 @@ bool AGXAlignmentVersioning::runOnFunction(Function &F) {
   // Innermost single-block loops in simplified form with one exit.
   SmallVector<Loop *, 4> Loops;
   bool Changed = false;
-  for (Loop *L : LI.getLoopsInPreorder()) {
-    if (!L->isInnermost() || L->getNumBlocks() != 1 ||
-        !L->getLoopPreheader() || !L->getLoopLatch() || !L->getExitBlock() ||
-        !L->getExitingBlock())
+  for (Loop *L : AGX::innermostLoops(LI)) {
+    if (L->getNumBlocks() != 1 || !L->getLoopPreheader() ||
+        !L->getLoopLatch() || !L->getExitBlock() || !L->getExitingBlock())
       continue;
     // (an exit block shared with the path around the loop gets one of its
     // own, for the copies' values to meet in)
@@ -852,23 +760,15 @@ bool AGXAlignmentVersioning::runOnFunction(Function &F) {
         !findStringMetadataForLoop(L, "llvm.loop.agx.alias.fallback"))
       Changed |= versionLoop(*L, F, LI, DT, SE);
   DenseMap<BasicBlock *, CallInst *> Ballots;
-  if (GuardVersioningMin) {
-    SmallVector<Loop *, 4> Inner;
-    for (Loop *L : LI.getLoopsInPreorder())
-      if (L->isInnermost() && L->getNumBlocks() > 1)
-        Inner.push_back(L);
-    for (Loop *L : Inner)
-      Changed |= versionGuards(*L, F, LI, DT, SE, Ballots);
-  }
-  if (TapBasesMin) {
-    SmallVector<Loop *, 4> Inner;
+  if (GuardVersioningMin)
+    for (Loop *L : AGX::innermostLoops(LI))
+      if (L->getNumBlocks() > 1)
+        Changed |= versionGuards(*L, F, LI, DT, SE, Ballots);
+  if (TapBasesMin)
     // (single blocks: versionGuards' copies, not the loops they guard)
-    for (Loop *L : LI.getLoopsInPreorder())
-      if (L->isInnermost() && L->getNumBlocks() == 1)
-        Inner.push_back(L);
-    for (Loop *L : Inner)
-      Changed |= versionTapBases(*L, F, LI, DT, SE,
-                                 Ballots.lookup(L->getHeader()));
-  }
+    for (Loop *L : AGX::innermostLoops(LI))
+      if (L->getNumBlocks() == 1)
+        Changed |= versionTapBases(*L, F, LI, DT, SE,
+                                   Ballots.lookup(L->getHeader()));
   return Changed;
 }

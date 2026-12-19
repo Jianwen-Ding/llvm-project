@@ -20,7 +20,6 @@ MCStreamer *llvm::createAIRLibStreamer(MCContext &Context,
                                          std::unique_ptr<MCAsmBackend> &&MAB,
                                          std::unique_ptr<MCObjectWriter> &&OW,
                                          std::unique_ptr<MCCodeEmitter> &&CE) {
-  auto *S = new MCAIRLibStreamer(Context, std::move(MAB), std::move(OW),
-                                   std::move(CE));
-  return S;
+  return new MCAIRLibStreamer(Context, std::move(MAB), std::move(OW),
+                              std::move(CE));
 }

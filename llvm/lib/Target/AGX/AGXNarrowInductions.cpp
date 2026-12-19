@@ -124,6 +124,49 @@ static bool fitsSigned32(ScalarEvolution &SE, Value *V) {
   return SE.getUnsignedRange(SE.getSCEV(V)).getUnsignedMax().ult(1u << 31);
 }
 
+/// The header phis of L of Bits-bit integers (or, with OrPointers, pointers),
+/// collected for rewrites that erase them.
+static SmallVector<PHINode *, 4> headerPhis(const Loop &L, unsigned Bits,
+                                            bool OrPointers = false) {
+  SmallVector<PHINode *, 4> Phis;
+  for (PHINode &Phi : L.getHeader()->phis())
+    if (Phi.getType()->isIntegerTy(Bits) ||
+        (OrPointers && Phi.getType()->isPointerTy()))
+      Phis.push_back(&Phi);
+  return Phis;
+}
+
+/// Deletes the trivially dead instructions of L (what a rewrite left, whose
+/// uses the one-use tests of the next ones would count).
+static void deleteDeadInstructions(const Loop &L, ScalarEvolution &SE) {
+  SmallVector<WeakTrackingVH, 8> Dead;
+  for (BasicBlock *BB : L.blocks())
+    for (Instruction &I : *BB)
+      if (isInstructionTriviallyDead(&I))
+        Dead.push_back(&I);
+  for (WeakTrackingVH &V : Dead)
+    if (auto *I = dyn_cast_or_null<Instruction>(V)) {
+      SE.forgetValue(I);
+      RecursivelyDeleteTriviallyDeadInstructions(I);
+    }
+}
+
+/// Whether G is a GEP of bytes by one index.
+static bool isByteGEP(const GetElementPtrInst *G) {
+  return G->getNumIndices() == 1 && G->getSourceElementType()->isIntegerTy(8);
+}
+
+/// The type U loads or stores through Ptr, or null.
+static Type *accessedType(User *U, Value *Ptr) {
+  return getLoadStorePointerOperand(U) == Ptr ? getLoadStoreType(U) : nullptr;
+}
+
+/// Whether every user of G is a load or a store through it.
+static bool onlyAccessedThrough(Value *G) {
+  return all_of(G->users(),
+                [&](User *U) { return getLoadStorePointerOperand(U) == G; });
+}
+
 static bool narrow(PHINode &Phi, Loop &L, ScalarEvolution &SE) {
   BasicBlock *Preheader = L.getLoopPreheader(), *Latch = L.getLoopLatch();
   if (!Preheader || !Latch || Phi.getNumIncomingValues() != 2)
@@ -192,13 +235,10 @@ static bool narrow(PHINode &Phi, Loop &L, ScalarEvolution &SE) {
   NarrowPhi->addIncoming(NarrowInc, Latch);
 
   B.SetInsertPoint(Phi.getParent(), Phi.getParent()->getFirstInsertionPt());
-  Value *WidePhi =
-      Unsigned ? B.CreateZExt(NarrowPhi, Phi.getType(), Phi.getName())
-               : B.CreateSExt(NarrowPhi, Phi.getType(), Phi.getName());
+  Instruction::CastOps Ext = Unsigned ? Instruction::ZExt : Instruction::SExt;
+  Value *WidePhi = B.CreateCast(Ext, NarrowPhi, Phi.getType(), Phi.getName());
   B.SetInsertPoint(Inc);
-  Value *WideInc =
-      Unsigned ? B.CreateZExt(NarrowInc, Inc->getType(), Inc->getName())
-               : B.CreateSExt(NarrowInc, Inc->getType(), Inc->getName());
+  Value *WideInc = B.CreateCast(Ext, NarrowInc, Inc->getType(), Inc->getName());
   // The zero extension of the increment replaces it after it is computed.
   cast<Instruction>(WideInc)->moveAfter(cast<Instruction>(NarrowInc));
   Inc->replaceAllUsesWith(WideInc);
@@ -499,7 +539,6 @@ static cl::opt<bool> AGXSplitOffsetInductions(
 /// (Before loop strength reduction it redoes the shared offset, L15-E163.)
 static bool splitOffsets(PHINode &O, Loop &L, ScalarEvolution &SE,
                          DominatorTree &DT) {
-  using namespace PatternMatch;
   BasicBlock *Pre = L.getLoopPreheader(), *Latch = L.getLoopLatch();
   if (!Pre || !Latch || O.getNumIncomingValues() != 2)
     return false;
@@ -517,8 +556,7 @@ static bool splitOffsets(PHINode &O, Loop &L, ScalarEvolution &SE,
     auto *A = dyn_cast<Instruction>(U);
     Value *Base = nullptr;
     if (auto *G = dyn_cast_or_null<GetElementPtrInst>(A)) {
-      if (G->getNumIndices() == 1 && G->getOperand(1) == &O &&
-          G->getSourceElementType()->isIntegerTy(8))
+      if (isByteGEP(G) && G->getOperand(1) == &O)
         Base = G->getPointerOperand();
     } else if (A) {
       match(A, m_c_Add(m_Specific(&O), m_Value(Base)));
@@ -575,7 +613,6 @@ static cl::opt<bool> AGXElementIndices(
 /// s / u, the accesses take base + zext(j) * u as their index, and the
 /// compares are of j with k / u.
 static bool elementIndex(PHINode &P, Loop &L) {
-  using namespace PatternMatch;
   BasicBlock *Pre = L.getLoopPreheader(), *Latch = L.getLoopLatch();
   if (!Pre || !Latch || P.getNumIncomingValues() != 2 ||
       !P.getType()->isIntegerTy(32))
@@ -612,16 +649,11 @@ static bool elementIndex(PHINode &P, Loop &L) {
       return true;
     }
     auto *G = dyn_cast<GetElementPtrInst>(U);
-    if (!Extended || OfInc || !G || G->getNumIndices() != 1 ||
-        !G->getSourceElementType()->isIntegerTy(8) || !L.isLoopInvariant(G->getPointerOperand()))
+    if (!Extended || OfInc || !G || !isByteGEP(G) ||
+        !L.isLoopInvariant(G->getPointerOperand()))
       return false;
     for (User *A : G->users()) {
-      Type *T = nullptr;
-      if (auto *Ld = dyn_cast<LoadInst>(A))
-        T = Ld->getType();
-      else if (auto *St = dyn_cast<StoreInst>(A))
-        T = St->getPointerOperand() == G ? St->getValueOperand()->getType()
-                                         : nullptr;
+      Type *T = accessedType(A, G);
       unsigned E = T ? T->getScalarSizeInBits() / 8 : 0;
       if (!T || (E != 2 && E != 4) || T->getScalarSizeInBits() % 8 ||
           (Unit && Unit != E))
@@ -729,7 +761,6 @@ static cl::opt<bool> AGXRuntimeCounterStarts(
              "constant"));
 
 static bool pointerFromCounter(PHINode &P, Loop &L, ScalarEvolution &SE) {
-  using namespace PatternMatch;
   BasicBlock *Pre = L.getLoopPreheader(), *Latch = L.getLoopLatch();
   if (!Pre || !Latch || P.getNumIncomingValues() != 2)
     return false;
@@ -747,8 +778,7 @@ static bool pointerFromCounter(PHINode &P, Loop &L, ScalarEvolution &SE) {
       return false;
   } else {
     auto *G = dyn_cast<GetElementPtrInst>(Inc);
-    if (!G || G->getPointerOperand() != &P || G->getNumIndices() != 1 ||
-        !G->getSourceElementType()->isIntegerTy(8) ||
+    if (!G || G->getPointerOperand() != &P || !isByteGEP(G) ||
         !match(G->getOperand(1), m_APInt(Sp)))
       return false;
   }
@@ -758,12 +788,7 @@ static bool pointerFromCounter(PHINode &P, Loop &L, ScalarEvolution &SE) {
   // elements, or 64-bit ones (two words each: the index register counts
   // the words, L15-E680)
   auto Access = [&](User *U, Value *Ptr) {
-    Type *T = nullptr;
-    if (auto *Ld = dyn_cast<LoadInst>(U))
-      T = Ld->getType();
-    else if (auto *St = dyn_cast<StoreInst>(U))
-      T = St->getPointerOperand() == Ptr ? St->getValueOperand()->getType()
-                                         : nullptr;
+    Type *T = accessedType(U, Ptr);
     return T &&
            (T->getScalarSizeInBits() == 32 ||
             (AGXDoubleWordCounters && T->getScalarSizeInBits() == 64)) &&
@@ -794,8 +819,7 @@ static bool pointerFromCounter(PHINode &P, Loop &L, ScalarEvolution &SE) {
       }
       auto *G = dyn_cast<GetElementPtrInst>(V);
       const APInt *C;
-      if (!G || G->getPointerOperand() != I2P || G->getNumIndices() != 1 ||
-          !G->getSourceElementType()->isIntegerTy(8) ||
+      if (!G || G->getPointerOperand() != I2P || !isByteGEP(G) ||
           !match(G->getOperand(1), m_APInt(C)) || G->use_empty() ||
           !all_of(G->users(), [&](User *W) { return Access(W, G); }))
         return false;
@@ -978,8 +1002,19 @@ static cl::opt<bool> AGXMergeDownCountersByStep(
     cl::desc("Also a down-counter by a constant d > 1 from a constant d "
              "divides"));
 
+/// The latch's exit test Cmp of the counter C's increment Cn as the compare
+/// Pred of In with End; the counter goes.
+static void retargetExitTest(PHINode &C, BinaryOperator *Cn, ICmpInst *Cmp,
+                             ICmpInst::Predicate Pred, Value *In, Value *End) {
+  IRBuilder<> B(Cmp->user_back()); // the latch's branch
+  Cmp->replaceAllUsesWith(B.CreateICmp(Pred, In, End));
+  Cmp->eraseFromParent();
+  Cn->replaceAllUsesWith(PoisonValue::get(Cn->getType()));
+  Cn->eraseFromParent();
+  C.eraseFromParent();
+}
+
 static bool mergeDownCounter(PHINode &C, Loop &L, ScalarEvolution &SE) {
-  using namespace PatternMatch;
   BasicBlock *Pre = L.getLoopPreheader(), *Latch = L.getLoopLatch();
   if (!Pre || !Latch || !C.getType()->isIntegerTy(32) ||
       C.getNumIncomingValues() != 2)
@@ -1044,13 +1079,7 @@ static bool mergeDownCounter(PHINode &C, Loop &L, ScalarEvolution &SE) {
         Trips ? ConstantInt::get(C.getType(), *Trips * *S)
               : PB.CreateMul(C.getIncomingValueForBlock(Pre),
                              ConstantInt::get(C.getType(), *S)));
-    IRBuilder<> B(Latch->getTerminator());
-    Value *NewCmp = B.CreateICmp(Cmp->getPredicate(), In, End);
-    Cmp->replaceAllUsesWith(NewCmp);
-    Cmp->eraseFromParent();
-    Cn->replaceAllUsesWith(PoisonValue::get(Cn->getType()));
-    Cn->eraseFromParent();
-    C.eraseFromParent();
+    retargetExitTest(C, Cn, Cmp, Cmp->getPredicate(), In, End);
     return true;
   }
   return false;
@@ -1210,6 +1239,15 @@ static std::optional<APInt> upperBoundStructural(const SCEV *S,
   return R;
 }
 
+/// The smaller of upperBound's bound on X and scalar evolution's unsigned
+/// range's.
+static APInt unsignedBound(const SCEV *X, ScalarEvolution &SE,
+                           const Function &F) {
+  APInt R = SE.getUnsignedRangeMax(X).zext(128);
+  std::optional<APInt> B = upperBound(X, SE, F);
+  return B && B->ult(R) ? *B : R;
+}
+
 std::optional<APInt> AGX::scevUpperBound(const SCEV *S, ScalarEvolution &SE,
                                          const Function &F) {
   return upperBound(S, SE, F);
@@ -1258,7 +1296,6 @@ static cl::opt<bool> AGXMergeCongruentCounters(
 /// first's, moved before it where needed, with the flags both have
 /// (L15-E431).
 static bool mergeCongruentCounters(Function &F) {
-  using namespace PatternMatch;
   bool Changed = false;
   for (BasicBlock &BB : F) {
     SmallVector<PHINode *, 4> Phis;
@@ -1328,7 +1365,6 @@ static cl::opt<bool> AGXNarrowOffsetCompares(
 static bool narrowOffsetCompares(Function &F, ScalarEvolution &SE) {
   if (!AGXNarrowOffsetCompares)
     return false;
-  using namespace PatternMatch;
   bool Changed = false;
   for (Instruction &I : make_early_inc_range(instructions(F))) {
     auto *Cmp = dyn_cast<ICmpInst>(&I);
@@ -1380,12 +1416,6 @@ static bool rebaseCompares(Loop &L, ScalarEvolution &SE, const Function &F) {
   BasicBlock *Pre = L.getLoopPreheader();
   if (!AGXRebaseCompares || !Pre || !L.isInnermost())
     return false;
-  using namespace PatternMatch;
-  auto Bound = [&](const SCEV *X) -> std::optional<APInt> {
-    APInt R = SE.getUnsignedRangeMax(X).zext(128);
-    std::optional<APInt> B = upperBound(X, SE, F);
-    return B && B->ult(R) ? *B : R;
-  };
   Type *I32 = Type::getInt32Ty(F.getContext());
   // a 32-bit value V stands for (an i32, the zero extension of one, a
   // constant below 2^32)
@@ -1430,10 +1460,10 @@ static bool rebaseCompares(Loop &L, ScalarEvolution &SE, const Function &F) {
         if (!SE.isLoopInvariant(Diff, &L) || isa<SCEVCouldNotCompute>(Diff) ||
             Diff->isZero())
           continue;
-        std::optional<APInt> BA = Bound(SA), BB = Bound(SE.getSCEV(B)),
-                             BD = Bound(Diff);
-        if (!BA || !BB || !BD || !(*BA + *BD).ult(Top) ||
-            !(*BB + *BD).ult(Top))
+        APInt BA = unsignedBound(SA, SE, F),
+              BB = unsignedBound(SE.getSCEV(B), SE, F),
+              BD = unsignedBound(Diff, SE, F);
+        if (!(BA + BD).ult(Top) || !(BB + BD).ult(Top))
           continue;
         Found = &P;
         D = Diff;
@@ -1481,7 +1511,6 @@ static cl::opt<bool> AGXExitValueFromIncrement(
              "step there"));
 
 static bool mergeLaggingCounters(Loop &L, DominatorTree &DT) {
-  using namespace PatternMatch;
   BasicBlock *Pre = L.getLoopPreheader(), *Latch = L.getLoopLatch();
   if (!Pre || !Latch)
     return false;
@@ -1572,7 +1601,6 @@ static cl::opt<bool> AGXMergeUpCountersVariableStep(
 /// fit (L15-E417).
 static bool mergeUpCounter(PHINode &C, Loop &L, ScalarEvolution &SE,
                            const Function &F) {
-  using namespace PatternMatch;
   BasicBlock *Pre = L.getLoopPreheader(), *Latch = L.getLoopLatch();
   if (!Pre || !Latch || !C.getType()->isIntegerTy(32) ||
       C.getNumIncomingValues() != 2 ||
@@ -1628,19 +1656,15 @@ static bool mergeUpCounter(PHINode &C, Loop &L, ScalarEvolution &SE,
     ICmpInst::Predicate Pred = Cmp->getPredicate();
     bool RoundUp = false;
     if (!Cmp->isEquality()) {
-      // (upperBound's or scalar evolution's range, the smaller)
       auto Bound = [&](Value *V) {
-        const SCEV *X = SE.getSCEV(V);
-        APInt R = SE.getUnsignedRangeMax(X).zext(128);
-        std::optional<APInt> B = upperBound(X, SE, F);
-        return B && B->ult(R) ? *B : R;
+        return unsignedBound(SE.getSCEV(V), SE, F);
       };
-      std::optional<APInt> BI = Bound(I0), BN = Bound(N);
+      APInt BI = Bound(I0), BN = Bound(N);
       APInt BS = S ? S->zext(128) : Bound(SV);
       APInt Top = APInt(128, 1).shl(32);
-      if (!BN || !(*BN + BS).ult(Top))
+      if (!(BN + BS).ult(Top))
         continue;
-      if (!BI || !(*BI + *BN + BS).ult(Top)) {
+      if (!(BI + BN + BS).ult(Top)) {
         // i0 + n may wrap: exit where c' first reaches n, at
         // t = s * ceil(max(n, 1) / s), i' != i0 + t (exact mod 2^32).
         if (!S || !S->isPowerOf2())
@@ -1663,13 +1687,7 @@ static bool mergeUpCounter(PHINode &C, Loop &L, ScalarEvolution &SE,
           ConstantInt::get(N->getType(), -*S));
     }
     Value *End = PB.CreateAdd(I0, Trip);
-    IRBuilder<> B(Latch->getTerminator());
-    Value *NewCmp = B.CreateICmp(Pred, In, End);
-    Cmp->replaceAllUsesWith(NewCmp);
-    Cmp->eraseFromParent();
-    Cn->replaceAllUsesWith(PoisonValue::get(Cn->getType()));
-    Cn->eraseFromParent();
-    C.eraseFromParent();
+    retargetExitTest(C, Cn, Cmp, Pred, In, End);
     SE.forgetLoop(&L);
     return true;
   }
@@ -1695,7 +1713,6 @@ static cl::opt<unsigned> AGXHoistAddressOffsets(
 /// half of a float4). A new base is a register pair live through the loop:
 /// at most AGXHoistAddressOffsets of them per loop.
 static bool hoistAddressOffsets(Loop &L) {
-  using namespace PatternMatch;
   BasicBlock *Pre = L.getLoopPreheader();
   if (!Pre || !AGXHoistAddressOffsets)
     return false;
@@ -1709,9 +1726,8 @@ static bool hoistAddressOffsets(Loop &L) {
     for (Instruction &I : *BB) {
       auto *G = dyn_cast<GetElementPtrInst>(&I);
       const APInt *C;
-      if (!G || G->getNumIndices() != 1 ||
-          !G->getSourceElementType()->isIntegerTy(8) ||
-          !match(G->getOperand(1), m_APInt(C)) || C->isZero() ||
+      if (!G || !isByteGEP(G) || !match(G->getOperand(1), m_APInt(C)) ||
+          C->isZero() ||
           G->getAddressSpace() != AGX::DEVICE_ADDRESS)
         continue;
       auto *I2P = dyn_cast<IntToPtrInst>(G->getPointerOperand());
@@ -1727,14 +1743,7 @@ static bool hoistAddressOffsets(Loop &L) {
       if (!L.isLoopInvariant(B) || L.isLoopInvariant(X) ||
           isa<Constant>(B))
         continue;
-      // only accesses through it
-      if (!all_of(G->users(), [&](User *U) {
-            if (auto *Ld = dyn_cast<LoadInst>(U))
-              return Ld->getPointerOperand() == G;
-            if (auto *St = dyn_cast<StoreInst>(U))
-              return St->getPointerOperand() == G;
-            return false;
-          }))
+      if (!onlyAccessedThrough(G))
         continue;
       Uses.push_back({G, B, X, C->getSExtValue()});
     }
@@ -1771,7 +1780,6 @@ static cl::opt<unsigned> AGXSplitInvariantIndices(
              "to this many new bases"));
 
 static bool splitInvariantIndices(Loop &L) {
-  using namespace PatternMatch;
   BasicBlock *Pre = L.getLoopPreheader();
   if (!Pre || !AGXSplitInvariantIndices)
     return false;
@@ -1819,13 +1827,7 @@ static bool splitInvariantIndices(Loop &L) {
           !match(Y, m_ZExtOrSExt(m_Value())) ||
           !cast<CastInst>(Y)->getSrcTy()->isIntegerTy(32))
         continue;
-      if (!all_of(G->users(), [&](User *U) {
-            if (auto *Ld = dyn_cast<LoadInst>(U))
-              return Ld->getPointerOperand() == G;
-            if (auto *St = dyn_cast<StoreInst>(U))
-              return St->getPointerOperand() == G;
-            return false;
-          }))
+      if (!onlyAccessedThrough(G))
         continue;
       Sites.push_back({G, G->getPointerOperand(), X, Y, unsigned(Sh)});
     }
@@ -1894,7 +1896,6 @@ static bool shareLoopIndexBases(Function &F, LoopInfo &LI,
     Value *N = Z->getOperand(0), *X = N;
     int64_t C = 0;
     const APInt *CA;
-    using namespace PatternMatch;
     if (match(N, m_Add(m_Value(X), m_APInt(CA))) ||
         match(N, m_DisjointOr(m_Value(X), m_APInt(CA)))) {
       C = CA->getSExtValue();
@@ -2002,43 +2003,20 @@ bool AGXNarrowInductions::runOnFunction(Function &F) {
     }
   }
   for (Loop *L : LI.getLoopsInPreorder()) {
-    SmallVector<PHINode *, 4> Phis;
-    for (PHINode &Phi : L->getHeader()->phis())
-      if (Phi.getType()->isIntegerTy(64))
-        Phis.push_back(&Phi);
     bool Narrowed = false;
-    for (PHINode *Phi : Phis)
+    for (PHINode *Phi : headerPhis(*L, 64))
       Narrowed |= narrow(*Phi, *L, SE);
     // The extensions of a narrowed value that its old 64-bit uses left
     // (dead, but uses that the one-use tests below would count).
-    if (Narrowed && AGXDeadAfterNarrowing) {
-      SmallVector<WeakTrackingVH, 8> Dead;
-      for (BasicBlock *BB : L->blocks())
-        for (Instruction &I : *BB)
-          if (isInstructionTriviallyDead(&I))
-            Dead.push_back(&I);
-      for (WeakTrackingVH &V : Dead)
-        if (auto *I = dyn_cast_or_null<Instruction>(V)) {
-          SE.forgetValue(I);
-          RecursivelyDeleteTriviallyDeadInstructions(I);
-        }
-    }
+    if (Narrowed && AGXDeadAfterNarrowing)
+      deleteDeadInstructions(*L, SE);
     Changed |= Narrowed;
-    if (AGXElementIndices && L->isInnermost()) {
-      SmallVector<PHINode *, 4> Narrow;
-      for (PHINode &Phi : L->getHeader()->phis())
-        if (Phi.getType()->isIntegerTy(32))
-          Narrow.push_back(&Phi);
-      for (PHINode *Phi : Narrow)
+    if (AGXElementIndices && L->isInnermost())
+      for (PHINode *Phi : headerPhis(*L, 32))
         Changed |= elementIndex(*Phi, *L);
-    }
     if (AGXPointersFromCounters && L->isInnermost()) {
-      SmallVector<PHINode *, 4> Ptrs;
-      for (PHINode &Phi : L->getHeader()->phis())
-        if (Phi.getType()->isPointerTy() || Phi.getType()->isIntegerTy(64))
-          Ptrs.push_back(&Phi);
       bool Rewritten = false;
-      for (PHINode *Phi : Ptrs)
+      for (PHINode *Phi : headerPhis(*L, 64, /*OrPointers=*/true))
         Rewritten |= pointerFromCounter(*Phi, *L, SE);
       if (Rewritten) {
         // counters whose exit test moved to a relative one (j, j + t)
@@ -2052,41 +2030,23 @@ bool AGXNarrowInductions::runOnFunction(Function &F) {
       }
       Changed |= Rewritten;
     }
-    if (AGXMergeDownCounters && L->isInnermost()) {
-      SmallVector<PHINode *, 4> Counters;
-      for (PHINode &Phi : L->getHeader()->phis())
-        if (Phi.getType()->isIntegerTy(32))
-          Counters.push_back(&Phi);
-      for (PHINode *Phi : Counters)
-        if (mergeDownCounter(*Phi, *L, SE)) {
-          Changed = true;
-          break;
-        }
-    }
-    if (AGXMergeUpCounters && L->isInnermost()) {
-      SmallVector<PHINode *, 4> Counters;
-      for (PHINode &Phi : L->getHeader()->phis())
-        if (Phi.getType()->isIntegerTy(32))
-          Counters.push_back(&Phi);
-      for (PHINode *Phi : Counters)
-        if (mergeUpCounter(*Phi, *L, SE, F)) {
-          Changed = true;
-          break;
-        }
-    }
+    // (the first counter of each kind that merges)
+    if (AGXMergeDownCounters && L->isInnermost())
+      Changed |= any_of(headerPhis(*L, 32), [&](PHINode *Phi) {
+        return mergeDownCounter(*Phi, *L, SE);
+      });
+    if (AGXMergeUpCounters && L->isInnermost())
+      Changed |= any_of(headerPhis(*L, 32), [&](PHINode *Phi) {
+        return mergeUpCounter(*Phi, *L, SE, F);
+      });
     if (AGXMergeLaggingCounters)
       while (mergeLaggingCounters(*L, DT)) {
         SE.forgetLoop(L);
         Changed = true;
       }
-    if (AGXSplitOffsetInductions && L->isInnermost()) {
-      SmallVector<PHINode *, 4> Wide;
-      for (PHINode &Phi : L->getHeader()->phis())
-        if (Phi.getType()->isIntegerTy(64))
-          Wide.push_back(&Phi);
-      for (PHINode *Phi : Wide)
+    if (AGXSplitOffsetInductions && L->isInnermost())
+      for (PHINode *Phi : headerPhis(*L, 64))
         Changed |= splitOffsets(*Phi, *L, SE, DT);
-    }
   }
   Changed |= shareLoopIndexBases(F, LI, SE);
   for (Loop *L : LI.getLoopsInPreorder())
@@ -2140,23 +2100,10 @@ bool AGXNarrowInductions::runOnFunction(Function &F) {
       Changed = true;
       // (what the rebased compare's operand left dead, whose uses the
       // counter's one-use test would count)
-      SmallVector<WeakTrackingVH, 8> Dead;
-      for (BasicBlock *BB : L->blocks())
-        for (Instruction &I : *BB)
-          if (isInstructionTriviallyDead(&I))
-            Dead.push_back(&I);
-      for (WeakTrackingVH &V : Dead)
-        if (auto *I = dyn_cast_or_null<Instruction>(V)) {
-          SE2.forgetValue(I);
-          RecursivelyDeleteTriviallyDeadInstructions(I);
-        }
-      SmallVector<PHINode *, 4> Counters;
-      for (PHINode &Phi : L->getHeader()->phis())
-        if (Phi.getType()->isIntegerTy(32))
-          Counters.push_back(&Phi);
-      for (PHINode *Phi : Counters)
-        if (mergeUpCounter(*Phi, *L, SE2, F))
-          break;
+      deleteDeadInstructions(*L, SE2);
+      (void)any_of(headerPhis(*L, 32), [&](PHINode *Phi) {
+        return mergeUpCounter(*Phi, *L, SE2, F);
+      });
     }
   }
   return Changed;

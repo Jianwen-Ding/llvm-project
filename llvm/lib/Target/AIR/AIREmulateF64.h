@@ -28,13 +28,6 @@ public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
 };
 
-class AIREmulateF64Legacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  AIREmulateF64Legacy() : ModulePass(ID) {}
-  static char ID;
-};
-
 } // namespace llvm
 
 #endif // LLVM_LIB_TARGET_AIR_AIREMULATEF64_H

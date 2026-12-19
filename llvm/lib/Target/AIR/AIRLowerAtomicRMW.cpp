@@ -7,26 +7,26 @@
 //===----------------------------------------------------------------------===//
 
 #include "AIRLowerAtomicRMW.h"
-#include "llvm/IR/AIR.h"
-#include "llvm/IR/Instructions.h"
 #include "AIR.h"
 #include "AIRAddressSpaces.h"
+#include "AIRIRUtils.h"
 #include "AIRKernelParams.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/AIR.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
-#include "llvm/IR/InstIterator.h"
-#include "llvm/IR/Metadata.h"
-#include "llvm/Support/MathExtras.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/InitializePasses.h"
-#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Support/MathExtras.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/LowerAtomic.h"
 
 using namespace llvm;
@@ -61,41 +61,47 @@ enum : unsigned { ScopeThreadgroup = 1, ScopeDevice = 2 };
 enum : unsigned { MemDevice = 1, MemThreadgroup = 2 };
 } // namespace
 
-static std::string buildAtomicName(bool IsGlobal, AtomicRMWInst::BinOp Op,
+// "local" (threadgroup memory) or "global": the <space> of an atomic on AS.
+static StringRef spaceName(unsigned AS) {
+  return AS == metal::AS::Threadgroup ? "local" : "global";
+}
+
+// The AIR function of an atomicrmw (empty when there is none).
+static std::string buildAtomicName(unsigned AS, AtomicRMWInst::BinOp Op,
                                    bool IsFloat) {
-  StringRef OpName, Sign;
+  StringRef OpName, Sign = "s.";
   switch (Op) {
   case AtomicRMWInst::Xchg:
-    OpName = "xchg";
+    OpName = "xchg", Sign = "";
     break;
   case AtomicRMWInst::Add:
   case AtomicRMWInst::FAdd:
-    OpName = "add", Sign = "s.";
+    OpName = "add";
     break;
   case AtomicRMWInst::Sub:
   case AtomicRMWInst::FSub:
-    OpName = "sub", Sign = "s.";
-    break;
-  case AtomicRMWInst::Max:
-    OpName = "max", Sign = "s.";
-    break;
-  case AtomicRMWInst::Min:
-    OpName = "min", Sign = "s.";
+    OpName = "sub";
     break;
   case AtomicRMWInst::UMax:
-    OpName = "max", Sign = "u.";
+    Sign = "u.";
+    [[fallthrough]];
+  case AtomicRMWInst::Max:
+    OpName = "max";
     break;
   case AtomicRMWInst::UMin:
-    OpName = "min", Sign = "u.";
+    Sign = "u.";
+    [[fallthrough]];
+  case AtomicRMWInst::Min:
+    OpName = "min";
     break;
   case AtomicRMWInst::And:
-    OpName = "and", Sign = "s.";
+    OpName = "and";
     break;
   case AtomicRMWInst::Or:
-    OpName = "or", Sign = "s.";
+    OpName = "or";
     break;
   case AtomicRMWInst::Xor:
-    OpName = "xor", Sign = "s.";
+    OpName = "xor";
     break;
   default:
     return {};
@@ -105,8 +111,8 @@ static std::string buildAtomicName(bool IsGlobal, AtomicRMWInst::BinOp Op,
       return {};
     Sign = "";
   }
-  return ("air.atomic." + Twine(IsGlobal ? "global" : "local") + "." + OpName +
-          "." + Sign + (IsFloat ? "f32" : "i32"))
+  return ("air.atomic." + spaceName(AS) + "." + OpName + "." + Sign +
+          (IsFloat ? "f32" : "i32"))
       .str();
 }
 
@@ -145,6 +151,36 @@ static void addOrderingHint(CallInst *Call, ArrayRef<AtomicOrdering> Orders) {
     Ops.push_back(ConstantAsMetadata::get(
         ConstantInt::get(Type::getInt32Ty(Ctx), mslOrder(O))));
   Call->setMetadata(air::AtomicOrderingMD, MDNode::get(Ctx, Ops));
+}
+
+// Whether the bit pattern of T is what Metal's atomics work on.
+static bool isNativeAtomicType(Type *T) {
+  return T->isIntegerTy(32) || T->isFloatTy();
+}
+
+// The pointer and the value type of an atomicrmw or cmpxchg.
+static Value *pointerOf(Instruction *I) {
+  if (auto *RMW = dyn_cast<AtomicRMWInst>(I))
+    return RMW->getPointerOperand();
+  return cast<AtomicCmpXchgInst>(I)->getPointerOperand();
+}
+static Type *valueTypeOf(Instruction *I) {
+  if (auto *RMW = dyn_cast<AtomicRMWInst>(I))
+    return RMW->getValOperand()->getType();
+  return cast<AtomicCmpXchgInst>(I)->getNewValOperand()->getType();
+}
+
+// Replaces I by Old, the value it found in memory (with Success, for a
+// cmpxchg).
+static void replaceAtomic(Instruction *I, IRBuilder<> &B, Value *Old,
+                          Value *Success = nullptr) {
+  Value *R = Old;
+  if (isa<AtomicCmpXchgInst>(I)) {
+    R = B.CreateInsertValue(PoisonValue::get(I->getType()), Old, 0);
+    R = B.CreateInsertValue(R, Success, 1);
+  }
+  I->replaceAllUsesWith(R);
+  I->eraseFromParent();
 }
 
 static bool isOrdered(AtomicOrdering O) {
@@ -199,17 +235,6 @@ struct AtomicEmulation {
       : M(M), Ctx(M.getContext()), DL(M.getDataLayout()),
         I32(Type::getInt32Ty(Ctx)), I64(Type::getInt64Ty(Ctx)) {}
 
-  static Value *pointerOf(Instruction *I) {
-    if (auto *RMW = dyn_cast<AtomicRMWInst>(I))
-      return RMW->getPointerOperand();
-    return cast<AtomicCmpXchgInst>(I)->getPointerOperand();
-  }
-  static Type *valueTypeOf(Instruction *I) {
-    if (auto *RMW = dyn_cast<AtomicRMWInst>(I))
-      return RMW->getValOperand()->getType();
-    return cast<AtomicCmpXchgInst>(I)->getNewValOperand()->getType();
-  }
-
   // V (of type T) as an integer of its size, and back.
   Value *toInt(IRBuilder<> &B, Value *V) {
     Type *IT = B.getIntNTy(DL.getTypeSizeInBits(V->getType()));
@@ -251,37 +276,10 @@ struct AtomicEmulation {
       LockTables[F] = Args.lookup(kAtomicLockTableName);
     // A pre-baked !air.kernel describes the kernel's parameter; without one
     // AIRSystemValues does (at the same location index).
-    NamedMDNode *Kernels = M.getNamedMetadata("air.kernel");
-    if (!Kernels)
-      return;
-    auto C32 = [&](unsigned V) {
-      return ConstantAsMetadata::get(ConstantInt::get(I32, V));
-    };
-    for (auto &[KF, Key, Table] : Params.Added) {
-      MDNode *Arg = MDNode::get(
-          Ctx, {C32(Table->getArgNo()), MDString::get(Ctx, "air.buffer"),
-                MDString::get(Ctx, "air.location_index"),
-                C32(kAtomicLockTableIndex), C32(1),
-                MDString::get(Ctx, "air.read_write"),
-                MDString::get(Ctx, "air.address_space"), C32(1),
-                MDString::get(Ctx, "air.arg_type_size"), C32(4),
-                MDString::get(Ctx, "air.arg_type_align_size"), C32(4),
-                MDString::get(Ctx, "air.arg_type_name"),
-                MDString::get(Ctx, "uint"), MDString::get(Ctx, "air.arg_name"),
-                MDString::get(Ctx, kAtomicLockTableName)});
-      for (MDNode *K : Kernels->operands()) {
-        auto *F =
-            K->getNumOperands() == 3
-                ? mdconst::dyn_extract_or_null<Function>(K->getOperand(0))
-                : nullptr;
-        auto *Args = F == KF ? dyn_cast<MDNode>(K->getOperand(2)) : nullptr;
-        if (!Args)
-          continue;
-        SmallVector<Metadata *, 8> Ops(Args->operands());
-        Ops.push_back(Arg);
-        K->replaceOperandWith(2, MDNode::get(Ctx, Ops));
-      }
-    }
+    for (auto &[KF, Key, Table] : Params.Added)
+      metal::describeKernelBuffer(
+          M, *KF, Table->getArgNo(), kAtomicLockTableIndex, metal::AS::Device,
+          /*TypeSize=*/4, /*TypeAlign=*/4, "uint", kAtomicLockTableName);
   }
 
   // The new value of an emulated operation on Old: an atomicrmw's, or a
@@ -295,16 +293,6 @@ struct AtomicEmulation {
     return B.CreateSelect(Eq, CX->getNewValOperand(), Old);
   }
 
-  void replace(Instruction *I, IRBuilder<> &B, Value *Old, Value *Success) {
-    Value *R = Old;
-    if (isa<AtomicCmpXchgInst>(I)) {
-      R = B.CreateInsertValue(PoisonValue::get(I->getType()), Old, 0);
-      R = B.CreateInsertValue(R, Success, 1);
-    }
-    I->replaceAllUsesWith(R);
-    I->eraseFromParent();
-  }
-
   // 8- and 16-bit: a compare-exchange loop on the containing word.
   void subWord(Instruction *I) {
     Type *T = valueTypeOf(I);
@@ -315,8 +303,7 @@ struct AtomicEmulation {
     auto *RMW = dyn_cast<AtomicRMWInst>(I);
     AtomicOrdering Order =
         RMW ? RMW->getOrdering() : CX->getSuccessOrdering();
-    SyncScope::ID SSID = RMW ? RMW->getSyncScopeID() : CX->getSyncScopeID();
-    bool Volatile = RMW ? RMW->isVolatile() : CX->isVolatile();
+    SyncScope::ID SSID = *getAtomicSyncScopeID(I);
 
     BasicBlock *Entry = I->getParent();
     Function *F = Entry->getParent();
@@ -355,10 +342,9 @@ struct AtomicEmulation {
     AtomicCmpXchgInst *W = TB.CreateAtomicCmpXchg(
         WordPtr, Old32, New32, Align(4), Order, AtomicOrdering::Monotonic,
         SSID);
-    W->setVolatile(Volatile);
+    W->setVolatile(I->isVolatile());
     Old32->addIncoming(TB.CreateExtractValue(W, 0), Try);
-    Value *Done = TB.CreateExtractValue(W, 1);
-    TB.CreateCondBr(Done, Exit, Loop);
+    TB.CreateCondBr(TB.CreateExtractValue(W, 1), Exit, Loop);
 
     IRBuilder<> XB(&*Exit->getFirstInsertionPt());
     PHINode *Res = XB.CreatePHI(T, 2);
@@ -372,16 +358,14 @@ struct AtomicEmulation {
       Success = Ok;
     }
     XB.SetInsertPoint(I);
-    replace(I, XB, Res, Success);
+    replaceAtomic(I, XB, Res, Success);
   }
 
   // 64- and 128-bit: under a lock of the table.
   void locked(Instruction *I) {
     Type *T = valueTypeOf(I);
     unsigned Words = DL.getTypeSizeInBits(T) / 32;
-    auto *RMW = dyn_cast<AtomicRMWInst>(I);
-    SyncScope::ID SSID =
-        RMW ? RMW->getSyncScopeID() : cast<AtomicCmpXchgInst>(I)->getSyncScopeID();
+    SyncScope::ID SSID = *getAtomicSyncScopeID(I);
 
     BasicBlock *Entry = I->getParent();
     Function *F = Entry->getParent();
@@ -453,7 +437,7 @@ struct AtomicEmulation {
     if (auto *CX = dyn_cast<AtomicCmpXchgInst>(I))
       Success = XB.CreateICmpEQ(toInt(XB, Res),
                                 toInt(XB, CX->getCompareOperand()));
-    replace(I, XB, Res, Success);
+    replaceAtomic(I, XB, Res, Success);
   }
 
   // 32-bit compare-exchange of a type other than i32 (a pointer in a 32-bit
@@ -468,8 +452,8 @@ struct AtomicEmulation {
         CX->getSyncScopeID());
     N->setVolatile(CX->isVolatile());
     N->setWeak(CX->isWeak());
-    replace(CX, B, fromInt(B, B.CreateExtractValue(N, 0), T),
-            B.CreateExtractValue(N, 1));
+    replaceAtomic(CX, B, fromInt(B, B.CreateExtractValue(N, 0), T),
+                  B.CreateExtractValue(N, 1));
   }
 
   bool run() {
@@ -480,7 +464,7 @@ struct AtomicEmulation {
         if (!isa<AtomicRMWInst, AtomicCmpXchgInst>(I))
           continue;
         Type *T = valueTypeOf(&I);
-        if (T->isIntegerTy(32) || T->isFloatTy())
+        if (isNativeAtomicType(T))
           continue;
         unsigned Bits = DL.getTypeSizeInBits(T);
         // Device memory only: the threadgroup forms (the words addressed
@@ -495,8 +479,8 @@ struct AtomicEmulation {
           SubWord.push_back(&I);
         else if (Bits == 64 || Bits == 128)
           Locked.push_back(&I);
-        else if (Bits == 32 && isa<AtomicCmpXchgInst>(I))
-          CX32.push_back(cast<AtomicCmpXchgInst>(&I));
+        else if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I); CX && Bits == 32)
+          CX32.push_back(CX);
         // 32-bit read-modify-write operations of other types are the
         // compare-exchange loops of lowerAtomicRMW.
       }
@@ -513,187 +497,185 @@ struct AtomicEmulation {
 };
 } // namespace
 
+// The atomics of the Metal pipeline that AIR has no function for, as
+// compare-exchange loops (which lowerAtomicRMW lowers).
+//
+// 32-bit read-modify-write operations without an AIR function (nand,
+// uinc_wrap / udec_wrap: CUDA's atomicInc / atomicDec, float min / max) as
+// compare-exchange loops. So are float add and sub in threadgroup memory: an
+// M2 Max rejects air.atomic.local.add.f32 ("Unsupported local float atomic
+// operation for given target"). Only for Metal: the portable form keeps the
+// operation for consumers that have it (AGX).
+static bool emulateAtomics(Module &M) {
+  LLVMContext &Ctx = M.getContext();
+  const DataLayout &DL = M.getDataLayout();
+  Type *I32 = Type::getInt32Ty(Ctx);
+  bool Changed = AtomicEmulation(M).run();
+  // Under air.ieee-fp32, a float add the portable passes lowered returns a
+  // flushed subnormal too: back to an atomicrmw, for the loop below. (They
+  // write it relaxed, with fences for its order.)
+  bool Strict = metal::wantsIEEEFP32(M);
+  if (Strict)
+    if (Function *Add = M.getFunction("air.atomic.global.add.f32"))
+      for (User *U : make_early_inc_range(Add->users())) {
+        auto *CI = dyn_cast<CallInst>(U);
+        auto *Order =
+            CI ? dyn_cast<ConstantInt>(CI->getArgOperand(2)) : nullptr;
+        if (!Order || !Order->isZero())
+          continue;
+        IRBuilder<> B(CI);
+        auto *RMW = B.CreateAtomicRMW(
+            AtomicRMWInst::FAdd, CI->getArgOperand(0), CI->getArgOperand(1),
+            Align(4), AtomicOrdering::Monotonic,
+            Ctx.getOrInsertSyncScopeID("agent-one-as"));
+        metal::replaceAndTakeName(CI, RMW);
+        Changed = true;
+      }
+  SmallVector<AtomicRMWInst *, 4> Loops;
+  for (Function &F : M)
+    for (Instruction &I : instructions(F)) {
+      if (!isa<AtomicRMWInst, AtomicCmpXchgInst>(I))
+        continue;
+      Type *T = valueTypeOf(&I);
+      // Metal's atomics are 32-bit: there is no AIR function to lower a
+      // wider (or narrower) one to, and the AIR writer would abort.
+      if (DL.getTypeSizeInBits(T) != 32)
+        reportFatalUsageError(
+            ("Metal has no " + Twine(DL.getTypeSizeInBits(T)) +
+             "-bit atomic operations outside device memory (in " + F.getName() +
+             ")")
+                .str()
+                .c_str());
+      auto *RMW = dyn_cast<AtomicRMWInst>(&I);
+      if (!RMW)
+        continue;
+      unsigned AS = RMW->getPointerAddressSpace();
+      // (Metal's float add flushes the subnormal it returns; the loop's old
+      // value is its bits.)
+      bool FloatArith =
+          T->isFloatTy() && (RMW->getOperation() == AtomicRMWInst::FAdd ||
+                             RMW->getOperation() == AtomicRMWInst::FSub);
+      if (!isNativeAtomicType(T) ||
+          (FloatArith && (AS == metal::AS::Threadgroup || Strict)) ||
+          buildAtomicName(AS, RMW->getOperation(), T->isFloatTy()).empty())
+        Loops.push_back(RMW);
+    }
+  for (AtomicRMWInst *RMW : Loops) {
+    Type *T = RMW->getValOperand()->getType();
+    Value *Ptr = RMW->getPointerOperand();
+    BasicBlock *Entry = RMW->getParent();
+    BasicBlock *Exit = SplitBlock(Entry, RMW);
+    BasicBlock *Loop =
+        BasicBlock::Create(Ctx, "atomicrmw.loop", Entry->getParent(), Exit);
+    Entry->getTerminator()->setSuccessor(0, Loop);
+    IRBuilder<> EB(Entry->getTerminator());
+    Value *Init = EB.CreateAlignedLoad(I32, Ptr, RMW->getAlign(), true);
+    IRBuilder<> LB(Loop);
+    PHINode *Old = LB.CreatePHI(I32, 2);
+    Old->addIncoming(Init, Entry);
+    // (CreateBitCast of a value to its own type is the value.)
+    Value *New =
+        buildAtomicRMWValue(RMW->getOperation(), LB, LB.CreateBitCast(Old, T),
+                            RMW->getValOperand());
+    AtomicCmpXchgInst *CX = LB.CreateAtomicCmpXchg(
+        Ptr, Old, LB.CreateBitCast(New, I32), RMW->getAlign(),
+        RMW->getOrdering(), AtomicOrdering::Monotonic, RMW->getSyncScopeID());
+    CX->setVolatile(RMW->isVolatile());
+    Value *Loaded = LB.CreateExtractValue(CX, 0);
+    Old->addIncoming(Loaded, Loop);
+    LB.CreateCondBr(LB.CreateExtractValue(CX, 1), Exit, Loop);
+    IRBuilder<> XB(RMW);
+    replaceAtomic(RMW, XB, XB.CreateBitCast(Loaded, T));
+    Changed = true;
+  }
+  return Changed;
+}
+
+// Atomic loads and stores for Metal: the writer has no atomic form of them,
+// and a plain load polling for another thread's write may never see it. 32-bit
+// ones are AIR's functions, relaxed with fences for their order; other widths
+// have none, and stay accesses that are at least volatile.
+static bool lowerAtomicAccesses(Module &M) {
+  LLVMContext &Ctx = M.getContext();
+  Type *I32 = Type::getInt32Ty(Ctx);
+  Type *I1 = Type::getInt1Ty(Ctx);
+  SmallVector<Instruction *, 8> Accesses;
+  for (Function &F : M)
+    for (Instruction &I : instructions(F))
+      if (isa<LoadInst, StoreInst>(I) && I.isAtomic())
+        Accesses.push_back(&I);
+  for (Instruction *I : Accesses) {
+    auto *L = dyn_cast<LoadInst>(I);
+    auto *St = dyn_cast<StoreInst>(I);
+    Value *Ptr = getLoadStorePointerOperand(I);
+    Type *T = getLoadStoreType(I);
+    unsigned AS = getLoadStoreAddressSpace(I);
+    AtomicOrdering Order = L ? L->getOrdering() : St->getOrdering();
+    bool Space = AS == metal::AS::Device || AS == metal::AS::Threadgroup;
+    if (!Space || !isNativeAtomicType(T)) {
+      if (L) {
+        L->setAtomic(AtomicOrdering::NotAtomic);
+        L->setVolatile(true);
+      } else {
+        St->setAtomic(AtomicOrdering::NotAtomic);
+        St->setVolatile(true);
+      }
+      continue;
+    }
+    IRBuilder<> B(I);
+    unsigned Scope = getScope(Ctx, AS, *getAtomicSyncScopeID(I));
+    std::string Name =
+        ("air.atomic." + spaceName(AS) + (L ? ".load." : ".store.") +
+         (T->isFloatTy() ? "f32" : "i32"))
+            .str();
+    Value *Relaxed = B.getInt32(OrderRelaxed), *ScopeV = B.getInt32(Scope),
+          *Vol = B.getTrue();
+    // (An atomic access is not NotAtomic.)
+    bool Ordered = isOrdered(Order);
+    if (L) {
+      FunctionCallee Fn = M.getOrInsertFunction(
+          Name, FunctionType::get(T, {Ptr->getType(), I32, I32, I1}, false));
+      CallInst *C = B.CreateCall(Fn, {Ptr, Relaxed, ScopeV, Vol});
+      C->takeName(L);
+      L->replaceAllUsesWith(C);
+      if (Ordered)
+        emitFence(B, M, Scope);
+    } else {
+      if (Ordered)
+        emitFence(B, M, Scope);
+      FunctionCallee Fn = M.getOrInsertFunction(
+          Name, FunctionType::get(Type::getVoidTy(Ctx),
+                                  {Ptr->getType(), T, I32, I32, I1}, false));
+      B.CreateCall(Fn, {Ptr, St->getValueOperand(), Relaxed, ScopeV, Vol});
+    }
+    I->eraseFromParent();
+  }
+  return !Accesses.empty();
+}
+
 static bool lowerAtomicRMW(Module &M, bool OrderingHints) {
   LLVMContext &Ctx = M.getContext();
   Type *I32 = Type::getInt32Ty(Ctx);
   Type *I1 = Type::getInt1Ty(Ctx);
   bool Changed = false;
-
-  // 32-bit read-modify-write operations without an AIR function (nand,
-  // uinc_wrap / udec_wrap: CUDA's atomicInc / atomicDec, float min / max) as
-  // compare-exchange loops, which are lowered below. So are float add and sub
-  // in threadgroup memory: an M2 Max rejects air.atomic.local.add.f32
-  // ("Unsupported local float atomic operation for given target"). Only for
-  // Metal: the portable form keeps the operation for consumers that have it
-  // (AGX).
   if (!OrderingHints) {
-    Changed |= AtomicEmulation(M).run();
-    // Under air.ieee-fp32, a float add the portable passes lowered returns a flushed subnormal too:
-    // back to an atomicrmw, for the loop below. (They write it relaxed, with fences for its order.)
-    auto *StrictFlag = mdconst::extract_or_null<ConstantInt>(M.getModuleFlag("air.ieee-fp32"));
-    if (StrictFlag && !StrictFlag->isZero())
-      if (Function *Add = M.getFunction("air.atomic.global.add.f32"))
-        for (User *U : make_early_inc_range(Add->users())) {
-          auto *CI = dyn_cast<CallInst>(U);
-          auto *Order = CI ? dyn_cast<ConstantInt>(CI->getArgOperand(2)) : nullptr;
-          if (!Order || !Order->isZero())
-            continue;
-          IRBuilder<> B(CI);
-          auto *RMW = B.CreateAtomicRMW(
-              AtomicRMWInst::FAdd, CI->getArgOperand(0), CI->getArgOperand(1), Align(4),
-              AtomicOrdering::Monotonic, Ctx.getOrInsertSyncScopeID("agent-one-as"));
-          RMW->takeName(CI);
-          CI->replaceAllUsesWith(RMW);
-          CI->eraseFromParent();
-          Changed = true;
-        }
-    SmallVector<AtomicRMWInst *, 4> Loops;
-    for (Function &F : M)
-      for (BasicBlock &BB : F)
-        for (Instruction &I : BB) {
-          Type *T = nullptr;
-          if (auto *RMW = dyn_cast<AtomicRMWInst>(&I))
-            T = RMW->getValOperand()->getType();
-          else if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I))
-            T = CX->getNewValOperand()->getType();
-          // Metal's atomics are 32-bit: there is no AIR function to lower a
-          // wider (or narrower) one to, and the AIR writer would abort.
-          if (T && M.getDataLayout().getTypeSizeInBits(T) != 32)
-            reportFatalUsageError(
-                ("Metal has no " +
-                 Twine(M.getDataLayout().getTypeSizeInBits(T)) +
-                 "-bit atomic operations outside device memory (in " +
-                 F.getName() + ")")
-                    .str()
-                    .c_str());
-          if (auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
-            unsigned AS =
-                RMW->getPointerOperand()->getType()->getPointerAddressSpace();
-            bool Native = T->isIntegerTy(32) || T->isFloatTy();
-            bool LocalFloatArith =
-                T->isFloatTy() && AS == metal::AS::Threadgroup &&
-                (RMW->getOperation() == AtomicRMWInst::FAdd ||
-                 RMW->getOperation() == AtomicRMWInst::FSub);
-            // (Metal's float add flushes the subnormal it returns; the loop's old value is its bits)
-            auto *Strict = mdconst::extract_or_null<ConstantInt>(M.getModuleFlag("air.ieee-fp32"));
-            bool StrictFloatArith = Strict && !Strict->isZero() && T->isFloatTy() &&
-                                    (RMW->getOperation() == AtomicRMWInst::FAdd ||
-                                     RMW->getOperation() == AtomicRMWInst::FSub);
-            if (!Native || LocalFloatArith || StrictFloatArith ||
-                buildAtomicName(AS != metal::AS::Threadgroup,
-                                RMW->getOperation(), T->isFloatTy())
-                    .empty())
-              Loops.push_back(RMW);
-          }
-        }
-    for (AtomicRMWInst *RMW : Loops) {
-      Type *T = RMW->getValOperand()->getType();
-      Value *Ptr = RMW->getPointerOperand();
-      BasicBlock *Entry = RMW->getParent();
-      BasicBlock *Exit = SplitBlock(Entry, RMW);
-      BasicBlock *Loop = BasicBlock::Create(Ctx, "atomicrmw.loop",
-                                            Entry->getParent(), Exit);
-      Entry->getTerminator()->setSuccessor(0, Loop);
-      IRBuilder<> EB(Entry->getTerminator());
-      Value *Init = EB.CreateAlignedLoad(I32, Ptr, RMW->getAlign(), true);
-      IRBuilder<> LB(Loop);
-      PHINode *Old = LB.CreatePHI(I32, 2);
-      Old->addIncoming(Init, Entry);
-      Value *OldV = T != I32 ? LB.CreateBitCast(Old, T) : Old;
-      Value *New = buildAtomicRMWValue(RMW->getOperation(), LB, OldV,
-                                       RMW->getValOperand());
-      if (T != I32)
-        New = LB.CreateBitCast(New, I32);
-      AtomicCmpXchgInst *CX = LB.CreateAtomicCmpXchg(
-          Ptr, Old, New, RMW->getAlign(), RMW->getOrdering(),
-          AtomicOrdering::Monotonic, RMW->getSyncScopeID());
-      CX->setVolatile(RMW->isVolatile());
-      Value *Loaded = LB.CreateExtractValue(CX, 0);
-      Old->addIncoming(Loaded, Loop);
-      LB.CreateCondBr(LB.CreateExtractValue(CX, 1), Exit, Loop);
-      IRBuilder<> XB(RMW);
-      RMW->replaceAllUsesWith(T != I32 ? XB.CreateBitCast(Loaded, T)
-                                       : Loaded);
-      RMW->eraseFromParent();
-      Changed = true;
-    }
-  }
-
-  // Atomic loads and stores for Metal: the writer has no atomic form of them, and a plain
-  // load polling for another thread's write may never see it. 32-bit ones are AIR's
-  // functions, relaxed with fences for their order; other widths have none, and stay
-  // accesses that are at least volatile.
-  if (!OrderingHints) {
-    SmallVector<Instruction *, 8> Accesses;
-    for (Function &F : M)
-      for (Instruction &I : instructions(F))
-        if ((isa<LoadInst>(I) && cast<LoadInst>(I).isAtomic()) ||
-            (isa<StoreInst>(I) && cast<StoreInst>(I).isAtomic()))
-          Accesses.push_back(&I);
-    for (Instruction *I : Accesses) {
-      auto *L = dyn_cast<LoadInst>(I);
-      auto *St = dyn_cast<StoreInst>(I);
-      Value *Ptr = L ? L->getPointerOperand() : St->getPointerOperand();
-      Type *T = L ? L->getType() : St->getValueOperand()->getType();
-      unsigned AS = Ptr->getType()->getPointerAddressSpace();
-      AtomicOrdering Order = L ? L->getOrdering() : St->getOrdering();
-      SyncScope::ID SSID = L ? L->getSyncScopeID() : St->getSyncScopeID();
-      bool Space = AS == metal::AS::Device || AS == metal::AS::Threadgroup;
-      if (!Space || !(T->isIntegerTy(32) || T->isFloatTy())) {
-        if (L) {
-          L->setAtomic(AtomicOrdering::NotAtomic);
-          L->setVolatile(true);
-        } else {
-          St->setAtomic(AtomicOrdering::NotAtomic);
-          St->setVolatile(true);
-        }
-        Changed = true;
-        continue;
-      }
-      IRBuilder<> B(I);
-      unsigned Scope = getScope(Ctx, AS, SSID);
-      std::string Name = (AS == metal::AS::Threadgroup ? "air.atomic.local." : "air.atomic.global.");
-      Name += L ? "load." : "store.";
-      Name += T->isFloatTy() ? "f32" : "i32";
-      Value *Relaxed = B.getInt32(OrderRelaxed), *ScopeV = B.getInt32(Scope), *Vol = B.getTrue();
-      bool Ordered = Order != AtomicOrdering::Monotonic && Order != AtomicOrdering::Unordered;
-      if (L) {
-        FunctionCallee Fn = M.getOrInsertFunction(
-            Name, FunctionType::get(T, {Ptr->getType(), I32, I32, I1}, false));
-        CallInst *C = B.CreateCall(Fn, {Ptr, Relaxed, ScopeV, Vol});
-        C->takeName(L);
-        L->replaceAllUsesWith(C);
-        if (Ordered)
-          emitFence(B, M, Scope, OrderSeqCst);
-      } else {
-        if (Ordered)
-          emitFence(B, M, Scope, OrderSeqCst);
-        FunctionCallee Fn = M.getOrInsertFunction(
-            Name, FunctionType::get(Type::getVoidTy(Ctx), {Ptr->getType(), T, I32, I32, I1}, false));
-        B.CreateCall(Fn, {Ptr, St->getValueOperand(), Relaxed, ScopeV, Vol});
-      }
-      I->eraseFromParent();
-      Changed = true;
-    }
+    Changed |= emulateAtomics(M);
+    Changed |= lowerAtomicAccesses(M);
   }
 
   SmallVector<Instruction *, 16> Atomics;
   for (Function &F : M)
-    for (BasicBlock &BB : F)
-      for (Instruction &I : BB)
-        if (isa<AtomicRMWInst, AtomicCmpXchgInst, FenceInst>(I)) {
-          // An atomic through a generic pointer (the address-space hint,
-          // llvm/IR/AIR.h) has no AIR function; the portable form keeps it.
-          Value *Ptr = nullptr;
-          if (auto *RMW = dyn_cast<AtomicRMWInst>(&I))
-            Ptr = RMW->getPointerOperand();
-          else if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I))
-            Ptr = CX->getPointerOperand();
-          if (OrderingHints && Ptr &&
-              Ptr->getType()->getPointerAddressSpace() == air::GenericHintAS)
-            continue;
-          Atomics.push_back(&I);
-        }
+    for (Instruction &I : instructions(F)) {
+      if (!isa<AtomicRMWInst, AtomicCmpXchgInst, FenceInst>(I))
+        continue;
+      // An atomic through a generic pointer (the address-space hint,
+      // llvm/IR/AIR.h) has no AIR function; the portable form keeps it.
+      if (OrderingHints && !isa<FenceInst>(I) &&
+          pointerOf(&I)->getType()->getPointerAddressSpace() ==
+              air::GenericHintAS)
+        continue;
+      Atomics.push_back(&I);
+    }
 
   for (Instruction *I : Atomics) {
     IRBuilder<> B(I);
@@ -714,7 +696,7 @@ static bool lowerAtomicRMW(Module &M, bool OrderingHints) {
 
     if (auto *CX = dyn_cast<AtomicCmpXchgInst>(I)) {
       Value *Ptr = CX->getPointerOperand();
-      unsigned AS = Ptr->getType()->getPointerAddressSpace();
+      unsigned AS = CX->getPointerAddressSpace();
       if (!CX->getCompareOperand()->getType()->isIntegerTy(32))
         continue; // The writer reports what is left.
       unsigned Scope = getScope(Ctx, AS, CX->getSyncScopeID());
@@ -725,16 +707,12 @@ static bool lowerAtomicRMW(Module &M, bool OrderingHints) {
       if (Ordered)
         emitFence(B, M, Scope);
       B.CreateStore(CX->getCompareOperand(), Expected);
-      std::string Name =
-          ("air.atomic." +
-           Twine(AS == metal::AS::Threadgroup ? "local" : "global") +
-           ".cmpxchg.weak.i32")
-              .str();
       FunctionCallee F = M.getOrInsertFunction(
-          Name, FunctionType::get(I32,
-                                  {Ptr->getType(), Expected->getType(), I32,
-                                   I32, I32, I32, I1},
-                                  false));
+          ("air.atomic." + spaceName(AS) + ".cmpxchg.weak.i32").str(),
+          FunctionType::get(
+              I32,
+              {Ptr->getType(), Expected->getType(), I32, I32, I32, I32, I1},
+              false));
       CallInst *Old = B.CreateCall(
           F, {Ptr, Expected, CX->getNewValOperand(), B.getInt32(OrderRelaxed),
               B.getInt32(OrderRelaxed), B.getInt32(Scope),
@@ -745,34 +723,28 @@ static bool lowerAtomicRMW(Module &M, bool OrderingHints) {
           addOrderingHint(Old, {CX->getSuccessOrdering(),
                                 CX->getFailureOrdering()});
       }
-      Value *Success = B.CreateICmpEQ(Old, CX->getCompareOperand());
-      Value *Result = B.CreateInsertValue(PoisonValue::get(CX->getType()), Old, 0);
-      Result = B.CreateInsertValue(Result, Success, 1);
-      CX->replaceAllUsesWith(Result);
-      CX->eraseFromParent();
+      replaceAtomic(CX, B, Old, B.CreateICmpEQ(Old, CX->getCompareOperand()));
       Changed = true;
       continue;
     }
 
     auto *RMW = cast<AtomicRMWInst>(I);
-    unsigned AddrSpace =
-        RMW->getPointerOperand()->getType()->getPointerAddressSpace();
-    bool IsGlobal = AddrSpace != metal::AS::Threadgroup;
-
+    unsigned AS = RMW->getPointerAddressSpace();
     Type *ValTy = RMW->getValOperand()->getType();
-    bool IsFloat = ValTy->isFloatTy();
-    if (!(ValTy->isFloatTy() || ValTy->isIntegerTy(32)))
+    if (!isNativeAtomicType(ValTy))
       continue;
-    std::string Name = buildAtomicName(IsGlobal, RMW->getOperation(), IsFloat);
+    std::string Name =
+        buildAtomicName(AS, RMW->getOperation(), ValTy->isFloatTy());
     if (Name.empty())
       continue;
 
-    unsigned Scope = getScope(Ctx, AddrSpace, RMW->getSyncScopeID());
+    unsigned Scope = getScope(Ctx, AS, RMW->getSyncScopeID());
     bool Ordered = isOrdered(RMW->getOrdering());
-    auto *PtrTy = PointerType::get(Ctx, AddrSpace);
-    FunctionType *FTy =
-        FunctionType::get(ValTy, {PtrTy, ValTy, I32, I32, I1}, false);
-    FunctionCallee FC = M.getOrInsertFunction(Name, FTy);
+    FunctionCallee FC = M.getOrInsertFunction(
+        Name,
+        FunctionType::get(
+            ValTy, {RMW->getPointerOperand()->getType(), ValTy, I32, I32, I1},
+            false));
 
     if (Ordered)
       emitFence(B, M, Scope);
@@ -786,8 +758,7 @@ static bool lowerAtomicRMW(Module &M, bool OrderingHints) {
       if (OrderingHints)
         addOrderingHint(Result, RMW->getOrdering());
     }
-    RMW->replaceAllUsesWith(Result);
-    RMW->eraseFromParent();
+    replaceAtomic(RMW, B, Result);
     Changed = true;
   }
 

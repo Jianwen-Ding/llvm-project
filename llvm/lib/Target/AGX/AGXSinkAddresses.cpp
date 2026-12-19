@@ -75,9 +75,24 @@ FunctionPass *llvm::createAGXSinkAddressesPass() {
 }
 
 static bool isIndexExtension(Value *V) {
-  return (isa<SExtInst>(V) || isa<ZExtInst>(V)) &&
+  return isa<SExtInst, ZExtInst>(V) &&
          cast<CastInst>(V)->getSrcTy()->isIntegerTy(32) &&
          V->getType()->isIntegerTy(64);
+}
+
+/// V as X << Shift, written as a shift by less than 8 or a multiplication
+/// by a power of two; else V itself, not shifted.
+static Value *stripScale(Value *V, unsigned &Shift) {
+  Value *X;
+  const APInt *C;
+  Shift = 0;
+  if (match(V, m_Shl(m_Value(X), m_APInt(C))) && C->ult(8))
+    Shift = C->getZExtValue();
+  else if (match(V, m_Mul(m_Value(X), m_APInt(C))) && C->isPowerOf2())
+    Shift = C->logBase2();
+  else
+    return V;
+  return X;
 }
 
 /// Whether Off, scaled by 2^Extra bytes, is an offset a device access of
@@ -90,24 +105,16 @@ static bool foldableOffset(Value *Off, unsigned ElemLog2, unsigned Extra,
     return Bytes % (int64_t(1) << ElemLog2) == 0 &&
            isInt<16>(Bytes >> ElemLog2);
   }
-  Value *X;
-  const APInt *C;
-  unsigned Scale = Extra;
   auto *I = dyn_cast<Instruction>(Off);
   if (!I)
     return false;
-  if (match(I, m_Shl(m_Value(X), m_APInt(C))) && C->ult(8)) {
-    Scale += C->getZExtValue();
-  } else if (match(I, m_Mul(m_Value(X), m_APInt(C))) && C->isPowerOf2()) {
-    Scale += C->logBase2();
-  } else {
-    X = I;
-    I = nullptr;
-  }
+  unsigned Shift;
+  Value *X = stripScale(I, Shift);
+  unsigned Scale = Extra + Shift;
   if (!isIndexExtension(X) || Scale < ElemLog2 || Scale > ElemLog2 + 2)
     return false;
   Chain.push_back(cast<Instruction>(X));
-  if (I)
+  if (X != I)
     Chain.push_back(I);
   return true;
 }
@@ -144,8 +151,7 @@ static bool splitRowIndices(Function &F) {
     Value *Ptr = getLoadStorePointerOperand(&I);
     if (!Ptr || Ptr->getType()->getPointerAddressSpace() != AGX::DEVICE_ADDRESS)
       continue;
-    if ((isa<GetElementPtrInst>(Ptr) || isa<IntToPtrInst>(Ptr)) &&
-        Seen.insert(Ptr).second)
+    if (isa<GetElementPtrInst, IntToPtrInst>(Ptr) && Seen.insert(Ptr).second)
       Ptrs.push_back(cast<Instruction>(Ptr));
   }
   bool Changed = false;
@@ -177,16 +183,8 @@ static bool splitRowIndices(Function &F) {
       continue;
     for (unsigned K = 0; K < 2; ++K) {
       Value *Off = Add->getOperand(K), *Base = Add->getOperand(1 - K);
-      Value *Idx = Off;
-      const APInt *C;
-      unsigned Shift = 0;
-      if (match(Off, m_Shl(m_Value(Idx), m_APInt(C))) && C->ult(8))
-        Shift = C->getZExtValue();
-      else if (match(Off, m_Mul(m_Value(Idx), m_APInt(C))) && C->isPowerOf2())
-        Shift = C->logBase2();
-      else
-        Idx = Off;
-      if (!matchRowColumn(Idx, X, E))
+      unsigned Shift;
+      if (!matchRowColumn(stripScale(Off, Shift), X, E))
         continue;
       IRBuilder<> B(ITP);
       Value *Row = B.CreateAdd(Base, Shift ? B.CreateShl(X, Shift) : X,
@@ -226,12 +224,8 @@ static bool splitAddress(Value *P, unsigned ElemLog2, Address &A) {
   if (auto *ITP = dyn_cast<IntToPtrInst>(P)) {
     auto *Add = dyn_cast<BinaryOperator>(ITP->getOperand(0));
     if (!Add || !Add->getType()->isIntegerTy(64) ||
-        !(Add->getOpcode() == Instruction::Add ||
-          (Add->getOpcode() == Instruction::Or &&
-           cast<PossiblyDisjointInst>(Add)->isDisjoint())))
+        !match(Add, m_AddLike(m_Value(Terms[0]), m_Value(Terms[1]))))
       return false;
-    Terms[0] = Add->getOperand(0);
-    Terms[1] = Add->getOperand(1);
     A.Rest = {Add, ITP};
   } else if (auto *GEP = dyn_cast<GetElementPtrInst>(P)) {
     if (GEP->getNumIndices() != 1)
@@ -287,6 +281,7 @@ static bool isNarrowable(const Instruction &I) {
   case Instruction::Or:
   case Instruction::Xor:
   case Instruction::PHI:
+  case Instruction::PtrToInt:
     return true;
   case Instruction::Shl: {
     auto *C = dyn_cast<ConstantInt>(I.getOperand(1));
@@ -295,8 +290,6 @@ static bool isNarrowable(const Instruction &I) {
   case Instruction::SExt:
   case Instruction::ZExt:
     return I.getOperand(0)->getType()->getIntegerBitWidth() <= 32;
-  case Instruction::PtrToInt:
-    return true;
   default:
     return false;
   }
@@ -314,12 +307,12 @@ static bool isNarrowUse(const User *U) {
 /// An index computation narrowed also where its 64-bit value stays in use
 /// (typically folded into device addresses): an extension, possibly scaled.
 static bool isCheapIndex(const Instruction &I) {
-  if (isa<SExtInst>(I) || isa<ZExtInst>(I))
+  if (isa<SExtInst, ZExtInst>(I))
     return true;
   if (I.getOpcode() != Instruction::Shl && I.getOpcode() != Instruction::Mul)
     return false;
   return isa<ConstantInt>(I.getOperand(1)) &&
-         (isa<SExtInst>(I.getOperand(0)) || isa<ZExtInst>(I.getOperand(0)));
+         isa<SExtInst, ZExtInst>(I.getOperand(0));
 }
 
 static bool narrowLocalAddresses(Function &F) {
@@ -336,8 +329,8 @@ static bool narrowLocalAddresses(Function &F) {
     Removed = Set.remove_if([&](Instruction *I) {
       bool OK = !I->use_empty() &&
                 (isCheapIndex(*I) || all_of(I->users(), [&](User *U) {
-                   return isNarrowUse(U) || (isa<Instruction>(U) &&
-                                             Set.contains(cast<Instruction>(U)));
+                   return isNarrowUse(U) ||
+                          Set.contains(cast<Instruction>(U));
                  }));
       return !OK;
     });
@@ -368,7 +361,7 @@ static bool narrowLocalAddresses(Function &F) {
           N = ConstantExpr::getTrunc(C, I32);
       } else {
         IRBuilder<> B(F.getContext());
-        if (auto *A = dyn_cast<Argument>(V))
+        if (isa<Argument>(V))
           B.SetInsertPoint(F.getEntryBlock().getFirstInsertionPt());
         else
           B.SetInsertPoint(
@@ -431,15 +424,13 @@ static bool narrowLocalAddresses(Function &F) {
     for (User *U : make_early_inc_range(I->users())) {
       if (!isNarrowUse(U))
         continue;
-      if (auto *ITP = dyn_cast<IntToPtrInst>(U)) {
-        IRBuilder<> B(ITP);
-        ITP->replaceAllUsesWith(B.CreateIntToPtr(N, ITP->getType()));
-        ITP->eraseFromParent();
-      } else if (auto *T = dyn_cast<TruncInst>(U)) {
-        IRBuilder<> B(T);
-        T->replaceAllUsesWith(B.CreateTrunc(N, T->getType()));
-        T->eraseFromParent();
-      }
+      // (an inttoptr or a truncation)
+      auto *UI = cast<Instruction>(U);
+      IRBuilder<> B(UI);
+      UI->replaceAllUsesWith(isa<IntToPtrInst>(UI)
+                                 ? B.CreateIntToPtr(N, UI->getType())
+                                 : B.CreateTrunc(N, UI->getType()));
+      UI->eraseFromParent();
     }
   }
   // The 64-bit instructions still used outside the set (cheap indices) stay,
@@ -449,7 +440,7 @@ static bool narrowLocalAddresses(Function &F) {
   SmallVector<Instruction *, 16> Work;
   for (Instruction *I : Set)
     if (any_of(I->users(), [&](User *U) {
-          return !isa<Instruction>(U) || !Set.contains(cast<Instruction>(U));
+          return !Set.contains(cast<Instruction>(U));
         }))
       Work.push_back(I);
   while (!Work.empty()) {
@@ -481,19 +472,12 @@ bool AGXSinkAddresses::runOnFunction(Function &F) {
     // The copy of each address in this block.
     DenseMap<Value *, Value *> Copies;
     for (Instruction &I : BB) {
-      Value *Ptr;
-      Type *Ty;
-      if (auto *L = dyn_cast<LoadInst>(&I)) {
-        Ptr = L->getPointerOperand();
-        Ty = L->getType();
-      } else if (auto *S = dyn_cast<StoreInst>(&I)) {
-        Ptr = S->getPointerOperand();
-        Ty = S->getValueOperand()->getType();
-      } else {
+      Value *Ptr = getLoadStorePointerOperand(&I);
+      if (!Ptr ||
+          Ptr->getType()->getPointerAddressSpace() != AGX::DEVICE_ADDRESS)
         continue;
-      }
-      if (Ptr->getType()->getPointerAddressSpace() != AGX::DEVICE_ADDRESS ||
-          !Ty->isSized())
+      Type *Ty = getLoadStoreType(&I);
+      if (!Ty->isSized())
         continue;
       // Accesses wider than 32 bits are made of 32-bit elements.
       unsigned EltBits = Ty->isPointerTy() ? 64 : Ty->getScalarSizeInBits();
@@ -506,7 +490,7 @@ bool AGXSinkAddresses::runOnFunction(Function &F) {
       auto InBlock = [&](Instruction *C) { return C->getParent() == &BB; };
       // Already selectable: the offset is computed here, the base used as is.
       if (all_of(A.Chain, InBlock) && all_of(A.Rest, InBlock) &&
-          (A.Int ? isa<IntToPtrInst>(Ptr) : true))
+          (!A.Int || isa<IntToPtrInst>(Ptr)))
         continue;
       Value *&Copy = Copies[Ptr];
       if (!Copy) {
@@ -526,14 +510,9 @@ bool AGXSinkAddresses::runOnFunction(Function &F) {
         }
         if (auto *OffI = dyn_cast<Instruction>(Off))
           Off = Map.lookup(OffI);
-        Value *New;
-        if (A.Int)
-          New = B.CreateIntToPtr(B.CreateAdd(A.Base, Off), Ptr->getType());
-        else
-          New = B.CreateGEP(A.Elt, A.Base, Off);
-        for (Instruction *R : A.Rest)
-          Originals.push_back(R);
-        Copy = New;
+        Copy = A.Int ? B.CreateIntToPtr(B.CreateAdd(A.Base, Off), Ptr->getType())
+                     : B.CreateGEP(A.Elt, A.Base, Off);
+        append_range(Originals, A.Rest);
       }
       I.replaceUsesOfWith(Ptr, Copy);
       Changed = true;

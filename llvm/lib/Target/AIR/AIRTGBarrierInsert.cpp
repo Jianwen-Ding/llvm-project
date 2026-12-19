@@ -7,103 +7,122 @@
 //===----------------------------------------------------------------------===//
 
 #include "AIRTGBarrierInsert.h"
-#include "llvm/IR/Constants.h"
-#include "llvm/IR/Metadata.h"
 #include "AIR.h"
 #include "AIRAddressSpaces.h"
+#include "AIRIRUtils.h"
 #include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/Analysis/PostDominators.h"
-#include "llvm/IR/BasicBlock.h"
-#include "llvm/IR/Function.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/PostDominators.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
-#include "llvm/InitializePasses.h"
 
 using namespace llvm;
 
 #define DEBUG_TYPE "air-tg-barrier-insert"
 
-// AIR threadgroup address space.
-
-// AIR barrier intrinsic names (new and legacy).
-static constexpr StringLiteral kBarrier("air.wg.barrier");
-static constexpr StringLiteral kBarrierOld("air.threadgroup.barrier");
-
 static bool isTGStore(const Instruction *I) {
-  if (auto *SI = dyn_cast<StoreInst>(I))
-    return SI->getPointerAddressSpace() == metal::AS::Threadgroup;
-  return false;
+  auto *SI = dyn_cast<StoreInst>(I);
+  return SI && SI->getPointerAddressSpace() == metal::AS::Threadgroup;
 }
 
 static bool isTGLoad(const Instruction *I) {
-  if (auto *LI = dyn_cast<LoadInst>(I))
-    return LI->getPointerAddressSpace() == metal::AS::Threadgroup;
-  return false;
+  auto *LI = dyn_cast<LoadInst>(I);
+  return LI && LI->getPointerAddressSpace() == metal::AS::Threadgroup;
 }
 
+// A call of the barrier, under its new or its legacy name.
 static bool isBarrierCall(const Instruction *I) {
-  if (auto *CI = dyn_cast<CallInst>(I))
-    if (const Function *F = CI->getCalledFunction()) {
-      StringRef N = F->getName();
-      return N == kBarrier || N == kBarrierOld;
-    }
-  return false;
+  auto *CI = dyn_cast<CallInst>(I);
+  const Function *F = CI ? CI->getCalledFunction() : nullptr;
+  return F && (F->getName() == metal::WGBarrier ||
+               F->getName() == metal::OldThreadgroupBarrier);
 }
 
 /// A threadgroup barrier on threadgroup memory, in the form the module already
 /// uses: air.wg.barrier(flags, scope), or from AIR 2.9 (flags, order, scope).
-static CallInst *createBarrier(IRBuilder<> &B, Module &M) {
-  LLVMContext &Ctx = M.getContext();
-  Type *I32 = Type::getInt32Ty(Ctx);
-  Function *Existing = M.getFunction(kBarrier);
+static void createBarrier(Instruction *Before) {
+  Module &M = *Before->getModule();
+  IRBuilder<> B(Before);
+  Type *I32 = B.getInt32Ty();
+  Function *Existing = M.getFunction(metal::WGBarrier);
   bool WithOrder = Existing && Existing->arg_size() == 3;
-  SmallVector<Type *, 3> Params(WithOrder ? 3 : 2, I32);
-  FunctionCallee FC = M.getOrInsertFunction(
-      kBarrier, FunctionType::get(Type::getVoidTy(Ctx), Params, false));
   // mem_threadgroup, (seq_cst,) thread_scope_threadgroup.
+  SmallVector<Value *, 3> Args = {B.getInt32(2), B.getInt32(1)};
   if (WithOrder)
-    return B.CreateCall(FC, {ConstantInt::get(I32, 2), ConstantInt::get(I32, 5),
-                             ConstantInt::get(I32, 1)});
-  return B.CreateCall(FC, {ConstantInt::get(I32, 2), ConstantInt::get(I32, 1)});
+    Args.insert(Args.begin() + 1, B.getInt32(5));
+  SmallVector<Type *, 3> Params(Args.size(), I32);
+  B.CreateCall(M.getOrInsertFunction(metal::WGBarrier,
+                                     FunctionType::get(B.getVoidTy(), Params,
+                                                       false)),
+               Args);
+}
+
+/// A barrier at the end of BB. A barrier immediately before a conditional
+/// branch in the same block crashes AIR's GPU JIT: the branch is split off
+/// (into a block named with Suffix) so they live in separate blocks.
+static void createBarrierAtEnd(BasicBlock &BB, const Twine &Suffix) {
+  if (isa<CondBrInst>(BB.getTerminator()))
+    BB.splitBasicBlock(BB.getTerminator(), BB.getName() + Suffix);
+  createBarrier(BB.getTerminator());
 }
 
 static bool predecessorEndsWithBarrier(BasicBlock *BB) {
   if (auto *Pred = BB->getSinglePredecessor())
-    if (auto *Term = Pred->getTerminator())
-      if (Instruction *Prev = Term->getPrevNode())
-        if (isBarrierCall(Prev))
-          return true;
+    if (Instruction *Prev = Pred->getTerminator()->getPrevNode())
+      return isBarrierCall(Prev);
   return false;
 }
 
-static void ensureBarrierBeforeConditionalBranch(CondBrInst *BI, Module &M,
-                                                 bool &Changed) {
-  auto *Parent = BI->getParent();
+static bool ensureBarrierBeforeConditionalBranch(CondBrInst *BI) {
+  BasicBlock *Parent = BI->getParent();
   if (Instruction *Prev = BI->getPrevNode())
     if (isBarrierCall(Prev))
-      return;
+      return false;
   if (predecessorEndsWithBarrier(Parent))
-    return;
+    return false;
+  createBarrierAtEnd(*Parent, ".tgbr");
+  return true;
+}
 
-  Parent->splitBasicBlock(BI, Parent->getName() + ".tgbr");
-  IRBuilder<> B(Parent->getTerminator());
-  createBarrier(B, M);
-  Changed = true;
+/// Puts a barrier before each access of BB that IsSecond holds for and that
+/// follows an access IsFirst holds for with no barrier between them. Returns
+/// whether BB ends with an IsFirst access that no barrier follows.
+static bool separateAccesses(BasicBlock &BB,
+                             function_ref<bool(const Instruction *)> IsFirst,
+                             function_ref<bool(const Instruction *)> IsSecond,
+                             bool &Changed) {
+  bool SeenUnguarded = false;
+  for (Instruction &I : BB) {
+    if (IsFirst(&I)) {
+      SeenUnguarded = true;
+    } else if (isBarrierCall(&I)) {
+      SeenUnguarded = false;
+    } else if (IsSecond(&I) && SeenUnguarded) {
+      createBarrier(&I);
+      Changed = true;
+      SeenUnguarded = false;
+    }
+  }
+  return SeenUnguarded;
 }
 
 /// The parameters of kernel F that !air.kernel describes as the thread's index
 /// (not the threadgroup's: that is one value for all the threads a barrier syncs).
 static SmallVector<unsigned, 2> perThreadKernelArgs(Function &F, Module &M) {
   SmallVector<unsigned, 2> Out;
-  NamedMDNode *Kernels = M.getNamedMetadata("air.kernel");
+  NamedMDNode *Kernels = M.getNamedMetadata(air::KernelMD);
   if (!Kernels)
     return Out;
   for (MDNode *K : Kernels->operands()) {
-    if (K->getNumOperands() < 3 || mdconst::dyn_extract_or_null<Function>(K->getOperand(0)) != &F)
+    if (K->getNumOperands() < 3 ||
+        mdconst::dyn_extract_or_null<Function>(K->getOperand(0)) != &F)
       continue;
-    auto *Args = dyn_cast_or_null<MDNode>(K->getOperand(K->getNumOperands() - 1));
+    auto *Args =
+        dyn_cast_or_null<MDNode>(K->getOperand(K->getNumOperands() - 1));
     if (!Args)
       continue;
     for (const MDOperand &A : Args->operands()) {
@@ -115,10 +134,10 @@ static SmallVector<unsigned, 2> perThreadKernelArgs(Function &F, Module &M) {
       if (!Idx || !Role || Idx->getZExtValue() >= F.arg_size())
         continue;
       StringRef R = Role->getString();
-      if (R == "air.thread_position_in_threadgroup" ||
-          R == "air.thread_position_in_grid" ||
-          R == "air.thread_index_in_threadgroup" ||
-          R == "air.thread_index_in_simdgroup")
+      if (R == air::ThreadPositionInThreadgroup ||
+          R == air::ThreadPositionInGrid ||
+          R == air::ThreadIndexInThreadgroup ||
+          R == air::ThreadIndexInSimdgroup)
         Out.push_back(Idx->getZExtValue());
     }
   }
@@ -132,7 +151,7 @@ static SmallVector<unsigned, 2> perThreadKernelArgs(Function &F, Module &M) {
 static bool mayDifferBetweenThreads(const Instruction &I) {
   if (auto *L = dyn_cast<LoadInst>(&I))
     return L->getPointerAddressSpace() != metal::AS::Constant;
-  if (isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I))
+  if (isa<AtomicRMWInst, AtomicCmpXchgInst>(I))
     return true;
   auto *CI = dyn_cast<CallInst>(&I);
   if (!CI)
@@ -160,8 +179,7 @@ static bool coalesceBarriers(Function &F) {
           PrevBarrier = &I;
         continue;
       }
-      if (isTGStore(&I) || isTGLoad(&I) || isa<CallInst>(I) ||
-          I.mayReadOrWriteMemory())
+      if (isa<CallInst>(I) || I.mayReadOrWriteMemory())
         PrevBarrier = nullptr;
     }
     for (Instruction *I : ToErase) {
@@ -296,23 +314,16 @@ static bool tgBarrierInsert(Module &M) {
           !uniformlyExecuted(&BB))
         continue;
       bool BarrierActive = false;
-      for (auto It = BB.begin(); It != BB.end(); ++It) {
-        if (isBarrierCall(&*It)) {
+      for (Instruction &I : BB) {
+        if (isBarrierCall(&I)) {
           BarrierActive = true;
-          continue;
-        }
-        if (isTGLoad(&*It)) {
+        } else if (isTGLoad(&I)) {
           BarrierActive = false;
-          continue;
+        } else if (isTGStore(&I) && !BarrierActive) {
+          createBarrier(&I);
+          Changed = true;
+          BarrierActive = true;
         }
-        if (!isTGStore(&*It))
-          continue;
-        if (BarrierActive)
-          continue;
-        IRBuilder<> B(&*It);
-        createBarrier(B, M);
-        Changed = true;
-        BarrierActive = true;
       }
     }
 
@@ -325,67 +336,31 @@ static bool tgBarrierInsert(Module &M) {
       // Either successor: the optimizer freely inverts branch polarity.
       if (TGStoreBlocks.count(BI->getSuccessor(0)) ||
           TGStoreBlocks.count(BI->getSuccessor(1)))
-        ensureBarrierBeforeConditionalBranch(BI, M, Changed);
+        Changed |= ensureBarrierBeforeConditionalBranch(BI);
     }
 
     // Strategy 3: WAR hazard - barrier between TG load and TG store.
     for (BasicBlock &BB : F) {
       if (!TGLoadBlocks.count(&BB) || !uniformlyExecuted(&BB))
         continue;
-
-      bool SeenUnguardedLoad = false;
-      for (auto It = BB.begin(); It != BB.end(); ++It) {
-        if (isTGLoad(&*It)) {
-          SeenUnguardedLoad = true;
-        } else if (isBarrierCall(&*It)) {
-          SeenUnguardedLoad = false;
-        } else if (isTGStore(&*It) && SeenUnguardedLoad) {
-          IRBuilder<> B(&*It);
-          createBarrier(B, M);
-          Changed = true;
-          SeenUnguardedLoad = false;
-        }
-      }
-
-      if (!SeenUnguardedLoad)
+      if (!separateAccesses(BB, isTGLoad, isTGStore, Changed))
         continue;
 
-      Instruction *Term = BB.getTerminator();
-      bool SuccHasTGStore = false;
-      for (unsigned I = 0; I < Term->getNumSuccessors(); ++I) {
-        BasicBlock *Succ = Term->getSuccessor(I);
-        if (TGStoreBlocks.count(Succ)) {
-          SuccHasTGStore = true;
-          break;
-        }
-        Instruction *SuccTerm = Succ->getTerminator();
-        if (isa<UncondBrInst, CondBrInst>(SuccTerm)) {
-          for (unsigned J = 0; J < SuccTerm->getNumSuccessors(); ++J) {
-            if (TGStoreBlocks.count(SuccTerm->getSuccessor(J))) {
-              bool SuccHasBarrier = false;
-              for (Instruction &SI : *Succ)
-                if (isBarrierCall(&SI)) {
-                  SuccHasBarrier = true;
-                  break;
-                }
-              if (!SuccHasBarrier)
-                SuccHasTGStore = true;
-            }
-          }
-        }
-      }
-
+      // A TG store in a successor, or in a successor's successor that it
+      // branches to with no barrier.
+      auto HasTGStore = [&](BasicBlock *Succ) {
+        return TGStoreBlocks.count(Succ) != 0;
+      };
+      bool SuccHasTGStore = any_of(successors(&BB), [&](BasicBlock *Succ) {
+        return HasTGStore(Succ) ||
+               (isa<UncondBrInst, CondBrInst>(Succ->getTerminator()) &&
+                any_of(successors(Succ), HasTGStore) &&
+                none_of(*Succ, [](const Instruction &I) {
+                  return isBarrierCall(&I);
+                }));
+      });
       if (SuccHasTGStore) {
-        // Barrier immediately before a conditional branch in the same block
-        // crashes AIR's GPU JIT. Split off so they live in separate blocks.
-        if (isa<CondBrInst>(Term)) {
-          BB.splitBasicBlock(Term, BB.getName() + ".war");
-          IRBuilder<> B(BB.getTerminator());
-          createBarrier(B, M);
-        } else {
-          IRBuilder<> B(Term);
-          createBarrier(B, M);
-        }
+        createBarrierAtEnd(BB, ".war");
         Changed = true;
       }
     }
@@ -395,48 +370,23 @@ static bool tgBarrierInsert(Module &M) {
     for (BasicBlock &BB : F) {
       if (!TGStoreBlocks.count(&BB) || !uniformlyExecuted(&BB))
         continue;
-
-      bool SeenUnguardedStore = false;
-      for (auto It = BB.begin(); It != BB.end(); ++It) {
-        if (isTGStore(&*It)) {
-          SeenUnguardedStore = true;
-        } else if (isBarrierCall(&*It)) {
-          SeenUnguardedStore = false;
-        } else if (isTGLoad(&*It) && SeenUnguardedStore) {
-          IRBuilder<> B(&*It);
-          createBarrier(B, M);
-          Changed = true;
-          SeenUnguardedStore = false;
-        }
-      }
-
-      if (!SeenUnguardedStore)
+      if (!separateAccesses(BB, isTGStore, isTGLoad, Changed))
         continue;
 
       // A TG load in a successor, before any barrier there.
-      Instruction *Term = BB.getTerminator();
-      bool SuccLoadsFirst = false;
-      for (BasicBlock *Succ : successors(&BB)) {
+      bool SuccLoadsFirst = any_of(successors(&BB), [](BasicBlock *Succ) {
         for (Instruction &SI : *Succ) {
           if (isBarrierCall(&SI))
-            break;
-          if (isTGLoad(&SI)) {
-            SuccLoadsFirst = true;
-            break;
-          }
+            return false;
+          if (isTGLoad(&SI))
+            return true;
         }
+        return false;
+      });
+      if (SuccLoadsFirst) {
+        createBarrierAtEnd(BB, ".raw");
+        Changed = true;
       }
-      if (!SuccLoadsFirst)
-        continue;
-      if (isa<CondBrInst>(Term)) {
-        BB.splitBasicBlock(Term, BB.getName() + ".raw");
-        IRBuilder<> B(BB.getTerminator());
-        createBarrier(B, M);
-      } else {
-        IRBuilder<> B(Term);
-        createBarrier(B, M);
-      }
-      Changed = true;
     }
 
     Changed |= coalesceBarriers(F);
@@ -445,21 +395,5 @@ static bool tgBarrierInsert(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses AIRTGBarrierInsertPass::run(Module &M,
-                                                ModuleAnalysisManager &AM) {
-  return tgBarrierInsert(M) ? PreservedAnalyses::none()
-                            : PreservedAnalyses::all();
-}
-
-bool AIRTGBarrierInsertLegacy::runOnModule(Module &M) {
-  return tgBarrierInsert(M);
-}
-
-char AIRTGBarrierInsertLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRTGBarrierInsertLegacy, DEBUG_TYPE,
-                "AIR Threadgroup Barrier Insertion", false, false)
-
-ModulePass *llvm::createAIRTGBarrierInsertLegacyPass() {
-  return new AIRTGBarrierInsertLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRTGBarrierInsert, tgBarrierInsert, DEBUG_TYPE,
+                       "AIR Threadgroup Barrier Insertion")

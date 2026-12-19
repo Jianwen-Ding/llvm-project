@@ -101,43 +101,35 @@ public:
       A = CE->getOperand(0);
       B = CE->getOperand(1);
     }
-    if (Depth < 8) {
-      if (ConstantAdd || match(V, m_Add(m_Value(A), m_Value(B))) ||
-          match(V, m_DisjointOr(m_Value(A), m_Value(B)))) {
-        Split SA = split(A, Depth + 1), SB = split(B, Depth + 1);
-        if (SA.Offset.isZero() && SB.Offset.isZero())
-          return {V, APInt(Bits, 0)};
-        Value *Base = !SA.Base   ? SB.Base
-                      : !SB.Base ? SA.Base
-                                 : binary(Instruction::Add, SA.Base, SB.Base);
-        return {Base, SA.Offset + SB.Offset};
-      }
-      if (match(V, m_Sub(m_Value(A), m_APInt(K)))) {
-        Split SA = split(A, Depth + 1);
-        return {SA.Base, SA.Offset - *K};
-      }
-      if (match(V, m_Shl(m_Value(A), m_APInt(K))) && K->ult(Bits)) {
-        Split SA = split(A, Depth + 1);
-        if (SA.Offset.isZero())
-          return {V, APInt(Bits, 0)};
-        Value *Base =
-            SA.Base ? binary(Instruction::Shl, SA.Base,
-                             ConstantInt::get(V->getType(), *K))
-                    : nullptr;
-        return {Base, SA.Offset.shl(*K)};
-      }
-      if (match(V, m_Mul(m_Value(A), m_APInt(K)))) {
-        Split SA = split(A, Depth + 1);
-        if (SA.Offset.isZero())
-          return {V, APInt(Bits, 0)};
-        Value *Base =
-            SA.Base ? binary(Instruction::Mul, SA.Base,
-                             ConstantInt::get(V->getType(), *K))
-                    : nullptr;
-        return {Base, SA.Offset * *K};
-      }
+    Split Whole{V, APInt(Bits, 0)};
+    if (Depth >= 8)
+      return Whole;
+    if (ConstantAdd || match(V, m_Add(m_Value(A), m_Value(B))) ||
+        match(V, m_DisjointOr(m_Value(A), m_Value(B)))) {
+      Split SA = split(A, Depth + 1), SB = split(B, Depth + 1);
+      if (SA.Offset.isZero() && SB.Offset.isZero())
+        return Whole;
+      Value *Base = !SA.Base   ? SB.Base
+                    : !SB.Base ? SA.Base
+                               : binary(Instruction::Add, SA.Base, SB.Base);
+      return {Base, SA.Offset + SB.Offset};
     }
-    return {V, APInt(Bits, 0)};
+    if (match(V, m_Sub(m_Value(A), m_APInt(K)))) {
+      Split SA = split(A, Depth + 1);
+      return {SA.Base, SA.Offset - *K};
+    }
+    bool IsShl = match(V, m_Shl(m_Value(A), m_APInt(K))) && K->ult(Bits);
+    if (IsShl || match(V, m_Mul(m_Value(A), m_APInt(K)))) {
+      Split SA = split(A, Depth + 1);
+      if (SA.Offset.isZero())
+        return Whole;
+      Value *Base =
+          SA.Base ? binary(IsShl ? Instruction::Shl : Instruction::Mul,
+                           SA.Base, ConstantInt::get(V->getType(), *K))
+                  : nullptr;
+      return {Base, IsShl ? SA.Offset.shl(*K) : SA.Offset * *K};
+    }
+    return Whole;
   }
 };
 
@@ -187,10 +179,8 @@ bool AGXThreadgroupAddresses::runOnFunction(Function &F) {
     Value *V = P->getOperand(0);
     // inttoptr (zext i32 X): X is the 32-bit address
     Value *X = V;
-    if (auto *Z = dyn_cast<ZExtInst>(V))
-      X = Z->getOperand(0);
-    Splitter S(DT, P);
-    Split Sp = S.split(X);
+    match(V, m_ZExt(m_Value(X)));
+    Split Sp = Splitter(DT, P).split(X);
     if (Sp.Offset.isZero() || !Sp.Base)
       continue;
     // the base as a 32-bit pointer directly (inttoptr of the zext to 64 bits

@@ -28,6 +28,10 @@
 namespace llvm {
 namespace metal {
 
+/// What an air.atomic.* function's name says its pointer points to (the
+/// .i32 / .i64 / .f32 suffix); null for another name.
+Type *atomicPointeeFromName(StringRef Name, LLVMContext &Ctx);
+
 Type *atomicPointeeFromUsers(Value *Ptr);
 
 Type *mmaElemFromName(StringRef Name, LLVMContext &Ctx);

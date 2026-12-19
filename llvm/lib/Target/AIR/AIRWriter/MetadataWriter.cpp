@@ -24,8 +24,8 @@ namespace metal {
 
 void MetadataEnumerator::collect(Module &M, ValueEnumerator &E) {
   for (auto &NMD : M.named_metadata())
-    for (unsigned I = 0; I < NMD.getNumOperands(); I++)
-      visitNode(NMD.getOperand(I), E);
+    for (const MDNode *N : NMD.operands())
+      visitNode(N, E);
   // E2a: pick up MDNodes attached to instructions (alias.scope, noalias,
   // tbaa, etc.). Apple's writer threads these through ValueEnumerator;
   // ours did not. Without this pass METADATA_BLOCK has no IDs for the
@@ -33,14 +33,13 @@ void MetadataEnumerator::collect(Module &M, ValueEnumerator &E) {
   for (auto &F : M) {
     if (F.isDeclaration())
       continue;
-    for (auto &BB : F) {
+    for (auto &BB : F)
       for (auto &I : BB) {
         SmallVector<std::pair<unsigned, MDNode *>, 4> MDs;
         I.getAllMetadataOtherThanDebugLoc(MDs);
         for (auto &P : MDs)
           visitNode(P.second, E);
       }
-    }
   }
   // Strings and nodes passed as call arguments (the rounding and exception
   // behavior of a constrained intrinsic, the scope of
@@ -59,10 +58,8 @@ void MetadataEnumerator::collect(Module &M, ValueEnumerator &E) {
 
 void MetadataEnumerator::visitOperand(const Metadata *Op, ValueEnumerator &E) {
   if (auto *S = dyn_cast<MDString>(Op)) {
-    if (!stringMap.count(S)) {
-      stringMap[S] = strings.size();
+    if (stringMap.try_emplace(S, strings.size()).second)
       strings.push_back(S->getString());
-    }
   } else if (auto *N = dyn_cast<MDNode>(Op)) {
     visitNode(N, E);
   }
@@ -83,41 +80,37 @@ void MetadataEnumerator::visitNode(const MDNode *N, ValueEnumerator &E) {
   // `!d = distinct !{!d, ...}`) we MUST reserve the slot before recursing,
   // otherwise we infinite-loop. Non-distinct nodes can keep the original
   // post-order semantics so named-metadata references don't shift.
-  if (N->isDistinct()) {
-    unsigned MyID = nodes.size();
-    nodeMap[N] = MyID;
-    nodes.push_back(N);
-  }
-  for (unsigned I = 0; I < N->getNumOperands(); I++) {
-    auto *Op = N->getOperand(I).get();
-    if (!Op)
-      continue;
-    if (auto *S = dyn_cast<MDString>(Op)) {
-      if (!stringMap.count(S)) {
-        stringMap[S] = strings.size();
-        strings.push_back(S->getString());
-      }
-    } else if (auto *VAM = dyn_cast<ValueAsMetadata>(Op)) {
-      if (!valueMap.count(VAM)) {
-        ValEntry VE;
-        VE.typeIdx = E.typeIdxForValue(VAM->getValue());
-        if (E.globalValueMap.count(VAM->getValue()))
-          VE.valueID = E.globalIdx(VAM->getValue());
-        else if (auto *C = dyn_cast<Constant>(VAM->getValue()))
-          VE.valueID = E.moduleConstIdx(C);
-        else
-          VE.valueID = 0;
-        valueMap[VAM] = values.size();
-        values.push_back(VE);
-      }
-    } else if (auto *Sub = dyn_cast<MDNode>(Op)) {
-      visitNode(Sub, E);
-    }
-  }
-  if (!N->isDistinct()) {
+  auto AddNode = [&] {
     nodeMap[N] = nodes.size();
     nodes.push_back(N);
+  };
+  if (N->isDistinct())
+    AddNode();
+  for (const MDOperand &MDOp : N->operands()) {
+    const Metadata *Op = MDOp.get();
+    if (!Op)
+      continue;
+    auto *VAM = dyn_cast<ValueAsMetadata>(Op);
+    if (!VAM) {
+      visitOperand(Op, E);
+      continue;
+    }
+    if (valueMap.count(VAM))
+      continue;
+    const Value *V = VAM->getValue();
+    ValEntry VE;
+    VE.typeIdx = E.typeIdxForValue(V);
+    if (E.globalValueMap.count(V))
+      VE.valueID = E.globalIdx(V);
+    else if (auto *C = dyn_cast<Constant>(V))
+      VE.valueID = E.moduleConstIdx(C);
+    else
+      VE.valueID = 0;
+    valueMap[VAM] = values.size();
+    values.push_back(VE);
   }
+  if (!N->isDistinct())
+    AddNode();
 }
 
 uint64_t MetadataEnumerator::operandID(const Metadata *Op) const {
@@ -195,13 +188,8 @@ void dropMetadataOutsideAIRKinds(Module &M) {
 
 void emitMetadataKindBlock(BitstreamWriter &W) {
   W.EnterSubblock(bitc::METADATA_KIND_BLOCK_ID, 3);
-  for (unsigned I = 0; I < std::size(Kinds); I++) {
-    SmallVector<uint64_t, 32> V;
-    V.push_back(I);
-    for (const char *P = Kinds[I]; *P; P++)
-      V.push_back((unsigned char)*P);
-    W.EmitRecord(bitc::METADATA_KIND, V);
-  }
+  for (unsigned I = 0; I < std::size(Kinds); I++)
+    emitString(W, bitc::METADATA_KIND, Kinds[I], /*Prefix=*/I);
   W.ExitBlock();
 }
 
@@ -222,8 +210,8 @@ void emitMetadataBlock(BitstreamWriter &W, Module &M, ValueEnumerator &E,
 
   for (auto *N : MD.nodes) {
     SmallVector<uint64_t, 8> Ops;
-    for (unsigned I = 0; I < N->getNumOperands(); I++)
-      Ops.push_back(MD.operandID(N->getOperand(I).get()));
+    for (const MDOperand &Op : N->operands())
+      Ops.push_back(MD.operandID(Op.get()));
     W.EmitRecord(N->isDistinct() ? bitc::METADATA_DISTINCT_NODE
                                  : bitc::METADATA_NODE,
                  Ops);
@@ -232,9 +220,8 @@ void emitMetadataBlock(BitstreamWriter &W, Module &M, ValueEnumerator &E,
   for (auto &NMD : M.named_metadata()) {
     emitString(W, bitc::METADATA_NAME, NMD.getName());
     SmallVector<uint64_t, 4> Ops;
-    for (unsigned I = 0; I < NMD.getNumOperands(); I++)
-      Ops.push_back(MD.strings.size() + MD.values.size() +
-                    MD.nodeMap.lookup(NMD.getOperand(I)));
+    for (const MDNode *N : NMD.operands())
+      Ops.push_back(MD.globalMDID(N));
     W.EmitRecord(bitc::METADATA_NAMED_NODE, Ops);
   }
 

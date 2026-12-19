@@ -55,13 +55,14 @@ bool AGXMCInstLower::lowerOperand(const MachineOperand &MO,
 
 bool AGXMCInstLower::lower(const MachineInstr *MI, MCInst &OutMI) const {
   const AGXInstrInfo *TII = ST.getInstrInfo();
-  int Opcode = TII->pseudoToMCOpcode(MI->getOpcode());
+  unsigned Pseudo = MI->getOpcode();
+  int Opcode = TII->pseudoToMCOpcode(Pseudo);
   if (Opcode < 0)
     return false;
   OutMI.setOpcode(Opcode);
 
   // mov_imm r0l, n.
-  if (MI->getOpcode() == AGX::SET_NEST) {
+  if (Pseudo == AGX::SET_NEST) {
     OutMI.addOperand(MCOperand::createReg(AGX::R0L));
     OutMI.addOperand(MCOperand::createImm(0));
     OutMI.addOperand(MCOperand::createImm(MI->getOperand(0).getImm()));
@@ -78,21 +79,18 @@ bool AGXMCInstLower::lower(const MachineInstr *MI, MCInst &OutMI) const {
                          PseudoDesc.getNumOperands() + 1 + HasCoherency;
 
   // Atomics whose result is unused write no register.
-  if (MI->getOpcode() == AGX::DEVICE_ATOMIC64_NORET ||
-      MI->getOpcode() == AGX::DEVICE_ATOMIC_NORET)
+  bool AtomicNoRet = Pseudo == AGX::DEVICE_ATOMIC64_NORET ||
+                     Pseudo == AGX::DEVICE_ATOMIC_NORET;
+  if (AtomicNoRet)
     OutMI.addOperand(MCOperand::createReg(MCRegister()));
 
   // Bytes into 16-bit halves: the destination is the first low half of the
   // register (pair) they fill.
-  unsigned HalvesOp = MI->getOpcode() == AGX::DEVICE_LOAD_32_H16 ||
-                              MI->getOpcode() == AGX::DEVICE_LOAD_64_H16
-                          ? 0
-                      : MI->getOpcode() == AGX::DEVICE_STORE_32_H16 ||
-                              MI->getOpcode() == AGX::DEVICE_STORE_64_H16
-                          ? 3
-                          : ~0u;
-  bool Pair = MI->getOpcode() == AGX::DEVICE_LOAD_64_H16 ||
-              MI->getOpcode() == AGX::DEVICE_STORE_64_H16;
+  bool PairLoad = Pseudo == AGX::DEVICE_LOAD_64_H16;
+  bool PairStore = Pseudo == AGX::DEVICE_STORE_64_H16;
+  unsigned HalvesOp = Pseudo == AGX::DEVICE_LOAD_32_H16 || PairLoad    ? 0
+                      : Pseudo == AGX::DEVICE_STORE_32_H16 || PairStore ? 3
+                                                                        : ~0u;
   unsigned Idx = 0;
   for (const MachineOperand &MO : MI->operands()) {
     MCOperand MCOp;
@@ -101,7 +99,7 @@ bool AGXMCInstLower::lower(const MachineInstr *MI, MCInst &OutMI) const {
     if (Idx == HalvesOp) {
       const TargetRegisterInfo *TRI = ST.getRegisterInfo();
       MCRegister R = MCOp.getReg();
-      if (Pair)
+      if (PairLoad || PairStore)
         R = TRI->getSubReg(R, AGX::sub0);
       MCOp = MCOperand::createReg(TRI->getSubReg(R, AGX::lo16));
     }
@@ -113,13 +111,12 @@ bool AGXMCInstLower::lower(const MachineInstr *MI, MCInst &OutMI) const {
   // volatile and system-scope accesses (with the f59d / f533 that
   // AGXCodeGenPrepare puts around them).
   if (HasCoherency)
-    OutMI.addOperand(MCOperand::createImm(AGX::isHostCoherentAccess(*MI) ? 3 : 0));
+    OutMI.addOperand(
+        MCOperand::createImm(AGX::isHostCoherentAccess(*MI) ? 3 : 0));
   // Device atomics on parts with several dies must bypass the per-die
   // caches.
-  if ((MI->getOpcode() == AGX::DEVICE_ATOMIC ||
-       MI->getOpcode() == AGX::DEVICE_ATOMIC_CMPXCHG ||
-       MI->getOpcode() == AGX::DEVICE_ATOMIC64_NORET ||
-       MI->getOpcode() == AGX::DEVICE_ATOMIC_NORET) &&
+  if ((Pseudo == AGX::DEVICE_ATOMIC || Pseudo == AGX::DEVICE_ATOMIC_CMPXCHG ||
+       AtomicNoRet) &&
       ST.hasMultiDieCoherency()) {
     int Idx = AGX::getNamedOperandIdx(Opcode, AGX::OpName::coherent);
     OutMI.getOperand(Idx).setImm(OutMI.getOperand(Idx).getImm() | 1);

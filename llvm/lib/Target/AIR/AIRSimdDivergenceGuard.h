@@ -18,7 +18,6 @@
 #define LLVM_LIB_TARGET_AIR_AIRSIMDDIVERGENCEGUARD_H
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
@@ -26,13 +25,6 @@ class AIRSimdDivergenceGuardPass
     : public RequiredPassInfoMixin<AIRSimdDivergenceGuardPass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-};
-
-class AIRSimdDivergenceGuardLegacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  AIRSimdDivergenceGuardLegacy() : ModulePass(ID) {}
-  static char ID;
 };
 
 } // namespace llvm

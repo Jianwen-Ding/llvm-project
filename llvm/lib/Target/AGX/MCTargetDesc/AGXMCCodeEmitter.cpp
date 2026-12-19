@@ -111,6 +111,11 @@ static bool hasPairedOperands(unsigned Opcode) {
          Opcode == AGX::SIMD_MATRIX_FMADD16_g13;
 }
 
+/// The cache hint field of a general purpose register source.
+static unsigned getHint(unsigned Mods) {
+  return (Mods & AGX::SRC_MOD_DISCARD) ? 3 : (Mods & AGX::SRC_MOD_CACHE) ? 2 : 1;
+}
+
 uint64_t AGXMCCodeEmitter::encodeALUSrc(const MCInst &MI,
                                         unsigned OpNo) const {
   unsigned Mods = MI.getOperand(OpNo).getImm();
@@ -136,14 +141,12 @@ uint64_t AGXMCCodeEmitter::encodeALUSrc(const MCInst &MI,
     report(MI, "invalid ALU source register");
     return 0;
   }
-  unsigned Hint = (Mods & AGX::SRC_MOD_DISCARD) ? 3
-                  : (Mods & AGX::SRC_MOD_CACHE) ? 2
-                                                : 1;
   unsigned Size = Info.getSizeInBits();
   if (hasPairedOperands(MI.getOpcode()))
     Size /= 2;
   unsigned SizeFlag = Size == 64 ? 3 : Size == 32 ? 2 : 0;
-  return (Idx & 63) | (Hint << 6) | (SizeFlag << 8) | (((Idx >> 6) & 3) << 10);
+  return (Idx & 63) | (getHint(Mods) << 6) | (SizeFlag << 8) |
+         (((Idx >> 6) & 3) << 10);
 }
 
 static void setOp(APInt &Op, uint64_t V) { Op = APInt(Op.getBitWidth(), V); }
@@ -163,23 +166,18 @@ static bool isMesaLongOnly(unsigned Opcode) {
   }
 }
 
-void AGXMCCodeEmitter::getSrcEncoding(const MCInst &MI, unsigned OpNo,
-                                      APInt &Op, SmallVectorImpl<MCFixup> &,
-                                      const MCSubtargetInfo &) const {
-  setOp(Op, encodeALUSrc(MI, OpNo));
-}
-
-void AGXMCCodeEmitter::getSrc64Encoding(const MCInst &MI, unsigned OpNo,
-                                        APInt &Op, SmallVectorImpl<MCFixup> &,
-                                        const MCSubtargetInfo &) const {
-  setOp(Op, encodeALUSrc(MI, OpNo));
-}
-
-void AGXMCCodeEmitter::getSrc16Encoding(const MCInst &MI, unsigned OpNo,
-                                        APInt &Op, SmallVectorImpl<MCFixup> &,
-                                        const MCSubtargetInfo &) const {
-  setOp(Op, encodeALUSrc(MI, OpNo));
-}
+// The sources in the common layout; they differ in the registers the
+// assembler and the disassembler accept.
+#define AGX_COMMON_SRC_ENCODER(Kind)                                           \
+  void AGXMCCodeEmitter::get##Kind##Encoding(                                  \
+      const MCInst &MI, unsigned OpNo, APInt &Op, SmallVectorImpl<MCFixup> &,  \
+      const MCSubtargetInfo &) const {                                         \
+    setOp(Op, encodeALUSrc(MI, OpNo));                                         \
+  }
+AGX_COMMON_SRC_ENCODER(Src)
+AGX_COMMON_SRC_ENCODER(Src64)
+AGX_COMMON_SRC_ENCODER(Src16)
+#undef AGX_COMMON_SRC_ENCODER
 
 void AGXMCCodeEmitter::getSrcSXEncoding(const MCInst &MI, unsigned OpNo,
                                         APInt &Op, SmallVectorImpl<MCFixup> &,
@@ -236,10 +234,7 @@ void AGXMCCodeEmitter::getCmpselSrcEncoding(const MCInst &MI, unsigned OpNo,
       V = (Idx & 63) | (((Idx >> 8) & 1) << 6) | (0b11 << 7) |
           (((Idx >> 6) & 3) << 9);
     } else {
-      unsigned Hint = (Mods & AGX::SRC_MOD_DISCARD) ? 3
-                      : (Mods & AGX::SRC_MOD_CACHE) ? 2
-                                                    : 1;
-      V = (Idx & 63) | (Hint << 6) | (((Idx >> 6) & 3) << 9);
+      V = (Idx & 63) | (getHint(Mods) << 6) | (((Idx >> 6) & 3) << 9);
     }
   }
   setOp(Op, V);
@@ -473,13 +468,11 @@ void AGXMCCodeEmitter::encodeInstruction(const MCInst &MI,
   // Mesa packs memory instructions in their long form only.
   bool MesaLong = STI.hasFeature(AGX::FeatureMesaISA) &&
                   isMesaLongOnly(MI.getOpcode());
-  if (Short != Long && !MesaLong) {
-    if (Inst.lshr(Short * 8).isZero())
+  if (Short != Long) {
+    if (!MesaLong && Inst.lshr(Short * 8).isZero())
       Size = Short;
     else
       Inst.setBit(AGX::TSFlags::getLengthBit(Desc.TSFlags));
-  } else if (MesaLong && Short != Long) {
-    Inst.setBit(AGX::TSFlags::getLengthBit(Desc.TSFlags));
   }
 
   size_t Start = CB.size();

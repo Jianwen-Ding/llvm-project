@@ -10,30 +10,21 @@
 #include "AIR.h"
 #include "AIRAddressSpaces.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
-#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
-#include "llvm/InitializePasses.h"
-
-#include <climits>
-#include <string>
-#include <utility>
+#include "llvm/Support/MathExtras.h"
 
 using namespace llvm;
 
 #define DEBUG_TYPE "air-scalar-buffer-packing"
-
-namespace {
-// AIR address space numbers.
-constexpr unsigned ASDevice = 1;
-constexpr unsigned ASConstant = 2;
-} // namespace
 
 static std::pair<unsigned, unsigned> scalarSizeAlign(Type *T) {
   if (T->isFloatTy())
@@ -55,9 +46,8 @@ static std::pair<unsigned, unsigned> scalarSizeAlign(Type *T) {
   return {4, 4};
 }
 
-static Type *inferConstPtrLoadType(Function &F, unsigned ParamIdx) {
-  Argument *Arg = F.getArg(ParamIdx);
-  for (User *U : Arg->users())
+static Type *inferConstPtrLoadType(const Argument *Arg) {
+  for (const User *U : Arg->users())
     if (auto *LI = dyn_cast<LoadInst>(U))
       return LI->getType();
   return nullptr;
@@ -67,10 +57,9 @@ static Type *inferConstPtrLoadType(Function &F, unsigned ParamIdx) {
 /// reference (Triton's convention): unused, or only ever loaded directly, all
 /// with one type. Any other use (a GEP, a pointer passed on, ...) makes it a
 /// real constant buffer, which must stay a buffer argument.
-static bool isByRefScalar(Function &F, unsigned ParamIdx) {
-  Argument *Arg = F.getArg(ParamIdx);
+static bool isByRefScalar(const Argument *Arg) {
   Type *Ty = nullptr;
-  for (User *U : Arg->users()) {
+  for (const User *U : Arg->users()) {
     auto *LI = dyn_cast<LoadInst>(U);
     if (!LI || LI->getPointerOperand() != Arg)
       return false;
@@ -81,80 +70,94 @@ static bool isByRefScalar(Function &F, unsigned ParamIdx) {
   return true;
 }
 
+static bool isPointerTo(Type *T, unsigned AS) {
+  return T->isPointerTy() && T->getPointerAddressSpace() == AS;
+}
+
+/// The types of the dead parameters of F's descriptor groups, by parameter.
+///
+/// ── Cross-component coupling (keep in sync with the Python driver) ──
+/// Pattern-matches the flat descriptor layout produced by upstream
+/// Triton's expand_signature. For a no-metadata descriptor this emits
+/// [i64×(2N), i1, i1, i32×N, i64×N] where N = ndim, group_size = 4*N + 2.
+static SmallDenseMap<unsigned, Type *, 16> descriptorTypes(Function &F) {
+  LLVMContext &Ctx = F.getContext();
+  SmallDenseMap<unsigned, Type *, 16> Types;
+  for (unsigned I = 0; I < F.arg_size(); I++) {
+    if (!isPointerTo(F.getArg(I)->getType(), metal::AS::Device))
+      continue;
+    // The constant pointers that follow a device pointer.
+    unsigned GroupStart = I + 1;
+    unsigned Count = 0;
+    while (GroupStart + Count < F.arg_size() &&
+           isPointerTo(F.getArg(GroupStart + Count)->getType(),
+                       metal::AS::Constant))
+      Count++;
+    if (Count < 2 || (Count - 2) % 4 != 0)
+      continue;
+    unsigned Ndim = (Count - 2) / 4;
+    auto PatternType = [&](unsigned Offset) -> Type * {
+      if (Offset < 2 * Ndim)
+        return Type::getInt64Ty(Ctx);
+      if (Offset < 2 * Ndim + 2)
+        return Type::getInt1Ty(Ctx);
+      if (Offset < 3 * Ndim + 2)
+        return Type::getInt32Ty(Ctx);
+      return Type::getInt64Ty(Ctx);
+    };
+    // Every live parameter must be loaded with the size of the pattern's.
+    bool Valid = all_of(seq(Count), [&](unsigned Off) {
+      Type *LiveTy = inferConstPtrLoadType(F.getArg(GroupStart + Off));
+      return !LiveTy || scalarSizeAlign(LiveTy).first ==
+                            scalarSizeAlign(PatternType(Off)).first;
+    });
+    if (Valid)
+      for (unsigned Off = 0; Off < Count; Off++)
+        Types[GroupStart + Off] = PatternType(Off);
+  }
+  return Types;
+}
+
 static bool scalarBufferPacking(Module &M) {
   bool Changed = false;
+  LLVMContext &Ctx = M.getContext();
+  Type *I16 = Type::getInt16Ty(Ctx);
+  Type *I32 = Type::getInt32Ty(Ctx);
+  Type *I64 = Type::getInt64Ty(Ctx);
 
   SmallPtrSet<Function *, 4> CalledFns;
   for (Function &F : M)
-    for (BasicBlock &BB : F)
-      for (Instruction &I : BB)
-        if (auto *CI = dyn_cast<CallInst>(&I))
-          if (auto *Callee = CI->getCalledFunction())
-            CalledFns.insert(Callee);
+    for (Instruction &I : instructions(F))
+      if (auto *CI = dyn_cast<CallInst>(&I))
+        if (auto *Callee = CI->getCalledFunction())
+          CalledFns.insert(Callee);
 
   // The kernels: the uncalled functions, or those marked "air-kernel" where
   // any is; not a function whose address is taken (its signature is its
   // callers').
-  bool Marked = any_of(M, [](Function &F) { return F.hasFnAttribute("air-kernel"); });
+  bool Marked =
+      any_of(M, [](Function &F) { return F.hasFnAttribute("air-kernel"); });
   SmallVector<Function *, 4> Funcs;
   for (Function &F : M)
     if (!F.isDeclaration() && !CalledFns.count(&F) && !F.hasAddressTaken() &&
         (!Marked || F.hasFnAttribute("air-kernel")))
       Funcs.push_back(&F);
 
-  auto hasPrebakedArgMD = [&](Function &F) -> bool {
-    auto *KMD = M.getNamedMetadata("air.kernel");
-    if (!KMD)
-      return false;
-    for (unsigned k = 0; k < KMD->getNumOperands(); k++) {
-      auto *Node = KMD->getOperand(k);
+  // A pre-baked !air.kernel describes the signature as it is.
+  auto HasPrebakedArgMD = [&](Function &F) {
+    auto *KMD = M.getNamedMetadata(air::KernelMD);
+    return KMD && any_of(KMD->operands(), [&](const MDNode *Node) {
       if (Node->getNumOperands() < 1)
-        continue;
+        return false;
       auto *FnMD = dyn_cast_if_present<ValueAsMetadata>(Node->getOperand(0));
-      if (FnMD && FnMD->getValue() == &F)
-        return true;
-    }
-    return false;
+      return FnMD && FnMD->getValue() == &F;
+    });
   };
 
   for (Function *FPtr : Funcs) {
     Function &F = *FPtr;
-
-    if (F.getMetadata("air.argbuf.member_as"))
+    if (F.getMetadata("air.argbuf.member_as") || HasPrebakedArgMD(F))
       continue;
-
-    if (hasPrebakedArgMD(F))
-      continue;
-
-    // Collect system value param indices from pre-baked metadata
-    SmallDenseSet<unsigned, 4> SysValParams;
-    if (auto *KMD = M.getNamedMetadata("air.kernel")) {
-      for (unsigned k = 0; k < KMD->getNumOperands(); k++) {
-        auto *Node = KMD->getOperand(k);
-        if (Node->getNumOperands() < 1)
-          continue;
-        auto *FnMD = dyn_cast_if_present<ValueAsMetadata>(Node->getOperand(0));
-        if (!FnMD || FnMD->getValue() != &F)
-          continue;
-        for (unsigned n = 1; n < Node->getNumOperands(); n++) {
-          auto *Sub = dyn_cast_if_present<MDNode>(Node->getOperand(n));
-          if (!Sub)
-            continue;
-          for (unsigned s = 0; s < Sub->getNumOperands(); s++) {
-            auto *ParamNode = dyn_cast_if_present<MDNode>(Sub->getOperand(s));
-            if (!ParamNode || ParamNode->getNumOperands() < 2)
-              continue;
-            if (auto *Str = dyn_cast<MDString>(ParamNode->getOperand(1)))
-              if (Str->getString().starts_with("air.thread") ||
-                  Str->getString().starts_with("air.threadgroup"))
-                if (auto *Idx =
-                        dyn_cast<ConstantAsMetadata>(ParamNode->getOperand(0)))
-                  SysValParams.insert(
-                      cast<ConstantInt>(Idx->getValue())->getZExtValue());
-          }
-        }
-      }
-    }
 
     struct ScalarParam {
       unsigned OrigIdx;
@@ -164,87 +167,28 @@ static bool scalarBufferPacking(Module &M) {
     };
     SmallVector<ScalarParam, 8> ScalarParams;
 
-    // Identify descriptor groups for type inference of dead params.
-    //
-    // ── Cross-component coupling (keep in sync with the Python driver) ──
-    // Pattern-matches the flat descriptor layout produced by upstream
-    // Triton's expand_signature. For a no-metadata descriptor this emits
-    // [i64×(2N), i1, i1, i32×N, i64×N] where N = ndim, group_size = 4*N + 2.
-    SmallDenseMap<unsigned, Type *, 16> DescriptorTypeForParam;
-    {
-      unsigned i = 0;
-      while (i < F.arg_size()) {
-        Type *T = F.getArg(i)->getType();
-        bool IsDevicePtr =
-            T->isPointerTy() && T->getPointerAddressSpace() == ASDevice;
-        if (IsDevicePtr) {
-          unsigned GroupStart = i + 1;
-          unsigned j = GroupStart;
-          while (j < F.arg_size()) {
-            Type *Tj = F.getArg(j)->getType();
-            if (!Tj->isPointerTy() ||
-                Tj->getPointerAddressSpace() != ASConstant)
-              break;
-            j++;
-          }
-          unsigned Count = j - GroupStart;
-          if (Count >= 2 && (Count - 2) % 4 == 0) {
-            unsigned Ndim = (Count - 2) / 4;
-            auto GetPatternType = [&](unsigned Offset) -> Type * {
-              if (Offset < 2 * Ndim)
-                return Type::getInt64Ty(M.getContext());
-              if (Offset < 2 * Ndim + 2)
-                return Type::getInt1Ty(M.getContext());
-              if (Offset < 3 * Ndim + 2)
-                return Type::getInt32Ty(M.getContext());
-              return Type::getInt64Ty(M.getContext());
-            };
-            bool Valid = true;
-            for (unsigned Off = 0; Off < Count; Off++) {
-              Type *LiveTy = inferConstPtrLoadType(F, GroupStart + Off);
-              if (LiveTy) {
-                auto [LiveSize, _a] = scalarSizeAlign(LiveTy);
-                auto [PatSize, _b] = scalarSizeAlign(GetPatternType(Off));
-                if (LiveSize != PatSize) {
-                  Valid = false;
-                  break;
-                }
-              }
-            }
-            if (Valid) {
-              for (unsigned Off = 0; Off < Count; Off++)
-                DescriptorTypeForParam[GroupStart + Off] = GetPatternType(Off);
-            }
-          }
-        }
-        i++;
-      }
-    }
+    // (The descriptor groups give the types of dead parameters.)
+    SmallDenseMap<unsigned, Type *, 16> DescriptorTypeForParam =
+        descriptorTypes(F);
 
-    for (unsigned i = 0; i < F.arg_size(); i++) {
-      if (SysValParams.count(i))
-        continue;
-      Type *T = F.getArg(i)->getType();
+    for (Argument &A : F.args()) {
+      unsigned I = A.getArgNo();
+      Type *T = A.getType();
       if (T->isPointerTy()) {
-        if (T->getPointerAddressSpace() == ASConstant && isByRefScalar(F, i)) {
-          Type *LoadTy = inferConstPtrLoadType(F, i);
-          if (LoadTy && LoadTy->isPointerTy())
-            LoadTy = Type::getInt64Ty(M.getContext());
-          if (LoadTy) {
-            ScalarParams.push_back({i, LoadTy, true, false});
-          } else {
-            Type *DeadTy = Type::getInt32Ty(M.getContext());
-            auto It = DescriptorTypeForParam.find(i);
-            if (It != DescriptorTypeForParam.end())
-              DeadTy = It->second;
-            ScalarParams.push_back({i, DeadTy, true, true});
-          }
-        }
-        continue;
+        if (T->getPointerAddressSpace() != metal::AS::Constant ||
+            !isByRefScalar(&A))
+          continue;
+        Type *LoadTy = inferConstPtrLoadType(&A);
+        if (LoadTy && LoadTy->isPointerTy())
+          LoadTy = I64;
+        if (LoadTy)
+          ScalarParams.push_back({I, LoadTy, true, false});
+        else
+          ScalarParams.push_back(
+              {I, DescriptorTypeForParam.lookup_or(I, I32), true, true});
+      } else if (!T->isVectorTy() && !T->isAggregateType()) {
+        ScalarParams.push_back({I, T, false, false});
       }
-      if (T->isVectorTy() || T->isAggregateType())
-        continue;
-      ScalarParams.push_back({i, T, false, false});
     }
 
     if (ScalarParams.empty())
@@ -254,41 +198,38 @@ static bool scalarBufferPacking(Module &M) {
     SmallVector<unsigned, 8> FieldOffsets;
     unsigned CurrentOffset = 0;
     for (auto &SP : ScalarParams) {
-      auto [Size, Align_] = scalarSizeAlign(SP.ScalarType);
-      unsigned Padding = (Align_ - (CurrentOffset % Align_)) % Align_;
-      CurrentOffset += Padding;
+      auto [Size, Alignment] = scalarSizeAlign(SP.ScalarType);
+      CurrentOffset = alignTo(CurrentOffset, Alignment);
       FieldOffsets.push_back(CurrentOffset);
       CurrentOffset += Size;
     }
 
     // Use float as the GEP/load element type for typed-pointer consistency
     // (AIR v1 bitcode rejects load type != pointee type).
-    Type *BufElemTy = Type::getFloatTy(M.getContext());
+    Type *BufElemTy = Type::getFloatTy(Ctx);
     unsigned BufElemSize = 4;
 
     SmallDenseSet<unsigned, 8> ScalarIdxSet;
     for (auto &SP : ScalarParams)
       ScalarIdxSet.insert(SP.OrigIdx);
 
+    // The parameters kept, with their attributes, then the buffer.
+    const AttributeList &OldAL = F.getAttributes();
+    AttributeList NewAL =
+        AttributeList::get(Ctx, OldAL.getFnAttrs(), OldAL.getRetAttrs(), {});
     SmallVector<Type *, 8> NewParamTypes;
-    SmallVector<unsigned, 8> OldToNew(F.arg_size(), UINT_MAX);
-    unsigned BufNewIdx = UINT_MAX;
-    unsigned Ni = 0;
-    for (unsigned i = 0; i < F.arg_size(); i++) {
-      if (ScalarIdxSet.count(i))
+    SmallVector<Argument *, 8> KeptArgs;
+    for (Argument &A : F.args()) {
+      if (ScalarIdxSet.count(A.getArgNo()))
         continue;
-      OldToNew[i] = Ni;
-      NewParamTypes.push_back(F.getArg(i)->getType());
-      Ni++;
+      AttributeSet AS = OldAL.getParamAttrs(A.getArgNo());
+      if (AS.hasAttributes())
+        NewAL = NewAL.addParamAttributes(Ctx, NewParamTypes.size(),
+                                         AttrBuilder(Ctx, AS));
+      NewParamTypes.push_back(A.getType());
+      KeptArgs.push_back(&A);
     }
-    BufNewIdx = Ni;
-    NewParamTypes.push_back(
-        PointerType::get(M.getContext(), metal::AS::Device));
-    Ni++;
-
-    SmallVector<std::string, 8> OldArgNames;
-    for (unsigned i = 0; i < F.arg_size(); i++)
-      OldArgNames.push_back(F.getArg(i)->getName().str());
+    NewParamTypes.push_back(PointerType::get(Ctx, metal::AS::Device));
 
     auto *NewFTy = FunctionType::get(F.getFunctionType()->getReturnType(),
                                      NewParamTypes, false);
@@ -297,279 +238,115 @@ static bool scalarBufferPacking(Module &M) {
     NewF->copyAttributesFrom(&F);
     NewF->copyMetadata(&F, 0);
     NewF->splice(NewF->begin(), &F);
+    NewF->setAttributes(NewAL);
 
-    {
-      const AttributeList &OldAL = F.getAttributes();
-      AttributeList NewAL = AttributeList::get(
-          M.getContext(), OldAL.getFnAttrs(), OldAL.getRetAttrs(), {});
-      for (unsigned i = 0; i < F.arg_size(); i++) {
-        if (ScalarIdxSet.count(i))
-          continue;
-        AttributeSet AS = OldAL.getParamAttrs(i);
-        if (AS.hasAttributes())
-          NewAL = NewAL.addParamAttributes(M.getContext(), OldToNew[i],
-                                           AttrBuilder(M.getContext(), AS));
-      }
-      NewF->setAttributes(NewAL);
+    for (auto [OldArg, NewArg] : zip(KeptArgs, NewF->args())) {
+      NewArg.setName(OldArg->getName());
+      OldArg->replaceAllUsesWith(&NewArg);
     }
 
-    for (unsigned i = 0; i < F.arg_size(); i++) {
-      if (ScalarIdxSet.count(i))
-        continue;
-      Argument *OldArg = F.getArg(i);
-      Argument *NewArg = NewF->getArg(OldToNew[i]);
-      NewArg->setName(OldArgNames[i]);
-      OldArg->replaceAllUsesWith(NewArg);
-    }
-
-    Argument *BufArg = NewF->getArg(BufNewIdx);
+    Argument *BufArg = NewF->getArg(KeptArgs.size());
     BufArg->setName("_scalar_buf");
 
-    BasicBlock &EntryBB = NewF->getEntryBlock();
+    // The loads of the scalars, for the entry.
     SmallVector<Instruction *, 16> Preamble;
+    auto Emit = [&](Instruction *I) {
+      Preamble.push_back(I);
+      return I;
+    };
+    // The 32-bit word at GepIdx, as the buffer's float.
+    auto LoadWord = [&](unsigned GepIdx, const Twine &GepName,
+                        const Twine &Name) {
+      auto *Gep = Emit(GetElementPtrInst::CreateInBounds(
+          BufElemTy, BufArg, ConstantInt::get(I64, GepIdx), GepName));
+      return Emit(new LoadInst(BufElemTy, Gep, Name, false, Align(4)));
+    };
+    auto Cast = [&](Instruction::CastOps Op, Value *V, Type *Ty,
+                    const Twine &Name) {
+      return Emit(CastInst::Create(Op, V, Ty, Name));
+    };
 
-    for (unsigned j = 0; j < ScalarParams.size(); j++) {
-      auto &SP = ScalarParams[j];
+    for (auto [SP, FieldOffset] : zip(ScalarParams, FieldOffsets)) {
       Argument *OldArg = F.getArg(SP.OrigIdx);
-      std::string Name = OldArgNames[SP.OrigIdx];
-      if (SP.IsConstPtr && Name.size() > 4 &&
-          Name.substr(Name.size() - 4) == "_ptr")
-        Name = Name.substr(0, Name.size() - 4);
-
       if (SP.IsDead) {
-        if (!OldArg->use_empty())
-          OldArg->replaceAllUsesWith(UndefValue::get(OldArg->getType()));
+        OldArg->replaceAllUsesWith(UndefValue::get(OldArg->getType()));
         continue;
       }
 
-      unsigned GepIdx = FieldOffsets[j] / BufElemSize;
+      StringRef Name = OldArg->getName();
+      if (SP.IsConstPtr && Name.size() > 4)
+        Name.consume_back("_ptr");
+      unsigned GepIdx = FieldOffset / BufElemSize;
+      Type *Ty = SP.ScalarType;
+      // The i64 of the 32-bit word Lo32 and the word after it.
+      auto Load64 = [&](Value *Lo32, const Twine &ResultName) {
+        Value *Lo = Cast(Instruction::ZExt, Lo32, I64, Name + "_lo64");
+        Value *HiRaw = LoadWord(GepIdx + 1, Name + "_gep_hi", Name + "_hi_raw");
+        Value *Hi32 = Cast(Instruction::BitCast, HiRaw, I32, Name + "_hi32");
+        Value *Hi = Cast(Instruction::ZExt, Hi32, I64, Name + "_hi64");
+        Value *Shifted = Emit(BinaryOperator::Create(
+            Instruction::Shl, Hi, ConstantInt::get(I64, 32), Name + "_shift"));
+        return Emit(BinaryOperator::Create(Instruction::Or, Shifted, Lo,
+                                           ResultName));
+      };
 
-      auto *Gep = GetElementPtrInst::CreateInBounds(
-          BufElemTy, BufArg,
-          ConstantInt::get(Type::getInt64Ty(M.getContext()), GepIdx),
-          Name + "_gep");
-      Preamble.push_back(Gep);
-
-      Value *Loaded;
-      if (SP.ScalarType == BufElemTy) {
-        auto *Ld = new LoadInst(BufElemTy, Gep, Name, false, Align(4));
-        Preamble.push_back(Ld);
-        Loaded = Ld;
+      Value *Loaded = LoadWord(GepIdx, Name + "_gep",
+                               Ty == BufElemTy ? Name : Name + "_raw");
+      if (Ty == BufElemTy) {
+        // The word itself.
+      } else if (Ty->getScalarSizeInBits() == 32) {
+        Loaded = Cast(Instruction::BitCast, Loaded, Ty, Name);
       } else {
-        unsigned ScalarBits = SP.ScalarType->getScalarSizeInBits();
-        if (SP.ScalarType->isPointerTy()) {
-          // Pointer: load two i32 words, combine to i64, then inttoptr.
-          auto *RawLoad =
-              new LoadInst(BufElemTy, Gep, Name + "_raw", false, Align(4));
-          Preamble.push_back(RawLoad);
-          auto *LoI32 = CastInst::Create(Instruction::BitCast, RawLoad,
-                                         Type::getInt32Ty(M.getContext()),
-                                         Name + "_lo32");
-          Preamble.push_back(LoI32);
-          auto *LoI64 = CastInst::Create(Instruction::ZExt, LoI32,
-                                         Type::getInt64Ty(M.getContext()),
-                                         Name + "_lo64");
-          Preamble.push_back(LoI64);
-
-          auto *GepHi = GetElementPtrInst::CreateInBounds(
-              BufElemTy, BufArg,
-              ConstantInt::get(Type::getInt64Ty(M.getContext()), GepIdx + 1),
-              Name + "_gep_hi");
-          Preamble.push_back(GepHi);
-          auto *HiRaw =
-              new LoadInst(BufElemTy, GepHi, Name + "_hi_raw", false, Align(4));
-          Preamble.push_back(HiRaw);
-          auto *HiI32 = CastInst::Create(Instruction::BitCast, HiRaw,
-                                         Type::getInt32Ty(M.getContext()),
-                                         Name + "_hi32");
-          Preamble.push_back(HiI32);
-          auto *HiI64 = CastInst::Create(Instruction::ZExt, HiI32,
-                                         Type::getInt64Ty(M.getContext()),
-                                         Name + "_hi64");
-          Preamble.push_back(HiI64);
-          auto *Shifted = BinaryOperator::Create(
-              Instruction::Shl, HiI64,
-              ConstantInt::get(Type::getInt64Ty(M.getContext()), 32),
-              Name + "_shift");
-          Preamble.push_back(Shifted);
-          auto *Combined = BinaryOperator::Create(Instruction::Or, Shifted,
-                                                  LoI64, Name + "_i64");
-          Preamble.push_back(Combined);
-          auto *Ptr = CastInst::Create(Instruction::IntToPtr, Combined,
-                                       SP.ScalarType, Name);
-          Preamble.push_back(Ptr);
-          Loaded = Ptr;
-        } else if (ScalarBits == 32) {
-          auto *RawLoad =
-              new LoadInst(BufElemTy, Gep, Name + "_raw", false, Align(4));
-          Preamble.push_back(RawLoad);
-          auto *Cast = CastInst::Create(Instruction::BitCast, RawLoad,
-                                        SP.ScalarType, Name);
-          Preamble.push_back(Cast);
-          Loaded = Cast;
+        Value *AsI32 = Cast(Instruction::BitCast, Loaded, I32, Name + "_i32");
+        if (Ty->isIntegerTy()) {
+          // (Not 32 bits wide: those are handled above.)
+          Loaded = Ty->getIntegerBitWidth() > 32
+                       ? Load64(AsI32, Name)
+                       : Cast(Instruction::Trunc, AsI32, Ty, Name);
+        } else if (Ty->isHalfTy() || Ty->isBFloatTy()) {
+          Value *AsI16 = Cast(Instruction::Trunc, AsI32, I16, Name + "_i16");
+          Loaded = Cast(Instruction::BitCast, AsI16, Ty, Name);
+        } else if (Ty->isDoubleTy()) {
+          Loaded = Cast(Instruction::BitCast, Load64(AsI32, Name + "_bits"), Ty,
+                        Name);
         } else {
-          auto *RawLoad =
-              new LoadInst(BufElemTy, Gep, Name + "_raw", false, Align(4));
-          Preamble.push_back(RawLoad);
-          auto *AsI32 =
-              CastInst::Create(Instruction::BitCast, RawLoad,
-                               Type::getInt32Ty(M.getContext()), Name + "_i32");
-          Preamble.push_back(AsI32);
-          if (SP.ScalarType->isIntegerTy()) {
-            unsigned TargetBits = SP.ScalarType->getIntegerBitWidth();
-            if (TargetBits > 32) {
-              // i64: combine two float loads (lo, hi).
-              auto *LoI32 = AsI32;
-              auto *LoI64 = CastInst::Create(Instruction::ZExt, LoI32,
-                                             Type::getInt64Ty(M.getContext()),
-                                             Name + "_lo64");
-              Preamble.push_back(LoI64);
-
-              auto *GepHi = GetElementPtrInst::CreateInBounds(
-                  BufElemTy, BufArg,
-                  ConstantInt::get(Type::getInt64Ty(M.getContext()),
-                                   GepIdx + 1),
-                  Name + "_gep_hi");
-              Preamble.push_back(GepHi);
-              auto *HiRaw = new LoadInst(BufElemTy, GepHi, Name + "_hi_raw",
-                                         false, Align(4));
-              Preamble.push_back(HiRaw);
-              auto *HiI32 = CastInst::Create(Instruction::BitCast, HiRaw,
-                                             Type::getInt32Ty(M.getContext()),
-                                             Name + "_hi32");
-              Preamble.push_back(HiI32);
-              auto *HiI64 = CastInst::Create(Instruction::ZExt, HiI32,
-                                             Type::getInt64Ty(M.getContext()),
-                                             Name + "_hi64");
-              Preamble.push_back(HiI64);
-
-              auto *Shifted = BinaryOperator::Create(
-                  Instruction::Shl, HiI64,
-                  ConstantInt::get(Type::getInt64Ty(M.getContext()), 32),
-                  Name + "_shift");
-              Preamble.push_back(Shifted);
-              auto *Combined =
-                  BinaryOperator::Create(Instruction::Or, Shifted, LoI64, Name);
-              Preamble.push_back(Combined);
-              Loaded = Combined;
-            } else {
-              Instruction::CastOps Op;
-              if (TargetBits < 32)
-                Op = Instruction::Trunc;
-              else
-                Op = Instruction::BitCast;
-              auto *Conv = CastInst::Create(Op, AsI32, SP.ScalarType, Name);
-              Preamble.push_back(Conv);
-              Loaded = Conv;
-            }
-          } else if (SP.ScalarType->isHalfTy() || SP.ScalarType->isBFloatTy()) {
-            auto *AsI16 = CastInst::Create(Instruction::Trunc, AsI32,
-                                           Type::getInt16Ty(M.getContext()),
-                                           Name + "_i16");
-            Preamble.push_back(AsI16);
-            auto *Cast = CastInst::Create(Instruction::BitCast, AsI16,
-                                          SP.ScalarType, Name);
-            Preamble.push_back(Cast);
-            Loaded = Cast;
-          } else if (SP.ScalarType->isDoubleTy()) {
-            auto *LoI64 = CastInst::Create(Instruction::ZExt, AsI32,
-                                           Type::getInt64Ty(M.getContext()),
-                                           Name + "_lo64");
-            Preamble.push_back(LoI64);
-            auto *GepHi = GetElementPtrInst::CreateInBounds(
-                BufElemTy, BufArg,
-                ConstantInt::get(Type::getInt64Ty(M.getContext()), GepIdx + 1),
-                Name + "_gep_hi");
-            Preamble.push_back(GepHi);
-            auto *HiRaw = new LoadInst(BufElemTy, GepHi, Name + "_hi_raw",
-                                       false, Align(4));
-            Preamble.push_back(HiRaw);
-            auto *HiI32 = CastInst::Create(Instruction::BitCast, HiRaw,
-                                           Type::getInt32Ty(M.getContext()),
-                                           Name + "_hi32");
-            Preamble.push_back(HiI32);
-            auto *HiI64 = CastInst::Create(Instruction::ZExt, HiI32,
-                                           Type::getInt64Ty(M.getContext()),
-                                           Name + "_hi64");
-            Preamble.push_back(HiI64);
-            auto *Shifted = BinaryOperator::Create(
-                Instruction::Shl, HiI64,
-                ConstantInt::get(Type::getInt64Ty(M.getContext()), 32),
-                Name + "_shift");
-            Preamble.push_back(Shifted);
-            auto *Combined = BinaryOperator::Create(Instruction::Or, Shifted,
-                                                    LoI64, Name + "_bits");
-            Preamble.push_back(Combined);
-            auto *Cast = CastInst::Create(Instruction::BitCast, Combined,
-                                          SP.ScalarType, Name);
-            Preamble.push_back(Cast);
-            Loaded = Cast;
-          } else {
-            auto *Conv = CastInst::Create(Instruction::BitCast, AsI32,
-                                          SP.ScalarType, Name);
-            Preamble.push_back(Conv);
-            Loaded = Conv;
-          }
+          Loaded = Cast(Instruction::BitCast, AsI32, Ty, Name);
         }
       }
 
-      Value *Load = Loaded;
-
       if (SP.IsConstPtr) {
-        SmallVector<LoadInst *, 4> OldLoads;
-        for (User *U : OldArg->users())
-          if (auto *LI = dyn_cast<LoadInst>(U))
-            OldLoads.push_back(LI);
-        for (LoadInst *LI : OldLoads) {
-          LI->replaceAllUsesWith(Load);
-          LI->eraseFromParent();
-        }
-        if (!OldArg->use_empty())
-          OldArg->replaceAllUsesWith(UndefValue::get(OldArg->getType()));
+        for (User *U : make_early_inc_range(OldArg->users()))
+          if (auto *LI = dyn_cast<LoadInst>(U)) {
+            LI->replaceAllUsesWith(Loaded);
+            LI->eraseFromParent();
+          }
+        OldArg->replaceAllUsesWith(UndefValue::get(OldArg->getType()));
       } else {
-        OldArg->replaceAllUsesWith(Load);
+        OldArg->replaceAllUsesWith(Loaded);
       }
     }
 
     // Insert preamble at entry in original order.
-    for (Instruction *I : llvm::reverse(Preamble))
+    BasicBlock &EntryBB = NewF->getEntryBlock();
+    for (Instruction *I : reverse(Preamble))
       I->insertBefore(EntryBB, EntryBB.begin());
 
     // Update metadata references to point at the new function.
     for (NamedMDNode &NMD : M.named_metadata())
-      for (unsigned i = 0; i < NMD.getNumOperands(); i++) {
-        MDNode *Node = NMD.getOperand(i);
-        for (unsigned j = 0; j < Node->getNumOperands(); j++)
+      for (MDNode *Node : NMD.operands())
+        for (unsigned J = 0; J < Node->getNumOperands(); J++)
           if (auto *VMD =
-                  dyn_cast_if_present<ValueAsMetadata>(Node->getOperand(j)))
+                  dyn_cast_if_present<ValueAsMetadata>(Node->getOperand(J)))
             if (VMD->getValue() == &F)
-              Node->replaceOperandWith(j, ValueAsMetadata::get(NewF));
-      }
+              Node->replaceOperandWith(J, ValueAsMetadata::get(NewF));
 
-    std::string FName = F.getName().str();
+    NewF->takeName(&F);
     F.eraseFromParent();
-    NewF->setName(FName);
     Changed = true;
   }
 
   return Changed;
 }
 
-PreservedAnalyses AIRScalarBufferPackingPass::run(Module &M,
-                                                  ModuleAnalysisManager &AM) {
-  return scalarBufferPacking(M) ? PreservedAnalyses::none()
-                                : PreservedAnalyses::all();
-}
-
-bool AIRScalarBufferPackingLegacy::runOnModule(Module &M) {
-  return scalarBufferPacking(M);
-}
-
-char AIRScalarBufferPackingLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRScalarBufferPackingLegacy, DEBUG_TYPE,
-                "AIR Scalar Buffer Packing", false, false)
-
-ModulePass *llvm::createAIRScalarBufferPackingLegacyPass() {
-  return new AIRScalarBufferPackingLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRScalarBufferPacking, scalarBufferPacking, DEBUG_TYPE,
+                       "AIR Scalar Buffer Packing")

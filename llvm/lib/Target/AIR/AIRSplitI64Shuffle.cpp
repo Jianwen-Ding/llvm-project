@@ -7,15 +7,16 @@
 //===----------------------------------------------------------------------===//
 
 #include "AIRSplitI64Shuffle.h"
-#include "AIRKernelParams.h"
 #include "AIR.h"
+#include "AIRKernelParams.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/AIR.h"
 #include "llvm/IR/Constants.h"
-#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
@@ -33,9 +34,6 @@ static bool isI64ShuffleDecl(const Function &F) {
   return F.isDeclaration() && F.getName().starts_with(kShufflePrefix) &&
          F.getName().ends_with(kI64Suffix);
 }
-
-
-static constexpr StringLiteral kSimdlaneName("air.thread_index_in_simdgroup");
 
 // Whether V has the same value in every thread: constants, buffer pointers and
 // what is computed from them only (loads from the constant address space at a
@@ -65,10 +63,10 @@ static bool isUniform(Value *V, unsigned Depth = 0) {
 // into a parameter (the kernel's, passed down to F when F is a function it
 // calls).
 static Value *simdLane(Function *F) {
-  Module &M = *F->getParent();
   IRBuilder<> B(&*F->getEntryBlock().getFirstInsertionPt());
-  return B.CreateCall(
-      M.getOrInsertFunction(kSimdlaneName, B.getInt32Ty()), {}, "simdlane");
+  return B.CreateCall(F->getParent()->getOrInsertFunction(
+                          air::ThreadIndexInSimdgroup, B.getInt32Ty()),
+                      {}, "simdlane");
 }
 
 // Metal takes the delta of air.simd_shuffle_{up,down,xor} (and of the quad
@@ -90,8 +88,7 @@ static bool perLaneRelativeShuffles(Module &M) {
               CI->arg_size() == 2 && !isUniform(CI->getArgOperand(1)))
             Calls[&F].push_back(CI);
         }
-  for (auto &[FKey, FCalls] : Calls) {
-    Function *F = FKey;
+  for (auto &[F, FCalls] : Calls) {
     Value *Lane = simdLane(F);
     for (CallInst *CI : FCalls) {
       StringRef N = CI->getCalledFunction()->getName();
@@ -109,11 +106,8 @@ static bool perLaneRelativeShuffles(Module &M) {
       if (Op == "up") {
         Src = B.CreateSub(Pos, D);
         Ok = B.CreateICmpUGE(Pos, D);
-      } else if (Op == "down") {
-        Src = B.CreateAdd(Pos, D);
-        Ok = B.CreateICmpULT(Src, B.getInt32(Width));
       } else {
-        Src = B.CreateXor(Pos, D);
+        Src = Op == "down" ? B.CreateAdd(Pos, D) : B.CreateXor(Pos, D);
         Ok = B.CreateICmpULT(Src, B.getInt32(Width));
       }
       Value *Idx = B.CreateTrunc(B.CreateSelect(Ok, Src, Pos), B.getInt16Ty(),
@@ -148,12 +142,11 @@ static bool splitI64Shuffle(Module &M) {
 
   SmallVector<CallInst *, 16> Calls;
   for (Function &F : M)
-    for (BasicBlock &BB : F)
-      for (Instruction &I : BB)
-        if (auto *CI = dyn_cast<CallInst>(&I))
-          if (Function *Callee = CI->getCalledFunction())
-            if (isI64ShuffleDecl(*Callee))
-              Calls.push_back(CI);
+    for (Instruction &I : instructions(F))
+      if (auto *CI = dyn_cast<CallInst>(&I))
+        if (Function *Callee = CI->getCalledFunction())
+          if (isI64ShuffleDecl(*Callee))
+            Calls.push_back(CI);
 
   for (CallInst *CI : Calls) {
     // Swap the trailing ".i64" for ".v2i32"; the JIT accepts the vector form.
@@ -175,31 +168,12 @@ static bool splitI64Shuffle(Module &M) {
     CI->eraseFromParent();
   }
 
-  SmallVector<Function *, 4> DeadDecls;
-  for (Function &F : M)
+  for (Function &F : make_early_inc_range(M))
     if (isI64ShuffleDecl(F) && F.use_empty())
-      DeadDecls.push_back(&F);
-  for (Function *F : DeadDecls)
-    F->eraseFromParent();
+      F.eraseFromParent();
 
   return Changed || !Calls.empty();
 }
 
-PreservedAnalyses AIRSplitI64ShufflePass::run(Module &M,
-                                                ModuleAnalysisManager &AM) {
-  return splitI64Shuffle(M) ? PreservedAnalyses::none()
-                            : PreservedAnalyses::all();
-}
-
-bool AIRSplitI64ShuffleLegacy::runOnModule(Module &M) {
-  return splitI64Shuffle(M);
-}
-
-char AIRSplitI64ShuffleLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRSplitI64ShuffleLegacy, DEBUG_TYPE,
-                "AIR rewrite i64 simd shuffle to v2i32", false, false)
-
-ModulePass *llvm::createAIRSplitI64ShuffleLegacyPass() {
-  return new AIRSplitI64ShuffleLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRSplitI64Shuffle, splitI64Shuffle, DEBUG_TYPE,
+                       "AIR rewrite i64 simd shuffle to v2i32")

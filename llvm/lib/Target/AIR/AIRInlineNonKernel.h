@@ -17,7 +17,6 @@
 #define LLVM_LIB_TARGET_AIR_AIRINLINENONKERNEL_H
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
@@ -27,14 +26,6 @@ class AIRInlineNonKernelPass
     : public RequiredPassInfoMixin<AIRInlineNonKernelPass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-};
-
-/// Legacy-PM wrapper so the pass runs from TargetPassConfig under `llc`.
-class AIRInlineNonKernelLegacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  AIRInlineNonKernelLegacy() : ModulePass(ID) {}
-  static char ID;
 };
 
 } // namespace llvm

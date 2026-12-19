@@ -175,6 +175,15 @@ struct Job {
   uint64_t CodeBytes = 0;
 };
 
+/// Starts a line of J's log: "<input>(<entry>): error: " or "... warning: ".
+static void logPrefix(raw_ostream &OS, Job &J, bool IsError) {
+  OS << J.U->Input;
+  if (!J.U->Entry.empty())
+    OS << "(" << J.U->Entry << ")";
+  OS << ": " << (IsError ? "error: " : "warning: ");
+  J.Failed |= IsError;
+}
+
 /// Diagnostics of one job, collected to be printed in job order.
 struct CollectingHandler : DiagnosticHandler {
   Job &J;
@@ -183,17 +192,27 @@ struct CollectingHandler : DiagnosticHandler {
     if (DI.getSeverity() == DS_Remark || DI.getSeverity() == DS_Note)
       return true;
     raw_string_ostream OS(J.Log);
-    OS << J.U->Input;
-    if (!J.U->Entry.empty())
-      OS << "(" << J.U->Entry << ")";
-    OS << ": "
-       << (DI.getSeverity() == DS_Error ? "error: " : "warning: ");
+    logPrefix(OS, J, DI.getSeverity() == DS_Error);
     DiagnosticPrinterRawOStream DP(OS);
     DI.print(DP);
     OS << "\n";
-    if (DI.getSeverity() == DS_Error)
-      J.Failed = true;
     return true;
+  }
+};
+
+/// The analysis managers of a pass pipeline, registered with each other.
+struct AnalysisManagers {
+  LoopAnalysisManager LAM;
+  FunctionAnalysisManager FAM;
+  CGSCCAnalysisManager CGAM;
+  ModuleAnalysisManager MAM;
+
+  void registerWith(PassBuilder &PB) {
+    PB.registerModuleAnalyses(MAM);
+    PB.registerCGSCCAnalyses(CGAM);
+    PB.registerFunctionAnalyses(FAM);
+    PB.registerLoopAnalyses(LAM);
+    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
   }
 };
 
@@ -361,9 +380,18 @@ static Expected<ObjectCode> objectCode(StringRef Object, StringRef Path) {
   return std::move(C);
 }
 
-static Error writeBytes(StringRef Path, StringRef Bytes) {
+static bool isTextOutput() {
+  return EmitKind == Emit::Asm || EmitKind == Emit::LLVM;
+}
+
+static raw_ostream &errorOS() {
+  return WithColor::error(errs(), "llvm-air2agx");
+}
+
+static Error writeBytes(StringRef Path, StringRef Bytes,
+                        sys::fs::OpenFlags Flags = sys::fs::OF_None) {
   std::error_code EC;
-  ToolOutputFile Out(Path, EC, sys::fs::OF_None);
+  ToolOutputFile Out(Path, EC, Flags);
   if (EC)
     return createStringError(EC, Path + ": " + EC.message());
   Out.os() << Bytes;
@@ -414,11 +442,8 @@ static void runJob(Job &J) {
   Ctx.setDiagnosticHandler(std::make_unique<CollectingHandler>(J));
   auto Fail = [&](const Twine &Msg) {
     raw_string_ostream OS(J.Log);
-    OS << J.U->Input;
-    if (!J.U->Entry.empty())
-      OS << "(" << J.U->Entry << ")";
-    OS << ": error: " << Msg << "\n";
-    J.Failed = true;
+    logPrefix(OS, J, /*IsError=*/true);
+    OS << Msg << "\n";
   };
 
   // The module keeps the data layout it has: AIR's, until agx-lower-air gives
@@ -480,22 +505,15 @@ static void runJob(Job &J) {
       Fail("the AIR target is needed to emulate double precision: " + AIRErr);
       return;
     }
-    LoopAnalysisManager LAM;
-    FunctionAnalysisManager FAM;
-    CGSCCAnalysisManager CGAM;
-    ModuleAnalysisManager MAM;
+    AnalysisManagers AM;
     PassBuilder PB(Ctx, ATM.get());
-    PB.registerModuleAnalyses(MAM);
-    PB.registerCGSCCAnalyses(CGAM);
-    PB.registerFunctionAnalyses(FAM);
-    PB.registerLoopAnalyses(LAM);
-    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+    AM.registerWith(PB);
     ModulePassManager MPM;
     if (auto E = PB.parsePassPipeline(MPM, "air-emulate-f64")) {
       Fail("air-emulate-f64: " + toString(std::move(E)));
       return;
     }
-    MPM.run(*M, MAM);
+    MPM.run(*M, AM.MAM);
   }
   M->setTargetTriple(TT);
   if (!IsAIR)
@@ -517,32 +535,25 @@ static void runJob(Job &J) {
   // then the optimization pipeline.
   auto OptStart = std::chrono::steady_clock::now();
   {
-    LoopAnalysisManager LAM;
-    FunctionAnalysisManager FAM;
-    CGSCCAnalysisManager CGAM;
-    ModuleAnalysisManager MAM;
+    AnalysisManagers AM;
     PipelineTuningOptions PTO;
     // -print-after-all, -print-changed, ... (as in opt): per-pass translation
     // validation (zluda_metal/tests/alive/opt_check.py --per-pass) reads them
     PassInstrumentationCallbacks PIC;
     StandardInstrumentations SI(Ctx, /*DebugLogging=*/false);
-    SI.registerCallbacks(PIC, &MAM);
+    SI.registerCallbacks(PIC, &AM.MAM);
     PassBuilder PB(Ctx, TM.get(), PTO, std::nullopt, &PIC);
     TargetLibraryInfoImpl TLII(TT);
-    FAM.registerPass([&] { return TargetLibraryAnalysis(TLII); });
-    FAM.registerPass([&] { return PB.buildDefaultAAPipeline(); });
-    PB.registerModuleAnalyses(MAM);
-    PB.registerCGSCCAnalyses(CGAM);
-    PB.registerFunctionAnalyses(FAM);
-    PB.registerLoopAnalyses(LAM);
-    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+    AM.FAM.registerPass([&] { return TargetLibraryAnalysis(TLII); });
+    AM.FAM.registerPass([&] { return PB.buildDefaultAAPipeline(); });
+    AM.registerWith(PB);
     OptimizationLevel L = optimizationLevel();
     ModulePassManager MPM = L == OptimizationLevel::O0
                                 ? PB.buildO0DefaultPipeline(L)
                                 : PB.buildPerModuleDefaultPipeline(L);
     if (!NoVerify)
       MPM.addPass(VerifierPass());
-    MPM.run(*M, MAM);
+    MPM.run(*M, AM.MAM);
   }
   J.OptMs = msSince(OptStart);
   if (J.Failed)
@@ -588,17 +599,9 @@ static void runJob(Job &J) {
     J.Text = std::move(Buf);
     return;
   }
-  std::error_code EC;
-  ToolOutputFile Out(J.OutPath, EC,
-                     EmitKind == Emit::Asm || EmitKind == Emit::LLVM
-                         ? sys::fs::OF_Text
-                         : sys::fs::OF_None);
-  if (EC) {
-    Fail(J.OutPath + ": " + EC.message());
-    return;
-  }
-  Out.os() << Buf;
-  Out.keep();
+  if (Error E = writeBytes(J.OutPath, Buf,
+                           isTextOutput() ? sys::fs::OF_Text : sys::fs::OF_None))
+    Fail(toString(std::move(E)));
 }
 
 /// The file stem of an input, without the extensions of the AIR forms.
@@ -640,7 +643,7 @@ int main(int argc, char **argv) {
                    .Case(".bc", Emit::BC)
                    .Default(Emit::Obj);
   if (!KernelName.empty() && EmitKind != Emit::AGX) {
-    WithColor::error(errs(), "llvm-air2agx") << "--kernel needs --emit=agx\n";
+    errorOS() << "--kernel needs --emit=agx\n";
     return 1;
   }
 
@@ -654,8 +657,7 @@ int main(int argc, char **argv) {
     ErrorOr<std::unique_ptr<MemoryBuffer>> B = MemoryBuffer::getFileOrSTDIN(
         In, /*IsText=*/false, /*RequiresNullTerminator=*/false);
     if (!B) {
-      WithColor::error(errs(), "llvm-air2agx")
-          << In << ": " << B.getError().message() << "\n";
+      errorOS() << In << ": " << B.getError().message() << "\n";
       Failed = true;
       continue;
     }
@@ -671,8 +673,7 @@ int main(int argc, char **argv) {
     Expected<SmallVector<metallib::Entry, 4>> Entries =
         metallib::readEntries(Ref);
     if (!Entries) {
-      WithColor::error(errs(), "llvm-air2agx")
-          << In << ": " << toString(Entries.takeError()) << "\n";
+      errorOS() << In << ": " << toString(Entries.takeError()) << "\n";
       Failed = true;
       continue;
     }
@@ -692,9 +693,8 @@ int main(int argc, char **argv) {
       if (!Wanted.empty() && !Wanted.count(E.Name))
         continue;
       if (VerifyHash && !HashOK) {
-        WithColor::error(errs(), "llvm-air2agx")
-            << In << ": the bitcode of entry " << E.Name
-            << " does not match its SHA-256\n";
+        errorOS() << In << ": the bitcode of entry " << E.Name
+                  << " does not match its SHA-256\n";
         Failed = true;
         continue;
       }
@@ -714,13 +714,11 @@ int main(int argc, char **argv) {
   std::vector<Job> Jobs;
   bool OneJob = Units.size() * CPUList.size() == 1;
   // Text (assembly, IR) of several jobs goes to -o one after another.
-  bool Concat = !Output.empty() && !OneJob &&
-                (EmitKind == Emit::Asm || EmitKind == Emit::LLVM);
+  bool Concat = !Output.empty() && !OneJob && isTextOutput();
   if (!Output.empty() && !OneJob && EmitKind != Emit::Code && !Concat) {
-    WithColor::error(errs(), "llvm-air2agx")
-        << "-o names one output, but there are "
-        << Units.size() * CPUList.size()
-        << " (AIR modules x processors): use --output-dir\n";
+    errorOS() << "-o names one output, but there are "
+              << Units.size() * CPUList.size()
+              << " (AIR modules x processors): use --output-dir\n";
     return 1;
   }
   // A metallib whose entries all name one module gives its file the input's
@@ -761,8 +759,7 @@ int main(int argc, char **argv) {
 
   if (!OutputDir.empty())
     if (std::error_code EC = sys::fs::create_directories(OutputDir)) {
-      WithColor::error(errs(), "llvm-air2agx")
-          << OutputDir << ": " << EC.message() << "\n";
+      errorOS() << OutputDir << ": " << EC.message() << "\n";
       return 1;
     }
 
@@ -782,8 +779,7 @@ int main(int argc, char **argv) {
     std::error_code EC;
     ToolOutputFile Out(Output, EC, sys::fs::OF_Text);
     if (EC) {
-      WithColor::error(errs(), "llvm-air2agx")
-          << Output << ": " << EC.message() << "\n";
+      errorOS() << Output << ": " << EC.message() << "\n";
       return 1;
     }
     for (const Job &J : Jobs)

@@ -36,6 +36,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
+#include "AGXIRUtils.h"
 #include "Utils/AGXBaseInfo.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -43,7 +44,6 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/MDBuilder.h"
-#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
@@ -105,24 +105,6 @@ static cl::opt<unsigned> AtomicLoadVersioningSlowWeight(
     "agx-atomic-load-versioning-slow-weight", cl::Hidden, cl::init(1),
     cl::desc("Branch weight of the original path against 1000 for the "
              "checked one (0: no weights)"));
-static bool isDeviceLoad(const Instruction &I) {
-  auto *LI = dyn_cast<LoadInst>(&I);
-  return LI && LI->isSimple() &&
-         LI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS;
-}
-
-/// Arithmetic that may run earlier or twice: no memory, no side effects, no
-/// convergence, no undefined behavior beyond poison.
-static bool isPure(const Instruction &I) {
-  if (isa<PHINode>(I) || I.isTerminator() || I.mayReadOrWriteMemory() ||
-      I.mayHaveSideEffects())
-    return false;
-  if (auto *CB = dyn_cast<CallBase>(&I))
-    return isa<IntrinsicInst>(CB) && !CB->isConvergent() &&
-           CB->doesNotAccessMemory();
-  // (a division may trap where its operands came from speculated loads)
-  return !I.isIntDivRem();
-}
 
 static bool isRelaxedDeviceRMW(const Instruction &I) {
   auto *RMW = dyn_cast<AtomicRMWInst>(&I);
@@ -171,7 +153,7 @@ static bool planBlock(BasicBlock &BB, Plan &P) {
       Atomics.push_back(RMW);
       continue;
     }
-    if (isDeviceLoad(*I)) {
+    if (AGX::isSimpleDeviceLoad(*I)) {
       auto *LI = cast<LoadInst>(I);
       // (an invariant load, ld.global.nc, needs no check: AGXClusterLoopLoads
       // moves it past the atomics; nothing writes its memory)
@@ -187,7 +169,7 @@ static bool planBlock(BasicBlock &BB, Plan &P) {
       ValOK.insert(I);
       continue;
     }
-    if (isPure(*I)) {
+    if (AGX::isPureArithmetic(*I)) {
       if (all_of(I->operands(), Addr))
         AddrOK.insert(I);
       else if (all_of(I->operands(), Val))
@@ -226,12 +208,10 @@ static bool versionBlock(BasicBlock &BB) {
   if (!planBlock(BB, P))
     return false;
   // (no convergent call in the region: its two copies split the lanes)
-  for (Instruction *I = P.First;; I = I->getNextNode()) {
-    if (auto *CB = dyn_cast<CallBase>(I); CB && CB->isConvergent())
-      return false;
-    if (I == P.Last)
-      break;
-  }
+  if (any_of(make_range(P.First->getIterator(),
+                        std::next(P.Last->getIterator())),
+             AGX::isConvergentCall))
+    return false;
   Function &F = *BB.getParent();
   LLVMContext &Ctx = F.getContext();
   const DataLayout &DL = F.getDataLayout();
@@ -325,26 +305,7 @@ static bool versionBlock(BasicBlock &BB) {
                     MDBuilder(Ctx).createBranchWeights(
                         1000, AtomicLoadVersioningSlowWeight));
   // join: the region's values its two copies define
-  for (Instruction &I : *Slow) {
-    if (I.isTerminator())
-      continue;
-    SmallVector<Use *, 8> Outside;
-    for (Use &U : I.uses())
-      if (cast<Instruction>(U.getUser())->getParent() != Slow)
-        Outside.push_back(&U);
-    if (Outside.empty())
-      continue;
-    PHINode *Phi = PHINode::Create(I.getType(), 2, I.getName() + ".alv");
-    Phi->insertBefore(Join->begin());
-    Phi->addIncoming(&I, Slow);
-    Value *FV = VMap[&I];
-    if (Value *M = Memo.lookup(&I))
-      FV = M;
-    Phi->addIncoming(FV, Fast);
-    for (Use *U : Outside)
-      U->set(Phi);
-  }
-  (void)Join;
+  AGX::joinCopies(Slow, Fast, Join, VMap, ".alv");
   return true;
 }
 
@@ -353,10 +314,8 @@ bool AGXAtomicLoadVersioning::runOnFunction(Function &F) {
     return false;
   auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
   SmallVector<BasicBlock *, 8> Blocks;
-  for (Loop *L : LI.getLoopsInPreorder())
-    if (L->isInnermost())
-      for (BasicBlock *BB : L->blocks())
-        Blocks.push_back(BB);
+  for (Loop *L : AGX::innermostLoops(LI))
+    append_range(Blocks, L->blocks());
   bool Changed = false;
   for (BasicBlock *BB : Blocks)
     Changed |= versionBlock(*BB);

@@ -26,6 +26,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
+#include "AGXIRUtils.h"
 #include "Utils/AGXBaseInfo.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -97,12 +98,6 @@ FunctionPass *llvm::createAGXClusterLoopLoadsPass() {
   return new AGXClusterLoopLoads();
 }
 
-static bool isDeviceLoad(const Instruction &I) {
-  auto *LI = dyn_cast<LoadInst>(&I);
-  return LI && LI->isSimple() &&
-         LI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS;
-}
-
 static cl::opt<bool> MemFreeConvergentNotBarrier(
     "agx-loop-loads-past-shuffles", cl::init(true), cl::Hidden,
     cl::desc("Device loads move past convergent calls that access no memory "
@@ -125,8 +120,8 @@ static bool isBarrier(const Instruction &I) {
         RMW->getOrdering() == AtomicOrdering::Monotonic)
       return false;
   }
-  if (isa<LoadInst>(I))
-    return !cast<LoadInst>(I).isSimple();
+  if (auto *LI = dyn_cast<LoadInst>(&I))
+    return !LI->isSimple();
   if (auto *CB = dyn_cast<CallBase>(&I)) {
     // (a convergent call that touches no memory, a SIMD-group shuffle or
     // reduction, orders nothing a load could see)
@@ -142,7 +137,7 @@ static bool isBarrier(const Instruction &I) {
 /// Moves the device loads of BB (a loop of one block) and the arithmetic
 /// that only computes their addresses before IP-points as described above.
 static bool clusterBlock(BasicBlock &BB) {
-  unsigned NumLoads = count_if(BB, isDeviceLoad);
+  unsigned NumLoads = count_if(BB, AGX::isSimpleDeviceLoad);
   if (NumLoads < 2)
     return false;
   // (nothing to do where only the loads' own addresses sit between them)
@@ -151,7 +146,7 @@ static bool clusterBlock(BasicBlock &BB) {
     SmallVector<Instruction *, 32> Work;
     Instruction *First = nullptr, *Last = nullptr;
     for (Instruction &I : BB)
-      if (isDeviceLoad(I)) {
+      if (AGX::isSimpleDeviceLoad(I)) {
         First = First ? First : &I;
         Last = &I;
         Work.push_back(&I);
@@ -166,7 +161,7 @@ static bool clusterBlock(BasicBlock &BB) {
     }
     bool Between = false;
     for (Instruction *I = First; I != Last && !Between; I = I->getNextNode())
-      Between = !isDeviceLoad(*I) && !Addr.contains(I);
+      Between = !AGX::isSimpleDeviceLoad(*I) && !Addr.contains(I);
     if (!Between)
       return false;
   }
@@ -187,7 +182,7 @@ static bool clusterBlock(BasicBlock &BB) {
         IP = I->getNextNode();
       continue;
     }
-    if (!isDeviceLoad(*I) || Moved >= ClusterLoopLoadsMax)
+    if (!AGX::isSimpleDeviceLoad(*I) || Moved >= ClusterLoopLoadsMax)
       continue;
     bool Inv = InvariantPastBarriers &&
                I->hasMetadata(LLVMContext::MD_invariant_load);
@@ -228,7 +223,7 @@ static bool clusterBlock(BasicBlock &BB) {
         for (User *U : X->users()) {
           auto *UI = dyn_cast<Instruction>(U);
           if (!UI || UI == I || Seen.contains(UI) || isa<CmpInst>(UI) ||
-              isa<GetElementPtrInst>(UI) || isDeviceLoad(*UI))
+              isa<GetElementPtrInst>(UI) || AGX::isSimpleDeviceLoad(*UI))
             continue;
           if (auto *Sel = dyn_cast<SelectInst>(UI); Sel && Sel->getCondition() == X)
             continue;
@@ -278,18 +273,16 @@ static bool hoistToHeader(Loop &L, DominatorTree &DT, PostDominatorTree &PDT) {
   // reduction has, nor "may throw", which calls of intrinsics without
   // nounwind report: nothing throws on the GPU; and not isFenceLike, true
   // of every call: a barrier's call writes memory by its memory effects)
-  bool Writes = false;
-  for (BasicBlock *BB : L.blocks())
-    for (Instruction &I : *BB)
-      Writes |= I.mayWriteToMemory() || isa<FenceInst>(I) ||
-                (isa<LoadInst>(I) && !cast<LoadInst>(I).isSimple());
+  bool Writes = any_of(L.blocks(), [](BasicBlock *BB) {
+    return any_of(*BB, AGX::mayWriteOrOrderMemory);
+  });
   bool Changed = false;
   for (BasicBlock *BB : L.blocks()) {
     if (BB == H || !DT.dominates(H, BB) || !PDT.dominates(BB, H))
       continue;
     SmallVector<Instruction *, 16> Loads;
     for (Instruction &I : *BB)
-      if (isDeviceLoad(I) &&
+      if (AGX::isSimpleDeviceLoad(I) &&
           (!Writes || (InvariantPastBarriers &&
                        I.hasMetadata(LLVMContext::MD_invariant_load))))
         Loads.push_back(&I);
@@ -340,13 +333,12 @@ bool AGXClusterLoopLoads::runOnFunction(Function &F) {
   if (HoistToHeader) {
     DominatorTree DT(F);
     PostDominatorTree PDT(F);
-    for (Loop *L : LI.getLoopsInPreorder())
-      if (L->isInnermost() && L->getNumBlocks() > 1)
+    for (Loop *L : AGX::innermostLoops(LI))
+      if (L->getNumBlocks() > 1)
         Changed |= hoistToHeader(*L, DT, PDT);
   }
-  for (Loop *L : LI.getLoopsInPreorder())
-    if (L->isInnermost())
-      for (BasicBlock *BB : L->blocks())
-        Changed |= clusterBlock(*BB);
+  for (Loop *L : AGX::innermostLoops(LI))
+    for (BasicBlock *BB : L->blocks())
+      Changed |= clusterBlock(*BB);
   return Changed;
 }

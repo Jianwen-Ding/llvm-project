@@ -9,38 +9,45 @@
 #include "AIRNormalizeAllocas.h"
 #include "AIR.h"
 #include "AIRAddressSpaces.h"
-#include "llvm/IR/BasicBlock.h"
+#include "AIRIRUtils.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IRBuilder.h"
-#include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
-#include "llvm/InitializePasses.h"
 
 using namespace llvm;
 
 #define DEBUG_TYPE "air-normalize-allocas"
 
-// AIR address spaces.
-
 /// Walks users of V and returns true if any load (or store value) is float.
 /// Recurses through GEP users.
 static bool hasFloatUse(Value *V) {
-  for (User *U : V->users()) {
+  return any_of(V->users(), [](User *U) {
     if (auto *LI = dyn_cast<LoadInst>(U))
-      if (LI->getType()->isFloatTy())
-        return true;
+      return LI->getType()->isFloatTy();
     if (auto *SI = dyn_cast<StoreInst>(U))
-      if (SI->getValueOperand()->getType()->isFloatTy())
-        return true;
-    if (isa<GetElementPtrInst>(U))
-      if (hasFloatUse(U))
-        return true;
-  }
-  return false;
+      return SI->getValueOperand()->getType()->isFloatTy();
+    return isa<GetElementPtrInst>(U) && hasFloatUse(U);
+  });
+}
+
+/// Whether Ptr is a GEP whose source element type is not Ty.
+static bool isGEPOfOtherType(const Value *Ptr, const Type *Ty) {
+  auto *GEP = dyn_cast<GetElementPtrInst>(Ptr);
+  return GEP && GEP->getSourceElementType() != Ty;
+}
+
+/// Whether Ptr is a GEP into a threadgroup global array of bfloat or half.
+static bool isGEPIntoHalfArray(const Value *Ptr) {
+  auto *GEP = dyn_cast<GetElementPtrInst>(Ptr);
+  auto *GV = GEP ? dyn_cast<GlobalVariable>(GEP->getPointerOperand()) : nullptr;
+  auto *AT = GV ? dyn_cast<ArrayType>(GV->getValueType()) : nullptr;
+  return AT && (AT->getElementType()->isBFloatTy() ||
+                AT->getElementType()->isHalfTy());
 }
 
 static bool normalizeAllocas(Module &M) {
@@ -53,138 +60,86 @@ static bool normalizeAllocas(Module &M) {
       continue;
     BasicBlock &Entry = F.getEntryBlock();
     Instruction *InsertPt = &*Entry.getFirstInsertionPt();
-    for (BasicBlock &BB : F) {
-      if (&BB == &Entry)
-        continue;
-      for (auto It = BB.begin(); It != BB.end();) {
-        auto *AI = dyn_cast<AllocaInst>(&*It++);
-        if (!AI)
+    for (BasicBlock &BB : drop_begin(F)) {
+      for (Instruction &I : make_early_inc_range(BB)) {
+        if (!isa<AllocaInst>(I))
           continue;
-        AI->moveBefore(InsertPt->getIterator());
+        I.moveBefore(InsertPt->getIterator());
         Changed = true;
       }
     }
   }
 
   for (Function &F : M) {
-    for (BasicBlock &BB : F) {
-      for (auto It = BB.begin(); It != BB.end();) {
-        Instruction &I = *It++;
-
-        // Normalize alloca i64 -> i32.
-        if (auto *AI = dyn_cast<AllocaInst>(&I)) {
-          auto *Size = dyn_cast<ConstantInt>(AI->getArraySize());
-          if (Size && Size->getType()->isIntegerTy(64)) {
-            AI->setOperand(0, ConstantInt::get(I32, Size->getZExtValue()));
-            Changed = true;
-          }
-          continue;
+    for (Instruction &I : make_early_inc_range(instructions(F))) {
+      // Normalize alloca i64 -> i32.
+      if (auto *AI = dyn_cast<AllocaInst>(&I)) {
+        auto *Size = dyn_cast<ConstantInt>(AI->getArraySize());
+        if (Size && Size->getType()->isIntegerTy(64)) {
+          AI->setOperand(0, ConstantInt::get(I32, Size->getZExtValue()));
+          Changed = true;
         }
+        continue;
+      }
 
-        // Keep no-op ptr->ptr bitcasts; they carry typed-pointer change info.
-        if (isa<BitCastInst>(&I))
-          continue;
-
-        // Insert ptr->ptr bitcast before store to device/threadgroup memory
-        // when the pointer's typed pointee differs from the stored value type.
-        if (auto *SI = dyn_cast<StoreInst>(&I)) {
-          Value *Ptr = SI->getPointerOperand();
-          unsigned AS = Ptr->getType()->getPointerAddressSpace();
-          if ((AS == metal::AS::Device || AS == metal::AS::Threadgroup) &&
-              !isa<BitCastInst>(Ptr)) {
-            Type *ValTy = SI->getValueOperand()->getType();
-            bool NeedsBitcast = false;
-            if (AS == metal::AS::Device && !ValTy->isFloatTy())
-              NeedsBitcast = true;
-            if (AS == metal::AS::Threadgroup) {
-              if (auto *GEP = dyn_cast<GetElementPtrInst>(Ptr))
-                if (GEP->getSourceElementType() != ValTy)
-                  NeedsBitcast = true;
-            }
-            if (NeedsBitcast) {
-              auto *BC =
-                  CastInst::Create(Instruction::BitCast, Ptr, Ptr->getType(),
-                                   "", SI->getIterator());
-              SI->setOperand(1, BC);
-              Changed = true;
-            }
-          }
-          continue;
+      // Insert ptr->ptr bitcast before store to device/threadgroup memory
+      // when the pointer's typed pointee differs from the stored value type.
+      // (An existing no-op bitcast already carries the typed-pointer change.)
+      if (auto *SI = dyn_cast<StoreInst>(&I)) {
+        Value *Ptr = SI->getPointerOperand();
+        unsigned AS = SI->getPointerAddressSpace();
+        Type *ValTy = SI->getValueOperand()->getType();
+        if (!isa<BitCastInst>(Ptr) &&
+            ((AS == metal::AS::Device && !ValTy->isFloatTy()) ||
+             (AS == metal::AS::Threadgroup && isGEPOfOtherType(Ptr, ValTy)))) {
+          metal::insertPointerBitCast(*SI, SI->getPointerOperandIndex());
+          Changed = true;
         }
+        continue;
+      }
 
-        // Insert ptr->ptr bitcast before load from TG memory when GEP source
-        // type differs from the loaded value type.
-        if (auto *LI = dyn_cast<LoadInst>(&I)) {
-          Value *Ptr = LI->getPointerOperand();
-          if (Ptr->getType()->getPointerAddressSpace() ==
-                  metal::AS::Threadgroup &&
-              !isa<BitCastInst>(Ptr)) {
-            if (auto *GEP = dyn_cast<GetElementPtrInst>(Ptr))
-              if (GEP->getSourceElementType() != LI->getType()) {
-                auto *BC =
-                    CastInst::Create(Instruction::BitCast, Ptr, Ptr->getType(),
-                                     "", LI->getIterator());
-                LI->setOperand(0, BC);
-                Changed = true;
-              }
-          }
-          continue;
+      // Insert ptr->ptr bitcast before load from TG memory when GEP source
+      // type differs from the loaded value type.
+      if (auto *LI = dyn_cast<LoadInst>(&I)) {
+        if (LI->getPointerAddressSpace() == metal::AS::Threadgroup &&
+            isGEPOfOtherType(LI->getPointerOperand(), LI->getType())) {
+          metal::insertPointerBitCast(*LI, LI->getPointerOperandIndex());
+          Changed = true;
         }
+        continue;
+      }
 
-        // GEP source-type fixups.
-        if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
-          unsigned AS = GEP->getPointerAddressSpace();
+      // GEP source-type fixups.
+      auto *GEP = dyn_cast<GetElementPtrInst>(&I);
+      if (!GEP || GEP->getNumIndices() != 1)
+        continue;
+      unsigned AS = GEP->getPointerAddressSpace();
+      Type *SrcTy = GEP->getSourceElementType();
+      Value *Ptr = GEP->getPointerOperand();
 
-          // Float GEP through bfloat/half TG global pointer: insert bitcast.
-          if (AS == metal::AS::Threadgroup &&
-              GEP->getSourceElementType()->isFloatTy() &&
-              GEP->getNumIndices() == 1 &&
-              !isa<BitCastInst>(GEP->getPointerOperand())) {
-            Value *Ptr = GEP->getPointerOperand();
-            bool NeedsBitcast = false;
-            if (auto *PGEP = dyn_cast<GetElementPtrInst>(Ptr)) {
-              if (auto *GV =
-                      dyn_cast<GlobalVariable>(PGEP->getPointerOperand())) {
-                if (auto *AT = dyn_cast<ArrayType>(GV->getValueType()))
-                  if (AT->getElementType()->isBFloatTy() ||
-                      AT->getElementType()->isHalfTy())
-                    NeedsBitcast = true;
-              }
-            }
-            if (NeedsBitcast) {
-              auto *BC =
-                  CastInst::Create(Instruction::BitCast, Ptr, Ptr->getType(),
-                                   "", GEP->getIterator());
-              GEP->setOperand(0, BC);
-              Changed = true;
-            }
-          }
+      // Float GEP through bfloat/half TG global pointer: insert bitcast.
+      if (AS == metal::AS::Threadgroup && SrcTy->isFloatTy() &&
+          isGEPIntoHalfArray(Ptr)) {
+        metal::insertPointerBitCast(*GEP, GEP->getPointerOperandIndex());
+        Changed = true;
+      }
 
-          if ((AS == metal::AS::Device || AS == metal::AS::Threadgroup) &&
-              GEP->getNumIndices() == 1 &&
-              (GEP->getSourceElementType()->isHalfTy() ||
-               GEP->getSourceElementType()->isBFloatTy())) {
-            if (hasFloatUse(GEP)) {
-              IRBuilder<> B(GEP);
-              Type *F32 = Type::getFloatTy(M.getContext());
-              Value *Idx = GEP->getOperand(1);
-              Value *NewIdx = B.CreateAShr(
-                  Idx, ConstantInt::get(Idx->getType(), 1), "idx_f");
-              auto *NewGEP = B.CreateInBoundsGEP(F32, GEP->getPointerOperand(),
-                                                 NewIdx, GEP->getName());
-              GEP->replaceAllUsesWith(NewGEP);
-              GEP->eraseFromParent();
-              Changed = true;
-            } else if (GEP->getSourceElementType()->isBFloatTy() &&
-                       !isa<BitCastInst>(GEP->getPointerOperand())) {
-              auto *BC = CastInst::Create(
-                  Instruction::BitCast, GEP->getPointerOperand(),
-                  GEP->getPointerOperand()->getType(), "", GEP->getIterator());
-              GEP->setOperand(0, BC);
-              Changed = true;
-            }
-          }
-        }
+      if ((AS != metal::AS::Device && AS != metal::AS::Threadgroup) ||
+          (!SrcTy->isHalfTy() && !SrcTy->isBFloatTy()))
+        continue;
+      if (hasFloatUse(GEP)) {
+        IRBuilder<> B(GEP);
+        Value *Idx = GEP->getOperand(1);
+        Value *NewIdx =
+            B.CreateAShr(Idx, ConstantInt::get(Idx->getType(), 1), "idx_f");
+        auto *NewGEP =
+            B.CreateInBoundsGEP(B.getFloatTy(), Ptr, NewIdx, GEP->getName());
+        GEP->replaceAllUsesWith(NewGEP);
+        GEP->eraseFromParent();
+        Changed = true;
+      } else if (SrcTy->isBFloatTy() && !isa<BitCastInst>(Ptr)) {
+        metal::insertPointerBitCast(*GEP, GEP->getPointerOperandIndex());
+        Changed = true;
       }
     }
   }
@@ -192,21 +147,5 @@ static bool normalizeAllocas(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses AIRNormalizeAllocasPass::run(Module &M,
-                                                 ModuleAnalysisManager &AM) {
-  return normalizeAllocas(M) ? PreservedAnalyses::none()
-                             : PreservedAnalyses::all();
-}
-
-bool AIRNormalizeAllocasLegacy::runOnModule(Module &M) {
-  return normalizeAllocas(M);
-}
-
-char AIRNormalizeAllocasLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRNormalizeAllocasLegacy, DEBUG_TYPE,
-                "AIR Normalize Allocas", false, false)
-
-ModulePass *llvm::createAIRNormalizeAllocasLegacyPass() {
-  return new AIRNormalizeAllocasLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRNormalizeAllocas, normalizeAllocas, DEBUG_TYPE,
+                       "AIR Normalize Allocas")

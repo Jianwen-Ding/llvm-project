@@ -15,6 +15,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "ValueEnumerator.h"
+#include "PointeeRules.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -85,19 +86,15 @@ ValueEnumerator::ValueEnumerator(Module &M, const PointeeTypeMap &PTM)
     }
   }
 
-  for (auto &F : M)
-    if (!F.isDeclaration())
-      addFunctionType(F.getFunctionType(), &F);
-  for (auto &F : M)
-    if (F.isDeclaration())
-      addFunctionType(F.getFunctionType(), &F);
+  // (the defined functions first, then the declarations)
+  for (bool Decl : {false, true})
+    for (auto &F : M)
+      if (F.isDeclaration() == Decl)
+        addFunctionType(F.getFunctionType(), &F);
 
   for (auto &F : M)
-    if (!F.isDeclaration()) {
-      auto V = funcVariant.find(&F);
-      ptrTypeIdx(PtrAs0, V != funcVariant.end() ? V->second
-                                                : (Type *)F.getFunctionType());
-    }
+    if (!F.isDeclaration())
+      ptrTypeIdx(PtrAs0, writtenFunctionType(&F));
 
   addType(Type::getMetadataTy(Ctx));
   addType(Type::getLabelTy(Ctx));
@@ -126,79 +123,47 @@ ValueEnumerator::ValueEnumerator(Module &M, const PointeeTypeMap &PTM)
 
         if (auto *AI = dyn_cast<AllocaInst>(&I)) {
           addType(AI->getAllocatedType());
-          ptrTypeIdx(PointerType::get(M.getContext(), 0),
-                     AI->getAllocatedType());
+          ptrTypeIdx(PtrAs0, AI->getAllocatedType());
         }
 
-        if (auto *SI = dyn_cast<StoreInst>(&I)) {
-          if (isa<UndefValue>(SI->getPointerOperand()))
-            ptrTypeIdx(SI->getPointerOperand()->getType(),
-                       SI->getValueOperand()->getType());
-        }
-        if (auto *LI = dyn_cast<LoadInst>(&I)) {
-          if (isa<UndefValue>(LI->getPointerOperand()))
-            ptrTypeIdx(LI->getPointerOperand()->getType(), LI->getType());
-        }
+        if (auto [Ptr, Pointee] = accessedPointer(I);
+            Ptr && isa<UndefValue>(Ptr))
+          ptrTypeIdx(Ptr->getType(), Pointee);
+
+        if (!I.getType()->isPointerTy())
+          continue;
+        Type *PtmTy = PTM.get(&I);
         if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
-          if (isa<UndefValue>(GEP->getPointerOperand()))
-            ptrTypeIdx(GEP->getPointerOperand()->getType(),
-                       GEP->getSourceElementType());
+          Type *ResultPointee = GEP->getResultElementType();
+          if (PtmTy && (GEP->getAddressSpace() != 3 ||
+                        !ResultPointee->isIntegerTy(8)))
+            ResultPointee = PtmTy;
+          ptrTypeIdx(I.getType(), ResultPointee);
+          continue;
         }
-
-        if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
-          if (GEP->getType()->isPointerTy()) {
-            Type *ResultPointee = GEP->getResultElementType();
-            unsigned AddrSpace = GEP->getType()->getPointerAddressSpace();
-            if (AddrSpace != 3 || !ResultPointee->isIntegerTy(8)) {
-              if (auto *PtmTy = PTM.get(GEP))
-                ResultPointee = PtmTy;
-            }
-            ptrTypeIdx(PointerType::get(M.getContext(), AddrSpace),
-                       ResultPointee);
-          }
-        }
-
-        if (auto *PN = dyn_cast<PHINode>(&I)) {
-          if (PN->getType()->isPointerTy()) {
-            unsigned AddrSpace = PN->getType()->getPointerAddressSpace();
-            Type *Pointee = PTM.get(PN);
-            if (!Pointee)
-              Pointee = Type::getFloatTy(M.getContext());
-            ptrTypeIdx(PointerType::get(M.getContext(), AddrSpace), Pointee);
-          }
-        }
-
-        if (!isa<AllocaInst>(&I) && !isa<GetElementPtrInst>(&I) &&
-            I.getType()->isPointerTy())
-          if (auto *PtmTy = PTM.get(&I))
-            ptrTypeIdx(PointerType::get(M.getContext(),
-                                        I.getType()->getPointerAddressSpace()),
-                       PtmTy);
+        if (isa<PHINode>(I))
+          ptrTypeIdx(I.getType(), PtmTy ? PtmTy : Type::getFloatTy(Ctx));
+        if (PtmTy && !isa<AllocaInst>(I))
+          ptrTypeIdx(I.getType(), PtmTy);
       }
     }
   }
 
-  for (auto &GV : M.globals()) {
+  // (the variables, then the defined functions, then the declarations)
+  auto AddGlobal = [&](const GlobalValue &GV) {
     globalValueMap[&GV] = globalValues.size();
     globalValues.push_back(&GV);
-  }
-
-  for (auto &F : M) {
-    if (F.isDeclaration())
-      continue;
-    globalValueMap[&F] = globalValues.size();
-    globalValues.push_back(&F);
-  }
-  for (auto &F : M) {
-    if (!F.isDeclaration())
-      continue;
-    globalValueMap[&F] = globalValues.size();
-    globalValues.push_back(&F);
-  }
+  };
+  for (auto &GV : M.globals())
+    AddGlobal(GV);
+  for (bool Decl : {false, true})
+    for (auto &F : M)
+      if (F.isDeclaration() == Decl)
+        AddGlobal(F);
 
   for (auto &NMD : M.named_metadata())
-    for (unsigned I = 0; I < NMD.getNumOperands(); I++)
-      collectMetadataConstants(NMD.getOperand(I));
+    for (const MDNode *N : NMD.operands())
+      collectMetadataConstants(N);
 
   for (auto &F : M)
     for (auto &BB : F)
@@ -217,19 +182,16 @@ ValueEnumerator::ValueEnumerator(Module &M, const PointeeTypeMap &PTM)
     auto *C = dyn_cast<Constant>(Op);
     if (!C || isa<GlobalValue>(C))
       return;
-    if (isa<ConstantArray>(C) || isa<ConstantStruct>(C) ||
-        isa<ConstantVector>(C)) {
-      for (unsigned J = 0; J < C->getNumOperands(); J++)
-        if (auto *OC = dyn_cast<Constant>(C->getOperand(J)))
+    if (isa<ConstantArray, ConstantStruct, ConstantVector>(C))
+      for (const Use &Op : C->operands())
+        if (auto *OC = dyn_cast<Constant>(Op))
           addModuleConstant(OC);
-    }
-    if (auto *CDA = dyn_cast<ConstantDataArray>(C)) {
+    if (auto *CDA = dyn_cast<ConstantDataArray>(C))
       for (unsigned J = 0; J < CDA->getNumElements(); J++)
         addModuleConstant(CDA->getElementAsConstant(J));
-    }
   };
-  for (auto &F : M) {
-    for (auto &BB : F) {
+  for (auto &F : M)
+    for (auto &BB : F)
       for (auto &I : BB) {
         for (auto &Op : I.operands())
           addSubConstants(Op);
@@ -237,8 +199,6 @@ ValueEnumerator::ValueEnumerator(Module &M, const PointeeTypeMap &PTM)
         if (auto *SV = dyn_cast<ShuffleVectorInst>(&I))
           addSubConstants(SV->getShuffleMaskForBitcode());
       }
-    }
-  }
 
   frozen = true;
 }
@@ -265,9 +225,7 @@ unsigned ValueEnumerator::typeIdx(Type *T) {
 }
 
 unsigned ValueEnumerator::ptrTypeIdxForValue(const Value *V) {
-  Type *Pointee = nullptr;
-  if (auto *Ty = PTM.get(const_cast<Value *>(V)))
-    Pointee = Ty;
+  Type *Pointee = PTM.get(const_cast<Value *>(V));
   if (!Pointee)
     Pointee = pointeeType(V->getType());
   if (frozen && !typeMap.count(TypeEntry{V->getType(), Pointee})) {
@@ -291,12 +249,8 @@ std::optional<unsigned> ValueEnumerator::findPtrTypeIdx(Type *PtrTy,
 }
 
 unsigned ValueEnumerator::typeIdxForValue(const Value *V) {
-  if (auto *F = dyn_cast<Function>(V)) {
-    auto Var = funcVariant.find(F);
-    return ptrTypeIdx(F->getType(), Var != funcVariant.end()
-                                        ? Var->second
-                                        : (Type *)F->getFunctionType());
-  }
+  if (auto *F = dyn_cast<Function>(V))
+    return ptrTypeIdx(F->getType(), writtenFunctionType(F));
   if (auto *GV = dyn_cast<GlobalVariable>(V))
     return globalPtrTypeIdx(GV);
   if (V->getType()->isPointerTy())
@@ -339,11 +293,6 @@ Type *ValueEnumerator::pointeeType(Type *PtrTy) const {
   auto It = inferredPointee.find(PtrTy);
   if (It != inferredPointee.end())
     return It->second;
-  if (auto *PT = dyn_cast<PointerType>(PtrTy)) {
-    unsigned AddrSpace = PT->getAddressSpace();
-    if (AddrSpace == 1 || AddrSpace == 3)
-      return Type::getFloatTy(PtrTy->getContext());
-  }
   return Type::getFloatTy(PtrTy->getContext());
 }
 
@@ -369,18 +318,12 @@ unsigned ValueEnumerator::addType(Type *T) {
   if (isa<PointerType>(T))
     return ptrTypeIdx(T, pointeeType(T));
 
-  if (auto *FT = dyn_cast<FunctionType>(T)) {
-    TypeEntry E{T, nullptr};
-    auto It = typeMap.find(E);
-    if (It != typeMap.end())
-      return It->second;
-    return addFunctionType(FT, nullptr);
-  }
-
   TypeEntry E{T, nullptr};
   auto It = typeMap.find(E);
   if (It != typeMap.end())
     return It->second;
+  if (auto *FT = dyn_cast<FunctionType>(T))
+    return addFunctionType(FT, nullptr);
 
   if (auto *VT = dyn_cast<VectorType>(T)) {
     addType(VT->getElementType());
@@ -391,12 +334,12 @@ unsigned ValueEnumerator::addType(Type *T) {
       for (auto *ET : ST->elements())
         addType(ET);
   }
-
-  It = typeMap.find(E);
-  if (It != typeMap.end())
-    return It->second;
-
   return addEntry(E);
+}
+
+Type *ValueEnumerator::writtenFunctionType(const Function *F) const {
+  Type *Variant = funcVariant.lookup(F);
+  return Variant ? Variant : F->getFunctionType();
 }
 
 unsigned ValueEnumerator::addFunctionType(FunctionType *FT, const Function *F) {
@@ -433,21 +376,14 @@ unsigned ValueEnumerator::addFunctionType(FunctionType *FT, const Function *F) {
   if (FT->getReturnType()->isPointerTy()) {
     Type *RetPointee = nullptr;
 
-    if (F && F->isDeclaration() &&
-        F->getName().starts_with("air.simdgroup_async_copy")) {
-      auto &Ctx = F->getContext();
-      if (auto *EventTy = StructType::getTypeByName(Ctx, kEventTypeName))
-        RetPointee = EventTy;
-    }
-
-    if (!RetPointee && F && F->isDeclaration()) {
+    if (F && F->isDeclaration()) {
+      if (F->getName().starts_with("air.simdgroup_async_copy"))
+        RetPointee = StructType::getTypeByName(F->getContext(), kEventTypeName);
       for (auto *U : F->users()) {
-        if (auto *CI = dyn_cast<CallInst>(U)) {
-          if (auto *Ty = PTM.get(const_cast<CallInst *>(CI))) {
-            RetPointee = Ty;
-            break;
-          }
-        }
+        if (RetPointee)
+          break;
+        if (auto *CI = dyn_cast<CallInst>(U))
+          RetPointee = PTM.get(const_cast<CallInst *>(CI));
       }
     }
     if (!RetPointee)
@@ -459,13 +395,7 @@ unsigned ValueEnumerator::addFunctionType(FunctionType *FT, const Function *F) {
   }
 
   SmallVector<unsigned, 8> ParamIndices = paramIndices(FT, F);
-
   funcTypeParamIndices[FT] = ParamIndices;
-
-  It = typeMap.find(E);
-  if (It != typeMap.end())
-    return It->second;
-
   return addEntry(E);
 }
 
@@ -483,28 +413,16 @@ SmallVector<unsigned, 8> ValueEnumerator::paramIndices(FunctionType *FT,
 
     if (F && F->isDeclaration()) {
       StringRef Name = F->getName();
-      if (Name.starts_with("air.atomic.")) {
-        unsigned AddrSpace = cast<PointerType>(PT)->getAddressSpace();
-        if (AddrSpace == 1 || AddrSpace == 3) {
-          if (Name.ends_with(".i32"))
-            Pointee = Type::getInt32Ty(F->getContext());
-          else if (Name.ends_with(".i64"))
-            Pointee = Type::getInt64Ty(F->getContext());
-          else if (Name.ends_with(".f32"))
-            Pointee = Type::getFloatTy(F->getContext());
-        }
-      }
-
-      if (Name.starts_with("air.simdgroup_async_copy")) {
-        unsigned AddrSpace = cast<PointerType>(PT)->getAddressSpace();
-        if (AddrSpace == 1 || AddrSpace == 3)
+      unsigned AddrSpace = PT->getPointerAddressSpace();
+      if (AddrSpace == 1 || AddrSpace == 3) {
+        Pointee = atomicPointeeFromName(Name, F->getContext());
+        if (Name.starts_with("air.simdgroup_async_copy"))
           Pointee = Type::getInt8Ty(F->getContext());
       }
 
       if (Name == "air.wait_simdgroup_events" && I == 1) {
-        auto *PtrAs3 = PointerType::get(F->getContext(), 3);
-        Pointee = PtrAs3;
-        ParamIndices.push_back(ptrTypeIdx(PT, Pointee));
+        ParamIndices.push_back(
+            ptrTypeIdx(PT, PointerType::get(F->getContext(), 3)));
         continue;
       }
     }
@@ -540,21 +458,18 @@ SmallVector<unsigned, 8> ValueEnumerator::paramIndices(FunctionType *FT,
 }
 
 unsigned ValueEnumerator::functionTypeIdx(const Function *F) {
-  auto It = funcVariant.find(F);
-  return It != funcVariant.end() ? variantIndex[It->second]
-                                 : typeIdx(F->getFunctionType());
+  return typeIdx(writtenFunctionType(F));
 }
 
 void ValueEnumerator::addModuleConstant(const Constant *C) {
   if (moduleConstMap.count(C) || globalValueMap.count(C))
     return;
 
-  if (auto *CDA = dyn_cast<ConstantDataSequential>(C)) {
+  if (auto *CDA = dyn_cast<ConstantDataSequential>(C))
     for (unsigned I = 0; I < CDA->getNumElements(); I++)
       addModuleConstant(CDA->getElementAsConstant(I));
-  }
-  for (unsigned I = 0; I < C->getNumOperands(); I++)
-    if (auto *OC = dyn_cast<Constant>(C->getOperand(I)))
+  for (const Use &Op : C->operands())
+    if (auto *OC = dyn_cast<Constant>(Op))
       addModuleConstant(OC);
   addType(C->getType());
   moduleConstMap[C] = moduleConstants.size();

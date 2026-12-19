@@ -28,7 +28,6 @@
 #define LLVM_LIB_TARGET_AIR_AIRCROSSBUFFERSTORESEPARATE_H
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
@@ -36,13 +35,6 @@ class AIRCrossBufferStoreSeparatePass
     : public RequiredPassInfoMixin<AIRCrossBufferStoreSeparatePass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-};
-
-class AIRCrossBufferStoreSeparateLegacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  AIRCrossBufferStoreSeparateLegacy() : ModulePass(ID) {}
-  static char ID;
 };
 
 } // namespace llvm

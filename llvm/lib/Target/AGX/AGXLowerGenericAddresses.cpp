@@ -32,9 +32,9 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
+#include "AGXIRUtils.h"
 #include "Utils/AGXBaseInfo.h"
 #include "llvm/ADT/DenseMap.h"
-#include <algorithm>
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/IRBuilder.h"
@@ -108,8 +108,7 @@ static bool expandConstantLocalCasts(Function &F) {
   SmallVector<Constant *, 8> Casts;
   auto Push = [&](Value *V) {
     if (auto *C = dyn_cast<Constant>(V);
-        C && (isa<ConstantExpr>(C) || isa<ConstantAggregate>(C)) &&
-        Seen.insert(C).second)
+        C && isa<ConstantExpr, ConstantAggregate>(C) && Seen.insert(C).second)
       Work.push_back(C);
   };
   for (Instruction &I : instructions(F))
@@ -136,15 +135,7 @@ static bool expandConstantLocalCasts(Function &F) {
 
 /// The pointer operand of a generic memory access, or null.
 static Value *genericPointer(Instruction &I) {
-  Value *P = nullptr;
-  if (auto *L = dyn_cast<LoadInst>(&I))
-    P = L->getPointerOperand();
-  else if (auto *S = dyn_cast<StoreInst>(&I))
-    P = S->getPointerOperand();
-  else if (auto *A = dyn_cast<AtomicRMWInst>(&I))
-    P = A->getPointerOperand();
-  else if (auto *X = dyn_cast<AtomicCmpXchgInst>(&I))
-    P = X->getPointerOperand();
+  Value *P = AGX::memoryPointerOperand(&I);
   return P && P->getType()->getPointerAddressSpace() == Generic ? P : nullptr;
 }
 
@@ -279,8 +270,7 @@ private:
     if (auto *T = dyn_cast<PointerType>(V->getType()))
       if (T->getAddressSpace() != Generic)
         return kindOfSpace(T->getAddressSpace());
-    if (isa<ConstantPointerNull>(V) || isa<UndefValue>(V) ||
-        isa<PoisonValue>(V))
+    if (isa<ConstantPointerNull, UndefValue>(V)) // undef: poison too
       return 0;
     if (const auto *C = dyn_cast<ConstantInt>(V))
       return C->getBitWidth() == 64 && !(C->getZExtValue() >> 48) ? KDevice
@@ -375,21 +365,16 @@ static const Value *tagRoot(const Value *V) {
       continue;
     case Instruction::Add:
     case Instruction::Or:
-      if (AddressKinds::isPlainOffset(O->getOperand(1))) {
-        V = O->getOperand(0);
-        continue;
-      }
-      if (AddressKinds::isPlainOffset(O->getOperand(0))) {
-        V = O->getOperand(1);
-        continue;
-      }
-      return V;
     case Instruction::Sub:
-      if (AddressKinds::isPlainOffset(O->getOperand(1))) {
+      // the operand next to a plain offset (not what is subtracted)
+      if (AddressKinds::isPlainOffset(O->getOperand(1)))
         V = O->getOperand(0);
-        continue;
-      }
-      return V;
+      else if (O->getOpcode() != Instruction::Sub &&
+               AddressKinds::isPlainOffset(O->getOperand(0)))
+        V = O->getOperand(1);
+      else
+        return V;
+      continue;
     default:
       return V;
     }
@@ -438,16 +423,10 @@ static TagKey tagKey(const Value *P, unsigned K, AddressKinds &Kinds) {
   return Key;
 }
 
+/// Sets the pointer operand of a load, store or atomic.
 static void setPointer(Instruction &I, Value *P) {
-  if (auto *L = dyn_cast<LoadInst>(&I))
-    L->setOperand(LoadInst::getPointerOperandIndex(), P);
-  else if (auto *S = dyn_cast<StoreInst>(&I))
-    S->setOperand(StoreInst::getPointerOperandIndex(), P);
-  else if (auto *A = dyn_cast<AtomicRMWInst>(&I))
-    A->setOperand(AtomicRMWInst::getPointerOperandIndex(), P);
-  else
-    cast<AtomicCmpXchgInst>(I).setOperand(
-        AtomicCmpXchgInst::getPointerOperandIndex(), P);
+  // (the first operand of all but a store)
+  I.setOperand(isa<StoreInst>(I) ? StoreInst::getPointerOperandIndex() : 0, P);
 }
 
 /// Notes in \p HasShared / \p HasPrivate the tagged spaces that \p V, a cast
@@ -668,14 +647,27 @@ bool AGXLowerGenericAddresses::runOnFunction(Function &F) {
     C->eraseFromParent();
   }
 
+  // The pointer to memory AS of a generic pointer's bits.
+  auto PointerIn = [&](IRBuilder<> &B, Value *Bits, unsigned AS) {
+    return AS == AGX::DEVICE_ADDRESS
+               ? B.CreateIntToPtr(Bits, DevicePtr)
+               : B.CreateIntToPtr(B.CreateTrunc(Bits, I32),
+                                  PointerType::get(Ctx, AS));
+  };
   // An access of a known memory: its pointer in that address space.
   auto Retarget = [&](Instruction &A, unsigned AS) {
     IRBuilder<> B(&A);
-    Value *Bits = B.CreatePtrToInt(genericPointer(A), I64);
-    setPointer(A, AS == AGX::DEVICE_ADDRESS
-                      ? B.CreateIntToPtr(Bits, DevicePtr)
-                      : B.CreateIntToPtr(B.CreateTrunc(Bits, I32),
-                                         PointerType::get(Ctx, AS)));
+    setPointer(A, PointerIn(B, B.CreatePtrToInt(genericPointer(A), I64), AS));
+  };
+  // The tags are the top two bits of the high word, cheaper to test than
+  // the 64-bit value: 2 or 3 is threadgroup, 1 private, 0 device.
+  auto TagBits = [&](IRBuilder<> &B, Value *Bits) {
+    return B.CreateLShr(B.CreateTrunc(B.CreateLShr(Bits, 32), I32), 30);
+  };
+  auto HasTagOf = [&](IRBuilder<> &B, Value *Top, unsigned AS) {
+    return AS == AGX::THREADGROUP_ADDRESS
+               ? B.CreateICmpUGE(Top, ConstantInt::get(I32, 2))
+               : B.CreateICmpEQ(Top, ConstantInt::get(I32, 1));
   };
   // Branch from the end of Head to Arms[N] when the tag of Bits is that of
   // Spaces[N] (the last one, device memory, without a test).
@@ -683,15 +675,11 @@ bool AGXLowerGenericAddresses::runOnFunction(Function &F) {
                         ArrayRef<unsigned> Spaces, ArrayRef<BasicBlock *> Arms,
                         BasicBlock *Before) {
     IRBuilder<> B(Head);
-    // The tags are the top two bits of the high word, cheaper to test than
-    // the 64-bit value: 2 or 3 is threadgroup, 1 private, 0 device.
-    Value *Top = B.CreateLShr(B.CreateTrunc(B.CreateLShr(Bits, 32), I32), 30);
+    Value *Top = TagBits(B, Bits);
     BasicBlock *Test = Head;
     for (unsigned N = 0; N + 1 < Spaces.size(); ++N) {
       IRBuilder<> BT(Test);
-      Value *Is = Spaces[N] == AGX::THREADGROUP_ADDRESS
-                      ? BT.CreateICmpUGE(Top, ConstantInt::get(I32, 2))
-                      : BT.CreateICmpEQ(Top, ConstantInt::get(I32, 1));
+      Value *Is = HasTagOf(BT, Top, Spaces[N]);
       BasicBlock *Else = N + 2 == Spaces.size()
                              ? Arms.back()
                              : BasicBlock::Create(Ctx, "generic.test", &F, Before);
@@ -770,24 +758,10 @@ bool AGXLowerGenericAddresses::runOnFunction(Function &F) {
     Value *P = genericPointer(*I);
     auto KI = AccessKinds.find(I);
     unsigned K = KI == AccessKinds.end() ? KAll : KI->second;
-    // Only the memories the pointer may name (PTX leaves atomics on generic
-    // addresses of local memory undefined); device memory when none.
-    SmallVector<unsigned, 3> Spaces;
-    for (unsigned AS : AllSpaces)
-      if ((kindOfSpace(AS) & K) &&
-          !(AS == AGX::PRIVATE_ADDRESS && isa<AtomicRMWInst, AtomicCmpXchgInst>(I)))
-        Spaces.push_back(AS);
-    if (Spaces.empty())
-      Spaces.push_back(AGX::DEVICE_ADDRESS);
+    SmallVector<unsigned, 3> Spaces = SpacesOf(I, K);
     if (Spaces.size() == 1) {
       // one memory: its access, without a test
-      IRBuilder<> B(I);
-      Value *Bits = B.CreatePtrToInt(P, I64);
-      unsigned AS = Spaces[0];
-      setPointer(*I, AS == AGX::DEVICE_ADDRESS
-                         ? B.CreateIntToPtr(Bits, DevicePtr)
-                         : B.CreateIntToPtr(B.CreateTrunc(Bits, I32),
-                                            PointerType::get(Ctx, AS)));
+      Retarget(*I, Spaces[0]);
       continue;
     }
     if (AGXGenericProvenanceReport)
@@ -798,9 +772,7 @@ bool AGXLowerGenericAddresses::runOnFunction(Function &F) {
     Head->getTerminator()->eraseFromParent();
     IRBuilder<> B(Head);
     Value *Bits = B.CreatePtrToInt(P, I64);
-    // The tags are the top two bits of the high word, cheaper to test than
-    // the 64-bit value: 2 or 3 is threadgroup, 1 private, 0 device.
-    Value *Top = B.CreateLShr(B.CreateTrunc(B.CreateLShr(Bits, 32), I32), 30);
+    Value *Top = TagBits(B, Bits);
     PHINode *Phi = nullptr;
     if (!I->getType()->isVoidTy()) {
       Phi = PHINode::Create(I->getType(), Spaces.size(), "", Tail->begin());
@@ -812,11 +784,7 @@ bool AGXLowerGenericAddresses::runOnFunction(Function &F) {
       BasicBlock *BB = BasicBlock::Create(Ctx, "generic.access", &F, Tail);
       IRBuilder<> BA(BB);
       Instruction *A = I->clone();
-      Value *Ptr = AS == AGX::DEVICE_ADDRESS
-                       ? BA.CreateIntToPtr(Bits, DevicePtr)
-                       : BA.CreateIntToPtr(BA.CreateTrunc(Bits, I32),
-                                           PointerType::get(Ctx, AS));
-      setPointer(*A, Ptr);
+      setPointer(*A, PointerIn(BA, Bits, AS));
       BA.Insert(A);
       BA.CreateBr(Tail);
       if (Phi)
@@ -826,11 +794,8 @@ bool AGXLowerGenericAddresses::runOnFunction(Function &F) {
         BT.CreateBr(BB);
         break;
       }
-      Value *Is = AS == AGX::THREADGROUP_ADDRESS
-                      ? BT.CreateICmpUGE(Top, ConstantInt::get(I32, 2))
-                      : BT.CreateICmpEQ(Top, ConstantInt::get(I32, 1));
       BasicBlock *Else = BasicBlock::Create(Ctx, "generic.test", &F, Tail);
-      BT.CreateCondBr(Is, BB, Else);
+      BT.CreateCondBr(HasTagOf(BT, Top, AS), BB, Else);
       Test = Else;
     }
     if (Phi)

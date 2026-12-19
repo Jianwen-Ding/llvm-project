@@ -47,6 +47,45 @@ class AGXALUPseudo<Instruction real, dag outs, dag ins, list<dag> pattern = [],
   let SchedRW = sched;
 }
 
+// The (modifier, source) operand pairs of an ALU pseudo.
+class Srcs1<RegisterOperand s0> {
+  dag Ins = (ins SrcMods:$src0_mods, s0:$src0);
+}
+class Srcs2<RegisterOperand s0, RegisterOperand s1> {
+  dag Ins = !con(Srcs1<s0>.Ins, (ins SrcMods:$src1_mods, s1:$src1));
+}
+class Srcs3<RegisterOperand s0, RegisterOperand s1, RegisterOperand s2> {
+  dag Ins = !con(Srcs2<s0, s1>.Ins, (ins SrcMods:$src2_mods, s2:$src2));
+}
+class Srcs4<RegisterOperand s0, RegisterOperand s1, RegisterOperand s2,
+            RegisterOperand s3> {
+  dag Ins = !con(Srcs3<s0, s1, s2>.Ins, (ins SrcMods:$src3_mods, s3:$src3));
+}
+
+// ALU pseudos of one, two and three sources, with the immediates `tail`
+// after them.
+class ALU1<Instruction real, RegisterClass rc, RegisterOperand s0,
+           list<SchedReadWrite> sched = [WriteALU]>
+    : AGXALUPseudo<real, (outs rc:$dst), Srcs1<s0>.Ins, [], sched>;
+class ALU2<Instruction real, RegisterClass rc, RegisterOperand s0,
+           RegisterOperand s1, list<SchedReadWrite> sched = [WriteALU],
+           dag tail = (ins)>
+    : AGXALUPseudo<real, (outs rc:$dst), !con(Srcs2<s0, s1>.Ins, tail), [],
+                   sched>;
+class ALU3<Instruction real, RegisterClass rc, RegisterOperand s0,
+           RegisterOperand s1, RegisterOperand s2,
+           list<SchedReadWrite> sched = [WriteALU], dag tail = (ins)>
+    : AGXALUPseudo<real, (outs rc:$dst), !con(Srcs3<s0, s1, s2>.Ins, tail), [],
+                   sched>;
+// The iadd and imadd shapes: a shift after the sources.
+class ALU2Shift<Instruction real, RegisterClass rc, RegisterOperand s0,
+                RegisterOperand s1, list<SchedReadWrite> sched = [WriteALU]>
+    : ALU2<real, rc, s0, s1, sched, (ins i32imm:$shift)>;
+class ALU3Shift<Instruction real, RegisterClass rc, RegisterOperand s0,
+                RegisterOperand s1, RegisterOperand s2,
+                list<SchedReadWrite> sched = [WriteIMul]>
+    : ALU3<real, rc, s0, s1, s2, sched, (ins i32imm:$shift)>;
+
 //===----------------------------------------------------------------------===//
 // Moves
 //===----------------------------------------------------------------------===//
@@ -129,8 +168,7 @@ defvar TT_NOR = 0b0001;
 multiclass BitopPseudos<RegisterClass rc, RegisterOperand src, ValueType vt,
                         ComplexPattern srcPat> {
   def NAME : AGXALUPseudo<BITOP_g13, (outs rc:$dst),
-                          (ins i32imm:$tt, SrcMods:$src0_mods, src:$src0,
-                               SrcMods:$src1_mods, src:$src1)>;
+                          !con((ins i32imm:$tt), Srcs2<src, src>.Ins)>;
 
   def : Pat<(vt (and srcPat:$a, srcPat:$b)),
             (!cast<Instruction>(NAME) TT_AND, 0, $a, 0, $b)>;
@@ -157,10 +195,9 @@ defm BITOP_I16 : BitopPseudos<GPR16, Src16Op, i16, AGXIntSrc16>;
 defm BITOP_I32 : BitopPseudos<GPR32, Src32Op, i32, AGXIntSrc32>;
 
 // Zero extension and register moves with a narrower source.
-def BITOP_I32_FROM16 : AGXALUPseudo<BITOP_g13, (outs GPR32:$dst),
-                                    (ins i32imm:$tt, SrcMods:$src0_mods,
-                                         Src16Op:$src0, SrcMods:$src1_mods,
-                                         Src16Op:$src1)>;
+def BITOP_I32_FROM16
+    : AGXALUPseudo<BITOP_g13, (outs GPR32:$dst),
+                   !con((ins i32imm:$tt), Srcs2<Src16Op, Src16Op>.Ins)>;
 
 def : Pat<(i32 (zext i16:$a)), (BITOP_I32_FROM16 TT_MOV, 0, $a, 0, (i16 0))>;
 def : Pat<(i32 (anyext i16:$a)), (BITOP_I32_FROM16 TT_MOV, 0, $a, 0, (i16 0))>;
@@ -169,19 +206,19 @@ def : Pat<(i32 (anyext i16:$a)), (BITOP_I32_FROM16 TT_MOV, 0, $a, 0, (i16 0))>;
 // bit): the and of the 16 bits, zero-extended by the bitop, in one
 // instruction instead of the widening copy and the and.
 // (The ALU immediate is 8 bits; a wider constant cannot be encoded.)
-def agx_uimm16 : ImmLeaf<i32, [{ return isUInt<8>(Imm); }]>;
+def agx_imm8 : ImmLeaf<i32, [{ return isUInt<8>(Imm); }]>;
 def agx_imm_to_i16 : SDNodeXForm<imm, [{
   return CurDAG->getTargetConstant(N->getZExtValue(), SDLoc(N), MVT::i16);
 }]>;
 foreach Ext = [zext, anyext] in
-def : Pat<(i32 (and (Ext i16:$a), agx_uimm16:$c)),
+def : Pat<(i32 (and (Ext i16:$a), agx_imm8:$c)),
           (BITOP_I32_FROM16 TT_AND, 0, $a, 0, (i16 (agx_imm_to_i16 $c)))>;
 
 // (x >> 16) & m for an 8-bit m (byte 2 of a word): the and of the high half,
 // zero-extended by the bitop, on the ALU instead of a bfeil on the unit
 // integer multiplies and bit fields share.
 let AddedComplexity = 3 in
-def : Pat<(i32 (and (srl i32:$a, (i32 16)), agx_uimm16:$c)),
+def : Pat<(i32 (and (srl i32:$a, (i32 16)), agx_imm8:$c)),
           (BITOP_I32_FROM16 TT_AND, 0, (i16 (EXTRACT_SUBREG $a, hi16)), 0,
                             (i16 (agx_imm_to_i16 $c)))>;
 
@@ -194,51 +231,31 @@ def : Pat<(i32 (and i32:$a, 65535)),
           (BITOP_I32_FROM16 TT_MOV, 0, (i16 (EXTRACT_SUBREG $a, lo16)), 0,
                             (i16 0))>;
 
-def : Pat<(i64 (and i64:$a, i64:$b)),
+// 64-bit logic: on each half.
+class AGXLogicOp<SDNode node, int tt> {
+  SDNode Node = node;
+  int TT = tt;
+}
+foreach Op = [AGXLogicOp<and, TT_AND>, AGXLogicOp<or, TT_OR>,
+              AGXLogicOp<xor, TT_XOR>] in
+def : Pat<(i64 (Op.Node i64:$a, i64:$b)),
           (REG_SEQUENCE GPR64,
-            (BITOP_I32 TT_AND, 0, (EXTRACT_SUBREG $a, sub0), 0,
+            (BITOP_I32 Op.TT, 0, (EXTRACT_SUBREG $a, sub0), 0,
                        (EXTRACT_SUBREG $b, sub0)), sub0,
-            (BITOP_I32 TT_AND, 0, (EXTRACT_SUBREG $a, sub1), 0,
-                       (EXTRACT_SUBREG $b, sub1)), sub1)>;
-def : Pat<(i64 (or i64:$a, i64:$b)),
-          (REG_SEQUENCE GPR64,
-            (BITOP_I32 TT_OR, 0, (EXTRACT_SUBREG $a, sub0), 0,
-                       (EXTRACT_SUBREG $b, sub0)), sub0,
-            (BITOP_I32 TT_OR, 0, (EXTRACT_SUBREG $a, sub1), 0,
-                       (EXTRACT_SUBREG $b, sub1)), sub1)>;
-def : Pat<(i64 (xor i64:$a, i64:$b)),
-          (REG_SEQUENCE GPR64,
-            (BITOP_I32 TT_XOR, 0, (EXTRACT_SUBREG $a, sub0), 0,
-                       (EXTRACT_SUBREG $b, sub0)), sub0,
-            (BITOP_I32 TT_XOR, 0, (EXTRACT_SUBREG $a, sub1), 0,
+            (BITOP_I32 Op.TT, 0, (EXTRACT_SUBREG $a, sub1), 0,
                        (EXTRACT_SUBREG $b, sub1)), sub1)>;
 
-def BITREV_I32 : AGXALUPseudo<BITREV_g13, (outs GPR32:$dst),
-                              (ins SrcMods:$src0_mods, Src32Op:$src0), [],
-                              [WriteIMul]>;
-def POPCOUNT_I32 : AGXALUPseudo<POPCOUNT_g13, (outs GPR32:$dst),
-                                (ins SrcMods:$src0_mods, Src32Op:$src0), [],
-                                [WriteIMul]>;
+def BITREV_I32 : ALU1<BITREV_g13, GPR32, Src32Op, [WriteIMul]>;
+def POPCOUNT_I32 : ALU1<POPCOUNT_g13, GPR32, Src32Op, [WriteIMul]>;
 // Index of the most significant set bit, or -1 for zero.
-def FFS_I32 : AGXALUPseudo<FFS_g13, (outs GPR32:$dst),
-                           (ins SrcMods:$src0_mods, Src32Op:$src0), [],
-                           [WriteIMul]>;
+def FFS_I32 : ALU1<FFS_g13, GPR32, Src32Op, [WriteIMul]>;
 // The same with a 16-bit source, zero-extended (recorded: coverage
 // alu/popcount_r14_r6l, ffs_r14_r6l, bitrev_r14_r6l); AGXFoldOperands puts
 // them in place of a zero extension's move and the 32-bit form (L15-E361).
-def BITREV_I32_FROM16 : AGXALUPseudo<BITREV_g13, (outs GPR32:$dst),
-                                     (ins SrcMods:$src0_mods, Src16Op:$src0),
-                                     [], [WriteIMul]>;
-def POPCOUNT_I32_FROM16 : AGXALUPseudo<POPCOUNT_g13, (outs GPR32:$dst),
-                                       (ins SrcMods:$src0_mods, Src16Op:$src0),
-                                       [], [WriteIMul]>;
-def FFS_I32_FROM16 : AGXALUPseudo<FFS_g13, (outs GPR32:$dst),
-                                  (ins SrcMods:$src0_mods, Src16Op:$src0), [],
-                                  [WriteIMul]>;
-def INTL_I32 : AGXALUPseudo<INTL_g13, (outs GPR32:$dst),
-                            (ins SrcMods:$src0_mods, Src32Op:$src0,
-                                 SrcMods:$src1_mods, Src32Op:$src1), [],
-                            [WriteIMul]>;
+def BITREV_I32_FROM16 : ALU1<BITREV_g13, GPR32, Src16Op, [WriteIMul]>;
+def POPCOUNT_I32_FROM16 : ALU1<POPCOUNT_g13, GPR32, Src16Op, [WriteIMul]>;
+def FFS_I32_FROM16 : ALU1<FFS_g13, GPR32, Src16Op, [WriteIMul]>;
+def INTL_I32 : ALU2<INTL_g13, GPR32, Src32Op, Src32Op, [WriteIMul]>;
 
 def : Pat<(i32 (bitreverse AGXIntSrc32:$a)), (BITREV_I32 0, $a)>;
 def : Pat<(i32 (ctpop AGXIntSrc32:$a)), (POPCOUNT_I32 0, $a)>;
@@ -253,10 +270,7 @@ multiclass IAddPseudos<Instruction real, RegisterClass rc,
                        RegisterOperand src, ValueType vt, ComplexPattern pat,
                        SDPatternOperator node,
                        list<SchedReadWrite> sched = [WriteALU]> {
-  def NAME : AGXALUPseudo<real, (outs rc:$dst),
-                          (ins SrcMods:$src0_mods, src:$src0,
-                               SrcMods:$src1_mods, src:$src1, i32imm:$shift),
-                          [], sched>;
+  def NAME : ALU2Shift<real, rc, src, src, sched>;
   def : Pat<(vt (node pat:$a, pat:$b)),
             (!cast<Instruction>(NAME) 0, $a, 0, $b, 0)>;
 }
@@ -290,14 +304,8 @@ def : Pat<(i64 (add i64:$a, agx_neg_imm8_64:$c)), (ISUB_I64 0, $a, 0, (i64 (AGXN
 
 // Saturating add and subtract. Signedness comes from the sign extension
 // flags of the sources.
-def IADD_SAT_I32 : AGXALUPseudo<IADD_SAT_g13, (outs GPR32:$dst),
-                                (ins SrcMods:$src0_mods, Src32Op:$src0,
-                                     SrcMods:$src1_mods, Src32Op:$src1,
-                                     i32imm:$shift)>;
-def ISUB_SAT_I32 : AGXALUPseudo<ISUB_SAT_g13, (outs GPR32:$dst),
-                                (ins SrcMods:$src0_mods, Src32Op:$src0,
-                                     SrcMods:$src1_mods, Src32Op:$src1,
-                                     i32imm:$shift)>;
+def IADD_SAT_I32 : ALU2Shift<IADD_SAT_g13, GPR32, Src32Op, Src32Op>;
+def ISUB_SAT_I32 : ALU2Shift<ISUB_SAT_g13, GPR32, Src32Op, Src32Op>;
 
 def : Pat<(i32 (uaddsat AGXIntSrc32:$a, AGXIntSrc32:$b)),
           (IADD_SAT_I32 0, $a, 0, $b, 0)>;
@@ -311,18 +319,9 @@ def : Pat<(i32 (ssubsat i32:$a, i32:$b)),
 // The saturation is to the destination's size: 16-bit saturating adds and
 // subtracts, and a 32-bit value clamped to 16 bits and truncated (iadd.sat
 // of it and 0, sign-extended for the signed range).
-def IADD_SAT_I16 : AGXALUPseudo<IADD_SAT_g13, (outs GPR16:$dst),
-                                (ins SrcMods:$src0_mods, Src16Op:$src0,
-                                     SrcMods:$src1_mods, Src16Op:$src1,
-                                     i32imm:$shift)>;
-def ISUB_SAT_I16 : AGXALUPseudo<ISUB_SAT_g13, (outs GPR16:$dst),
-                                (ins SrcMods:$src0_mods, Src16Op:$src0,
-                                     SrcMods:$src1_mods, Src16Op:$src1,
-                                     i32imm:$shift)>;
-def IADD_SAT_I16_FROM32 : AGXALUPseudo<IADD_SAT_g13, (outs GPR16:$dst),
-                                       (ins SrcMods:$src0_mods, Src32Op:$src0,
-                                            SrcMods:$src1_mods, Src32Op:$src1,
-                                            i32imm:$shift)>;
+def IADD_SAT_I16 : ALU2Shift<IADD_SAT_g13, GPR16, Src16Op, Src16Op>;
+def ISUB_SAT_I16 : ALU2Shift<ISUB_SAT_g13, GPR16, Src16Op, Src16Op>;
+def IADD_SAT_I16_FROM32 : ALU2Shift<IADD_SAT_g13, GPR16, Src32Op, Src32Op>;
 
 def : Pat<(i16 (uaddsat AGXIntSrc16:$a, AGXIntSrc16:$b)),
           (IADD_SAT_I16 0, $a, 0, $b, 0)>;
@@ -345,31 +344,17 @@ def : Pat<(i16 (trunc (agx_uclamp16 i32:$x))),
 }
 
 // Sign and zero extension through iadd with a zero addend.
-def IADD_I32_FROM16 : AGXALUPseudo<IADD_g13, (outs GPR32:$dst),
-                                   (ins SrcMods:$src0_mods, Src16Op:$src0,
-                                        SrcMods:$src1_mods, Src16Op:$src1,
-                                        i32imm:$shift)>;
-def IADD_I64_FROM32 : AGXALUPseudo<IADD_g13, (outs GPR64:$dst),
-                                   (ins SrcMods:$src0_mods, Src32Op:$src0,
-                                        SrcMods:$src1_mods, Src32Op:$src1,
-                                        i32imm:$shift), [], [WriteALU64]>;
+def IADD_I32_FROM16 : ALU2Shift<IADD_g13, GPR32, Src16Op, Src16Op>;
+def IADD_I64_FROM32
+    : ALU2Shift<IADD_g13, GPR64, Src32Op, Src32Op, [WriteALU64]>;
 
 // 64-bit address arithmetic: base + (extended 32-bit index << shift).
-def IADD_I64_I32 : AGXALUPseudo<IADD_g13, (outs GPR64:$dst),
-                                (ins SrcMods:$src0_mods, Src64Op:$src0,
-                                     SrcMods:$src1_mods, Src32Op:$src1,
-                                     i32imm:$shift), [], [WriteALU64]>;
+def IADD_I64_I32 : ALU2Shift<IADD_g13, GPR64, Src64Op, Src32Op, [WriteALU64]>;
 
 // A 64-bit add or subtract of a 16-bit value sign or zero extended: the
 // 16-bit register as the source, instead of building the 64-bit value.
-def IADD_I64_I16 : AGXALUPseudo<IADD_g13, (outs GPR64:$dst),
-                                (ins SrcMods:$src0_mods, Src64Op:$src0,
-                                     SrcMods:$src1_mods, Src16Op:$src1,
-                                     i32imm:$shift), [], [WriteALU64]>;
-def ISUB_I64_I16 : AGXALUPseudo<ISUB_g13, (outs GPR64:$dst),
-                                (ins SrcMods:$src0_mods, Src64Op:$src0,
-                                     SrcMods:$src1_mods, Src16Op:$src1,
-                                     i32imm:$shift), [], [WriteALU64]>;
+def IADD_I64_I16 : ALU2Shift<IADD_g13, GPR64, Src64Op, Src16Op, [WriteALU64]>;
+def ISUB_I64_I16 : ALU2Shift<ISUB_g13, GPR64, Src64Op, Src16Op, [WriteALU64]>;
 let AddedComplexity = 10 in {
 def : Pat<(i64 (add i64:$a, (AGXExt16Src64 i16:$b, i32:$bm))),
           (IADD_I64_I16 0, $a, $bm, $b, 0)>;
@@ -393,10 +378,7 @@ def : Pat<(i64 (add i64:$a, (zext i32:$x))), (IADD_I64_I32 0, $a, 0, $x, 0)>;
 // zero-extended 32-bit value.
 def : Pat<(i64 (add i64:$a, (agx_build_pair i32:$x, (i32 0)))),
           (IADD_I64_I32 0, $a, 0, $x, 0)>;
-def ISUB_I64_I32 : AGXALUPseudo<ISUB_g13, (outs GPR64:$dst),
-                                (ins SrcMods:$src0_mods, Src64Op:$src0,
-                                     SrcMods:$src1_mods, Src32Op:$src1,
-                                     i32imm:$shift), [], [WriteALU64]>;
+def ISUB_I64_I32 : ALU2Shift<ISUB_g13, GPR64, Src64Op, Src32Op, [WriteALU64]>;
 def : Pat<(i64 (sub i64:$a, (zext i32:$x))), (ISUB_I64_I32 0, $a, 0, $x, 0)>;
 def : Pat<(i64 (sub i64:$a, (sext i32:$x))), (ISUB_I64_I32 0, $a, MOD_SX, $x, 0)>;
 def : Pat<(i64 (sub i64:$a, (agx_build_pair i32:$x, (i32 0)))),
@@ -422,12 +404,9 @@ def : Pat<(i64 (Node i64:$a, (agx_sext_pair i32:$x, srcvalue))),
 // A constant that fits 32 bits (beyond the 8-bit immediates) is added as a zero-extended 32-bit register: one
 // mov_imm and one GPR instead of a materialized 64-bit pair.
 def agx_u32_not_imm8 : ImmLeaf<i64, [{ return Imm > 0xff && isUInt<32>(Imm); }]>;
-def AGXLo32 : SDNodeXForm<imm, [{
-  return CurDAG->getTargetConstant(N->getZExtValue(), SDLoc(N), MVT::i32);
-}]>;
 let AddedComplexity = 5 in
 def : Pat<(i64 (add i64:$a, agx_u32_not_imm8:$c)),
-          (IADD_I64_I32 0, $a, 0, (MOV_IMM32 (AGXLo32 $c)), 0)>;
+          (IADD_I64_I32 0, $a, 0, (MOV_IMM32 (imm_to_i32 $c)), 0)>;
 def : Pat<(i64 (add i64:$a, (sext i32:$x))),
           (IADD_I64_I32 0, $a, MOD_SX, $x, 0)>;
 def : Pat<(i64 (add i64:$a, (shl i64:$b, agx_iadd_shift:$s))),
@@ -455,18 +434,15 @@ def : Pat<(i32 (or_disjoint AGXIntSrc32:$a, (shl AGXIntSrc32:$b, agx_iadd_shift:
 // The same on 16 bits (the 16-bit iadd takes the shift too; an i16 shift
 // amount).
 def agx_iadd_shift16 : ImmLeaf<i16, [{ return Imm >= 0 && Imm <= 4; }]>;
-def agx_shift16_to_i32 : SDNodeXForm<imm, [{
-  return CurDAG->getTargetConstant(N->getZExtValue(), SDLoc(N), MVT::i32);
-}]>;
 let AddedComplexity = 1 in
 def : Pat<(i16 (shl AGXIntSrc16:$b, agx_iadd_shift16:$s)),
-          (IADD_I16 0, (i16 0), 0, $b, (agx_shift16_to_i32 $s))>;
+          (IADD_I16 0, (i16 0), 0, $b, (imm_to_i32 $s))>;
 def : Pat<(i16 (add AGXIntSrc16:$a, (shl AGXIntSrc16:$b, agx_iadd_shift16:$s))),
-          (IADD_I16 0, $a, 0, $b, (agx_shift16_to_i32 $s))>;
+          (IADD_I16 0, $a, 0, $b, (imm_to_i32 $s))>;
 def : Pat<(i16 (sub AGXIntSrc16:$a, (shl AGXIntSrc16:$b, agx_iadd_shift16:$s))),
-          (ISUB_I16 0, $a, 0, $b, (agx_shift16_to_i32 $s))>;
+          (ISUB_I16 0, $a, 0, $b, (imm_to_i32 $s))>;
 def : Pat<(i16 (or_disjoint AGXIntSrc16:$a, (shl AGXIntSrc16:$b, agx_iadd_shift16:$s))),
-          (IADD_I16 0, $a, 0, $b, (agx_shift16_to_i32 $s))>;
+          (IADD_I16 0, $a, 0, $b, (imm_to_i32 $s))>;
 
 def : Pat<(i32 (sext i16:$a)), (IADD_I32_FROM16 MOD_SX, $a, 0, (i16 0), 0)>;
 // A 32-bit value widened: the value itself as the low half and a zero (or,
@@ -550,11 +526,7 @@ def : Pat<(i16 (trunc i64:$a)),
 multiclass IMAddPseudos<RegisterClass rc, RegisterOperand src,
                         RegisterOperand addend, ValueType vt, ComplexPattern pat,
                         list<SchedReadWrite> sched = [WriteIMul]> {
-  def NAME : AGXALUPseudo<IMADD_g13, (outs rc:$dst),
-                          (ins SrcMods:$src0_mods, src:$src0,
-                               SrcMods:$src1_mods, src:$src1,
-                               SrcMods:$src2_mods, addend:$src2, i32imm:$shift),
-                          [], sched>;
+  def NAME : ALU3Shift<IMADD_g13, rc, src, src, addend, sched>;
   def : Pat<(vt (mul pat:$a, pat:$b)),
             (!cast<Instruction>(NAME) 0, $a, 0, $b, 0, (vt 0), 0)>;
   def : Pat<(vt (add (mul pat:$a, pat:$b), pat:$c)),
@@ -571,11 +543,7 @@ def : Pat<(i32 (add (mul AGXIntSrc32:$a, AGXIntSrc32:$b),
 // the simulator's coverage recordings imsub_r14_r6_r7_r8 and its .sx and
 // immediate forms): a product minus a value is one instruction instead of
 // imadd and isub.
-def IMSUB_I32 : AGXALUPseudo<IMSUB_g13, (outs GPR32:$dst),
-                             (ins SrcMods:$src0_mods, Src32Op:$src0,
-                                  SrcMods:$src1_mods, Src32Op:$src1,
-                                  SrcMods:$src2_mods, Src32Op:$src2,
-                                  i32imm:$shift), [], [WriteIMul]>;
+def IMSUB_I32 : ALU3Shift<IMSUB_g13, GPR32, Src32Op, Src32Op, Src32Op>;
 def : Pat<(i32 (sub (mul AGXIntSrc32:$a, AGXIntSrc32:$b), AGXIntSrc32:$c)),
           (IMSUB_I32 0, $a, 0, $b, 0, $c, 0)>;
 
@@ -624,32 +592,12 @@ def : Pat<(i32 (add (agx_shl_local_oneuse AGXIntSrc32:$a, agx_imadd_shift_reg:$s
 // 32-bit adds, subtracts and multiply-adds of 16-bit values sign or zero
 // extended read the 16-bit registers (with .sx for the sign) instead of
 // extending them first: a 32-bit operation takes 16-bit sources.
-def IADD_I32_A16 : AGXALUPseudo<IADD_g13, (outs GPR32:$dst),
-                                (ins SrcMods:$src0_mods, Src16Op:$src0,
-                                     SrcMods:$src1_mods, Src32Op:$src1,
-                                     i32imm:$shift)>;
-def ISUB_I32_A16 : AGXALUPseudo<ISUB_g13, (outs GPR32:$dst),
-                                (ins SrcMods:$src0_mods, Src16Op:$src0,
-                                     SrcMods:$src1_mods, Src32Op:$src1,
-                                     i32imm:$shift)>;
-def ISUB_I32_B16 : AGXALUPseudo<ISUB_g13, (outs GPR32:$dst),
-                                (ins SrcMods:$src0_mods, Src32Op:$src0,
-                                     SrcMods:$src1_mods, Src16Op:$src1,
-                                     i32imm:$shift)>;
-def ISUB_I32_FROM16 : AGXALUPseudo<ISUB_g13, (outs GPR32:$dst),
-                                   (ins SrcMods:$src0_mods, Src16Op:$src0,
-                                        SrcMods:$src1_mods, Src16Op:$src1,
-                                        i32imm:$shift)>;
-def IMADD_I32_A16 : AGXALUPseudo<IMADD_g13, (outs GPR32:$dst),
-                                 (ins SrcMods:$src0_mods, Src16Op:$src0,
-                                      SrcMods:$src1_mods, Src32Op:$src1,
-                                      SrcMods:$src2_mods, Src32Op:$src2,
-                                      i32imm:$shift), [], [WriteIMul]>;
-def IMADD_I32_AB16 : AGXALUPseudo<IMADD_g13, (outs GPR32:$dst),
-                                  (ins SrcMods:$src0_mods, Src16Op:$src0,
-                                       SrcMods:$src1_mods, Src16Op:$src1,
-                                       SrcMods:$src2_mods, Src32Op:$src2,
-                                       i32imm:$shift), [], [WriteIMul]>;
+def IADD_I32_A16 : ALU2Shift<IADD_g13, GPR32, Src16Op, Src32Op>;
+def ISUB_I32_A16 : ALU2Shift<ISUB_g13, GPR32, Src16Op, Src32Op>;
+def ISUB_I32_B16 : ALU2Shift<ISUB_g13, GPR32, Src32Op, Src16Op>;
+def ISUB_I32_FROM16 : ALU2Shift<ISUB_g13, GPR32, Src16Op, Src16Op>;
+def IMADD_I32_A16 : ALU3Shift<IMADD_g13, GPR32, Src16Op, Src32Op, Src32Op>;
+def IMADD_I32_AB16 : ALU3Shift<IMADD_g13, GPR32, Src16Op, Src16Op, Src32Op>;
 
 let AddedComplexity = 4 in {
 def : Pat<(i32 (add (AGXExt16Src i16:$a, i32:$am), (AGXExt16Src i16:$b, i32:$bm))),
@@ -684,11 +632,8 @@ def : Pat<(i32 (add (AGXExt16Src i16:$a, i32:$am), agx_neg_imm8:$c)),
           (ISUB_I32_A16 $am, $a, 0, (i32 (AGXNegImm $c)), 0)>;
 
 // 32 x 32 -> 64-bit multiply-add.
-def IMADD_I64_FROM32 : AGXALUPseudo<IMADD_g13, (outs GPR64:$dst),
-                                    (ins SrcMods:$src0_mods, Src32Op:$src0,
-                                         SrcMods:$src1_mods, Src32Op:$src1,
-                                         SrcMods:$src2_mods, Src64Op:$src2,
-                                         i32imm:$shift), [], [WriteALU64]>;
+def IMADD_I64_FROM32
+    : ALU3Shift<IMADD_g13, GPR64, Src32Op, Src32Op, Src64Op, [WriteALU64]>;
 
 def : Pat<(i64 (mul (zext i32:$a), (zext i32:$b))),
           (IMADD_I64_FROM32 0, $a, 0, $b, 0, (i64 0), 0)>;
@@ -712,11 +657,8 @@ def : Pat<(i64 (add (AGXmul_wide_s i32:$a, i32:$b), i64:$c)),
 // imadd r14_r15, r6, r7, r8), not a pair with a zero high word (a move), nor
 // an iadd of the product after it (the 64-bit add on the unit the
 // multiply-add uses too: L15-E661; L15-E832)
-def IMADD_I64_C32 : AGXALUPseudo<IMADD_g13, (outs GPR64:$dst),
-                                 (ins SrcMods:$src0_mods, Src32Op:$src0,
-                                      SrcMods:$src1_mods, Src32Op:$src1,
-                                      SrcMods:$src2_mods, Src32Op:$src2,
-                                      i32imm:$shift), [], [WriteALU64]>;
+def IMADD_I64_C32
+    : ALU3Shift<IMADD_g13, GPR64, Src32Op, Src32Op, Src32Op, [WriteALU64]>;
 let AddedComplexity = 1 in {
 def : Pat<(i64 (add (AGXmul_wide_u i32:$a, i32:$b), (zext i32:$c))),
           (IMADD_I64_C32 0, $a, 0, $b, 0, $c, 0)>;
@@ -737,42 +679,24 @@ def : Pat<(i32 (mulhs i32:$a, i32:$b)),
 // Shifts and bit fields
 //===----------------------------------------------------------------------===//
 
-multiclass BitfieldPseudo<Instruction real, RegisterClass rc,
-                          RegisterOperand src> {
-  def NAME : AGXALUPseudo<real, (outs rc:$dst),
-                          (ins SrcMods:$src0_mods, src:$src0,
-                               SrcMods:$src1_mods, src:$src1,
-                               SrcMods:$src2_mods, src:$src2, i32imm:$mask),
-                          [], [WriteIMul]>;
-}
+class BitfieldPseudo<Instruction real, RegisterClass rc, RegisterOperand src>
+    : ALU3<real, rc, src, src, src, [WriteIMul], (ins i32imm:$mask)>;
 
-defm BFI_I16 : BitfieldPseudo<BFI_g13, GPR16, Src16Op>;
-defm BFI_I32 : BitfieldPseudo<BFI_g13, GPR32, Src32Op>;
-defm BFEIL_I16 : BitfieldPseudo<BFEIL_g13, GPR16, Src16Op>;
-defm BFEIL_I32 : BitfieldPseudo<BFEIL_g13, GPR32, Src32Op>;
-defm EXTR_I32 : BitfieldPseudo<EXTR_g13, GPR32, Src32Op>;
-defm SHLHI_I32 : BitfieldPseudo<SHLHI_g13, GPR32, Src32Op>;
+def BFI_I16 : BitfieldPseudo<BFI_g13, GPR16, Src16Op>;
+def BFI_I32 : BitfieldPseudo<BFI_g13, GPR32, Src32Op>;
+def BFEIL_I16 : BitfieldPseudo<BFEIL_g13, GPR16, Src16Op>;
+def BFEIL_I32 : BitfieldPseudo<BFEIL_g13, GPR32, Src32Op>;
+def EXTR_I32 : BitfieldPseudo<EXTR_g13, GPR32, Src32Op>;
+def SHLHI_I32 : BitfieldPseudo<SHLHI_g13, GPR32, Src32Op>;
 
-def ASR_I16 : AGXALUPseudo<ASR_g13, (outs GPR16:$dst),
-                           (ins SrcMods:$src0_mods, Src16Op:$src0,
-                                SrcMods:$src1_mods, Src16Op:$src1), [],
-                           [WriteIMul]>;
-def ASR_I32 : AGXALUPseudo<ASR_g13, (outs GPR32:$dst),
-                           (ins SrcMods:$src0_mods, Src32Op:$src0,
-                                SrcMods:$src1_mods, Src32Op:$src1), [],
-                           [WriteIMul]>;
-def ASRH_I32 : AGXALUPseudo<ASRH_g13, (outs GPR32:$dst),
-                           (ins SrcMods:$src0_mods, Src32Op:$src0,
-                                SrcMods:$src1_mods, Src32Op:$src1), [],
-                           [WriteIMul]>;
+def ASR_I16 : ALU2<ASR_g13, GPR16, Src16Op, Src16Op, [WriteIMul]>;
+def ASR_I32 : ALU2<ASR_g13, GPR32, Src32Op, Src32Op, [WriteIMul]>;
+def ASRH_I32 : ALU2<ASRH_g13, GPR32, Src32Op, Src32Op, [WriteIMul]>;
 
 // asr sign-extends its source from the source's size: a 16-bit value
 // sign-extended and shifted right is one asr of the 16-bit register (the
 // signed byte 1 of a word: asr of its low half by 8).
-def ASR_I32_A16 : AGXALUPseudo<ASR_g13, (outs GPR32:$dst),
-                               (ins SrcMods:$src0_mods, Src16Op:$src0,
-                                    SrcMods:$src1_mods, Src32Op:$src1), [],
-                               [WriteIMul]>;
+def ASR_I32_A16 : ALU2<ASR_g13, GPR32, Src16Op, Src32Op, [WriteIMul]>;
 let AddedComplexity = 3 in {
 def : Pat<(i32 (sra (sext_inreg i32:$a, i16), AGXIntSrc32:$s)),
           (ASR_I32_A16 0, (i16 (EXTRACT_SUBREG $a, lo16)), 0, $s)>;
@@ -817,23 +741,20 @@ def agx_shl_field : PatFrag<(ops node:$a, node:$s, node:$m),
   return Sh > 0 && Sh < 32 && V > 0xff && isUInt<32>(V) &&
          (V & ((uint64_t(1) << Sh) - 1)) == 0 && isMask_64(V >> Sh);
 }]>;
-def AGXShiftedFieldWidth : SDNodeXForm<imm, [{
+// The width of a field from its mask.
+def AGXFieldWidth : SDNodeXForm<imm, [{
   return CurDAG->getTargetConstant(llvm::popcount(N->getZExtValue()),
                                    SDLoc(N), MVT::i32);
 }]>;
 def : Pat<(i32 (agx_shl_field AGXIntSrc32:$a, (i32 imm:$s), (i32 imm:$m))),
           (BFI_I32 0, (i32 0), 0, $a, 0, (i32 imm:$s),
-                   (AGXShiftedFieldWidth $m))>;
+                   (AGXFieldWidth $m))>;
 // A field of x, (x >> s) & (2^k - 1), is one bfeil (offset s, width k)
 // instead of a shift and an and (AGXISelLowering turns (x & m) >> s into
 // this form).
 def agx_field_mask : PatLeaf<(imm), [{
   uint64_t V = N->getZExtValue();
   return V != 0 && isMask_64(V);
-}]>;
-def AGXFieldWidth : SDNodeXForm<imm, [{
-  return CurDAG->getTargetConstant(llvm::popcount(N->getZExtValue()),
-                                   SDLoc(N), MVT::i32);
 }]>;
 // Only for a shift with no other use: otherwise the shift stays and the and
 // (a cheaper instruction than bfeil) reads it.
@@ -1095,33 +1016,27 @@ defvar FC_GTE = 5;
 defvar FC_LTE = 6;
 defvar FC_GTN = 7;
 
-multiclass ICmpselPseudo<RegisterClass rc, RegisterOperand cmp,
-                         RegisterOperand sel, SchedWrite sched = WriteFP> {
-  def NAME : AGXALUPseudo<ICMPSEL_g13, (outs rc:$dst),
-                          (ins i32imm:$cc, SrcMods:$src0_mods, cmp:$src0,
-                               SrcMods:$src1_mods, cmp:$src1,
-                               SrcMods:$src2_mods, sel:$src2,
-                               SrcMods:$src3_mods, sel:$src3), [], [sched]>;
-}
-
-multiclass FCmpselPseudo<RegisterClass rc, RegisterOperand cmp,
-                         RegisterOperand sel, SchedWrite sched = WriteFP> {
-  def NAME : AGXALUPseudo<FCMPSEL_g13, (outs rc:$dst),
-                          (ins i32imm:$cc, SrcMods:$src0_mods, cmp:$src0,
-                               SrcMods:$src1_mods, cmp:$src1,
-                               SrcMods:$src2_mods, sel:$src2,
-                               SrcMods:$src3_mods, sel:$src3), [], [sched]>;
-}
+class CmpselPseudo<Instruction real, RegisterClass rc, RegisterOperand cmp,
+                   RegisterOperand sel, SchedWrite sched = WriteFP>
+    : AGXALUPseudo<real, (outs rc:$dst),
+                   !con((ins i32imm:$cc), Srcs4<cmp, cmp, sel, sel>.Ins), [],
+                   [sched]>;
+class ICmpselPseudo<RegisterClass rc, RegisterOperand cmp, RegisterOperand sel,
+                    SchedWrite sched = WriteFP>
+    : CmpselPseudo<ICMPSEL_g13, rc, cmp, sel, sched>;
+class FCmpselPseudo<RegisterClass rc, RegisterOperand cmp, RegisterOperand sel,
+                    SchedWrite sched = WriteFP>
+    : CmpselPseudo<FCMPSEL_g13, rc, cmp, sel, sched>;
 
 // Naming: <compare type>_<result type>.
-defm ICMPSEL_I32 : ICmpselPseudo<GPR32, Src32Op, Src32Op, WriteFP3>;
-defm ICMPSEL_I16 : ICmpselPseudo<GPR16, Src16Op, Src16Op>;
-defm ICMPSEL_I16_I32 : ICmpselPseudo<GPR32, Src16Op, Src32Op>;
-defm ICMPSEL_I32_I16 : ICmpselPseudo<GPR16, Src32Op, Src16Op>;
-defm FCMPSEL_F32 : FCmpselPseudo<GPR32, Src32Op, Src32Op, WriteFP3>;
-defm FCMPSEL_F16 : FCmpselPseudo<GPR16, Src16Op, Src16Op>;
-defm FCMPSEL_F16_I32 : FCmpselPseudo<GPR32, Src16Op, Src32Op>;
-defm FCMPSEL_F32_I16 : FCmpselPseudo<GPR16, Src32Op, Src16Op>;
+def ICMPSEL_I32 : ICmpselPseudo<GPR32, Src32Op, Src32Op, WriteFP3>;
+def ICMPSEL_I16 : ICmpselPseudo<GPR16, Src16Op, Src16Op>;
+def ICMPSEL_I16_I32 : ICmpselPseudo<GPR32, Src16Op, Src32Op>;
+def ICMPSEL_I32_I16 : ICmpselPseudo<GPR16, Src32Op, Src16Op>;
+def FCMPSEL_F32 : FCmpselPseudo<GPR32, Src32Op, Src32Op, WriteFP3>;
+def FCMPSEL_F16 : FCmpselPseudo<GPR16, Src16Op, Src16Op>;
+def FCMPSEL_F16_I32 : FCmpselPseudo<GPR32, Src16Op, Src32Op>;
+def FCMPSEL_F32_I16 : FCmpselPseudo<GPR16, Src32Op, Src16Op>;
 
 // setcc: (cond, hardware condition, swap true/false).
 class AGXCond<CondCode cond, int hw, bit swap> {
@@ -1147,29 +1062,28 @@ defvar AGXFPConds = [AGXCond<SETOEQ, FC_EQ, 0>, AGXCond<SETUNE, FC_EQ, 1>,
                      AGXCond<SETLT, FC_LT, 0>, AGXCond<SETGE, FC_GTE, 0>,
                      AGXCond<SETGT, FC_GT, 0>, AGXCond<SETLE, FC_LTE, 0>];
 
+// A comparison on the condition C, of integers or (fp) of floats with their
+// modifiers, and the cmpsel that selects between the arms t and f on it. The
+// arms are given as their operands, (inst mods, value).
+class AGXCmpSel<Instruction inst, ValueType cvt, ComplexPattern cpat,
+                AGXCond C, bit fp, dag t, dag f> {
+  dag Setcc = !if(fp, (setcc (cpat cvt:$a, i32:$am), (cpat cvt:$b, i32:$bm),
+                             C.CC),
+                      (setcc cpat:$a, cpat:$b, C.CC));
+  dag Sel = !con(!if(fp, (inst C.HW, $am, $a, $bm, $b),
+                         (inst C.HW, 0, $a, 0, $b)),
+                 !if(C.Swap, !con(f, t), !con(t, f)));
+}
+
 multiclass SetCCPats<Instruction inst, ValueType cvt, ValueType rvt,
                      ComplexPattern cpat, ComplexPattern spat,
                      list<AGXCond> conds, bit fp> {
   foreach C = conds in {
-    if fp then {
-      def : Pat<(rvt (setcc (cpat cvt:$a, i32:$am), (cpat cvt:$b, i32:$bm),
-                            C.CC)),
-                !if(C.Swap, (inst C.HW, $am, $a, $bm, $b, 0, (rvt 0), 0, (rvt 1)),
-                            (inst C.HW, $am, $a, $bm, $b, 0, (rvt 1), 0, (rvt 0)))>;
-      def : Pat<(rvt (select (i32 (setcc (cpat cvt:$a, i32:$am),
-                                         (cpat cvt:$b, i32:$bm), C.CC)),
-                             spat:$x, spat:$y)),
-                !if(C.Swap, (inst C.HW, $am, $a, $bm, $b, 0, $y, 0, $x),
-                            (inst C.HW, $am, $a, $bm, $b, 0, $x, 0, $y))>;
-    } else {
-      def : Pat<(rvt (setcc cpat:$a, cpat:$b, C.CC)),
-                !if(C.Swap, (inst C.HW, 0, $a, 0, $b, 0, (rvt 0), 0, (rvt 1)),
-                            (inst C.HW, 0, $a, 0, $b, 0, (rvt 1), 0, (rvt 0)))>;
-      def : Pat<(rvt (select (i32 (setcc cpat:$a, cpat:$b, C.CC)),
-                             spat:$x, spat:$y)),
-                !if(C.Swap, (inst C.HW, 0, $a, 0, $b, 0, $y, 0, $x),
-                            (inst C.HW, 0, $a, 0, $b, 0, $x, 0, $y))>;
-    }
+    defvar Truth = AGXCmpSel<inst, cvt, cpat, C, fp, (inst 0, (rvt 1)),
+                             (inst 0, (rvt 0))>;
+    defvar Sel = AGXCmpSel<inst, cvt, cpat, C, fp, (inst 0, $x), (inst 0, $y)>;
+    def : Pat<(rvt Truth.Setcc), Truth.Sel>;
+    def : Pat<(rvt (select (i32 Sel.Setcc), spat:$x, spat:$y)), Sel.Sel>;
   }
 }
 
@@ -1186,17 +1100,8 @@ defm : SetCCPats<FCMPSEL_F16_I32, f16, i32, AGXFPSrc16, AGXIntSrc32,
 multiclass SelectCCPats<Instruction inst, ValueType cvt, ValueType rvt,
                         ComplexPattern cpat, list<AGXCond> conds, bit fp> {
   foreach C = conds in {
-    if fp then
-      def : Pat<(rvt (select (i32 (setcc (cpat cvt:$a, i32:$am),
-                                         (cpat cvt:$b, i32:$bm), C.CC)),
-                             rvt:$x, rvt:$y)),
-                !if(C.Swap, (inst C.HW, $am, $a, $bm, $b, 0, $y, 0, $x),
-                            (inst C.HW, $am, $a, $bm, $b, 0, $x, 0, $y))>;
-    else
-      def : Pat<(rvt (select (i32 (setcc cpat:$a, cpat:$b, C.CC)),
-                             rvt:$x, rvt:$y)),
-                !if(C.Swap, (inst C.HW, 0, $a, 0, $b, 0, $y, 0, $x),
-                            (inst C.HW, 0, $a, 0, $b, 0, $x, 0, $y))>;
+    defvar Sel = AGXCmpSel<inst, cvt, cpat, C, fp, (inst 0, $x), (inst 0, $y)>;
+    def : Pat<(rvt (select (i32 Sel.Setcc), rvt:$x, rvt:$y)), Sel.Sel>;
   }
 }
 
@@ -1209,17 +1114,9 @@ defm : SelectCCPats<FCMPSEL_F16_I32, f16, f32, AGXFPSrc16, AGXFPConds, 1>;
 multiclass SelectCC16ImmPats<Instruction inst, ValueType cvt,
                              ComplexPattern cpat, list<AGXCond> conds, bit fp> {
   foreach C = conds in {
-    if fp then
-      def : Pat<(i16 (AGXtruthsel (i32 (setcc (cpat cvt:$a, i32:$am),
-                                              (cpat cvt:$b, i32:$bm), C.CC)),
-                                  AGXIntSrc16:$x, AGXIntSrc16:$y)),
-                !if(C.Swap, (inst C.HW, $am, $a, $bm, $b, 0, $y, 0, $x),
-                            (inst C.HW, $am, $a, $bm, $b, 0, $x, 0, $y))>;
-    else
-      def : Pat<(i16 (AGXtruthsel (i32 (setcc cpat:$a, cpat:$b, C.CC)),
-                                  AGXIntSrc16:$x, AGXIntSrc16:$y)),
-                !if(C.Swap, (inst C.HW, 0, $a, 0, $b, 0, $y, 0, $x),
-                            (inst C.HW, 0, $a, 0, $b, 0, $x, 0, $y))>;
+    defvar Sel = AGXCmpSel<inst, cvt, cpat, C, fp, (inst 0, $x), (inst 0, $y)>;
+    def : Pat<(i16 (AGXtruthsel (i32 Sel.Setcc), AGXIntSrc16:$x,
+                                AGXIntSrc16:$y)), Sel.Sel>;
   }
 }
 defm : SelectCC16ImmPats<ICMPSEL_I32_I16, i32, AGXIntSrc32, AGXIntConds, 0>;
@@ -1389,30 +1286,20 @@ def : Pat<(f16 (AGXfmin_nanprop f16:$a, f16:$b)),
 // Floating point arithmetic
 //===----------------------------------------------------------------------===//
 
-multiclass FBinPseudo<Instruction real, RegisterClass rc, RegisterOperand src,
-                      list<SchedReadWrite> sched = [WriteFP]> {
-  def NAME : AGXALUPseudo<real, (outs rc:$dst),
-                          (ins SrcMods:$src0_mods, src:$src0,
-                               SrcMods:$src1_mods, src:$src1), [], sched>;
-}
+class FBinPseudo<Instruction real, RegisterClass rc, RegisterOperand src>
+    : ALU2<real, rc, src, src, [WriteFP]>;
 
-defm FADD32_F32 : FBinPseudo<FADD32_g13, GPR32, Src32Op>;
-defm FMUL32_F32 : FBinPseudo<FMUL32_g13, GPR32, Src32Op>;
-defm FADD16_F16 : FBinPseudo<FADD16_g13, GPR16, Src16Op>;
-defm FMUL16_F16 : FBinPseudo<FMUL16_g13, GPR16, Src16Op>;
-defm FADD32_SAT_F32 : FBinPseudo<FADD32_SAT_g13, GPR32, Src32Op>;
-defm FADD16_SAT_F16 : FBinPseudo<FADD16_SAT_g13, GPR16, Src16Op>;
-defm FMUL32_SAT_F32 : FBinPseudo<FMUL32_SAT_g13, GPR32, Src32Op>;
-defm FMUL16_SAT_F16 : FBinPseudo<FMUL16_SAT_g13, GPR16, Src16Op>;
+def FADD32_F32 : FBinPseudo<FADD32_g13, GPR32, Src32Op>;
+def FMUL32_F32 : FBinPseudo<FMUL32_g13, GPR32, Src32Op>;
+def FADD16_F16 : FBinPseudo<FADD16_g13, GPR16, Src16Op>;
+def FMUL16_F16 : FBinPseudo<FMUL16_g13, GPR16, Src16Op>;
+def FADD32_SAT_F32 : FBinPseudo<FADD32_SAT_g13, GPR32, Src32Op>;
+def FADD16_SAT_F16 : FBinPseudo<FADD16_SAT_g13, GPR16, Src16Op>;
+def FMUL32_SAT_F32 : FBinPseudo<FMUL32_SAT_g13, GPR32, Src32Op>;
+def FMUL16_SAT_F16 : FBinPseudo<FMUL16_SAT_g13, GPR16, Src16Op>;
 // Conversions between half and single precision through fadd32 -0.0.
-def FADD32_F32_F16 : AGXALUPseudo<FADD32_g13, (outs GPR32:$dst),
-                                  (ins SrcMods:$src0_mods, Src16Op:$src0,
-                                       SrcMods:$src1_mods, Src16Op:$src1), [],
-                                  [WriteFP]>;
-def FADD32_F16_F32 : AGXALUPseudo<FADD32_g13, (outs GPR16:$dst),
-                                  (ins SrcMods:$src0_mods, Src32Op:$src0,
-                                       SrcMods:$src1_mods, Src32Op:$src1), [],
-                                  [WriteFP]>;
+def FADD32_F32_F16 : FBinPseudo<FADD32_g13, GPR32, Src16Op>;
+def FADD32_F16_F32 : FBinPseudo<FADD32_g13, GPR16, Src32Op>;
 
 def : Pat<(f32 (fadd (AGXFPSrc32 f32:$a, i32:$am), (AGXFPSrc32 f32:$b, i32:$bm))),
           (FADD32_F32 $am, $a, $bm, $b)>;
@@ -1448,20 +1335,20 @@ def agx_fpimm0 : FPImmLeaf<fAny, [{ return Imm.isExactlyValue(+0.0); }]>;
 def agx_fpimm1 : FPImmLeaf<fAny, [{ return Imm.isExactlyValue(+1.0); }]>;
 
 // A float select with +0.0 as an arm: the immediate 0 (its bits) there, not
-// a register holding it (relu, maximum(x, +0), is one fcmpsel).
-multiclass SelectZeroArmPats<Instruction inst, ValueType vt,
-                             ComplexPattern cpat, ValueType zt> {
-  foreach C = AGXFPConds in {
-    def : Pat<(vt (select (i32 (setcc (cpat vt:$a, i32:$am),
-                                      (cpat vt:$b, i32:$bm), C.CC)),
-                          (vt agx_fpimm0), vt:$y)),
-              !if(C.Swap, (inst C.HW, $am, $a, $bm, $b, 0, $y, 0, (zt 0)),
-                          (inst C.HW, $am, $a, $bm, $b, 0, (zt 0), 0, $y))>;
-    def : Pat<(vt (select (i32 (setcc (cpat vt:$a, i32:$am),
-                                      (cpat vt:$b, i32:$bm), C.CC)),
-                          vt:$x, (vt agx_fpimm0))),
-              !if(C.Swap, (inst C.HW, $am, $a, $bm, $b, 0, (zt 0), 0, $x),
-                          (inst C.HW, $am, $a, $bm, $b, 0, $x, 0, (zt 0)))>;
+// a register holding it (relu, maximum(x, +0), is one fcmpsel). On a float
+// comparison, or (the integer immediate 0 is +0.0's bits) on an integer one.
+multiclass SelectZeroArmPats<Instruction inst, ValueType cvt, ValueType vt,
+                             ComplexPattern cpat, ValueType zt,
+                             list<AGXCond> conds, bit fp> {
+  foreach C = conds in {
+    defvar ZeroX = AGXCmpSel<inst, cvt, cpat, C, fp, (inst 0, (zt 0)),
+                             (inst 0, $y)>;
+    defvar ZeroY = AGXCmpSel<inst, cvt, cpat, C, fp, (inst 0, $x),
+                             (inst 0, (zt 0))>;
+    def : Pat<(vt (select (i32 ZeroX.Setcc), (vt agx_fpimm0), vt:$y)),
+              ZeroX.Sel>;
+    def : Pat<(vt (select (i32 ZeroY.Setcc), vt:$x, (vt agx_fpimm0))),
+              ZeroY.Sel>;
   }
 }
 // min / max with +0.0 (relu): the compare's operand the float immediate 0.0
@@ -1478,28 +1365,11 @@ def : Pat<(f16 (fminnum f16:$a, (f16 agx_fpimm0))),
           (FCMPSEL_F16 FC_LTN, 0, $a, 0, (i16 0), 0, $a, 0, (i16 0))>;
 }
 
-// The same for a float select on an integer comparison (the integer
-// immediate 0 is +0.0's bits).
-multiclass ICmpSelectZeroArmPats<Instruction inst, ValueType cvt,
-                                 ValueType vt, ComplexPattern cpat,
-                                 ValueType zt> {
-  foreach C = AGXIntConds in {
-    def : Pat<(vt (select (i32 (setcc cpat:$a, cpat:$b, C.CC)),
-                          (vt agx_fpimm0), vt:$y)),
-              !if(C.Swap, (inst C.HW, 0, $a, 0, $b, 0, $y, 0, (zt 0)),
-                          (inst C.HW, 0, $a, 0, $b, 0, (zt 0), 0, $y))>;
-    def : Pat<(vt (select (i32 (setcc cpat:$a, cpat:$b, C.CC)),
-                          vt:$x, (vt agx_fpimm0))),
-              !if(C.Swap, (inst C.HW, 0, $a, 0, $b, 0, (zt 0), 0, $x),
-                          (inst C.HW, 0, $a, 0, $b, 0, $x, 0, (zt 0)))>;
-  }
-}
-let AddedComplexity = 2 in
-defm : ICmpSelectZeroArmPats<ICMPSEL_I32, i32, f32, AGXIntSrc32, i32>;
-
 let AddedComplexity = 2 in {
-defm : SelectZeroArmPats<FCMPSEL_F32, f32, AGXFPSrc32, i32>;
-defm : SelectZeroArmPats<FCMPSEL_F16, f16, AGXFPSrc16, i16>;
+defm : SelectZeroArmPats<ICMPSEL_I32, i32, f32, AGXIntSrc32, i32, AGXIntConds,
+                         0>;
+defm : SelectZeroArmPats<FCMPSEL_F32, f32, f32, AGXFPSrc32, i32, AGXFPConds, 1>;
+defm : SelectZeroArmPats<FCMPSEL_F16, f16, f16, AGXFPSrc16, i16, AGXFPConds, 1>;
 }
 
 def : Pat<(f32 (fminnum (fmaxnum (AGXFPSrc32 f32:$a, i32:$am), (f32 agx_fpimm0)),
@@ -1511,18 +1381,14 @@ def : Pat<(f32 (fpextend (AGXFPSrc16 f16:$a, i32:$am))),
 def : Pat<(f16 (fpround (AGXFPSrc32 f32:$a, i32:$am))),
           (FADD32_F16_F32 $am, $a, 0, (i32 FPIMM_NEG_ZERO))>;
 
-multiclass FMAPseudo<Instruction real, RegisterClass rc, RegisterOperand src,
-                     SchedWrite sched = WriteFP> {
-  def NAME : AGXALUPseudo<real, (outs rc:$dst),
-                          (ins SrcMods:$src0_mods, src:$src0,
-                               SrcMods:$src1_mods, src:$src1,
-                               SrcMods:$src2_mods, src:$src2), [], [sched]>;
-}
+class FMAPseudo<Instruction real, RegisterClass rc, RegisterOperand src,
+                SchedWrite sched = WriteFP>
+    : ALU3<real, rc, src, src, src, [sched]>;
 
-defm FMADD32_F32 : FMAPseudo<FMADD32_g13, GPR32, Src32Op, WriteFP3>;
-defm FMADD16_F16 : FMAPseudo<FMADD16_g13, GPR16, Src16Op>;
-defm FMADD32_SAT_F32 : FMAPseudo<FMADD32_SAT_g13, GPR32, Src32Op, WriteFP3>;
-defm FMADD16_SAT_F16 : FMAPseudo<FMADD16_SAT_g13, GPR16, Src16Op>;
+def FMADD32_F32 : FMAPseudo<FMADD32_g13, GPR32, Src32Op, WriteFP3>;
+def FMADD16_F16 : FMAPseudo<FMADD16_g13, GPR16, Src16Op>;
+def FMADD32_SAT_F32 : FMAPseudo<FMADD32_SAT_g13, GPR32, Src32Op, WriteFP3>;
+def FMADD16_SAT_F16 : FMAPseudo<FMADD16_SAT_g13, GPR16, Src16Op>;
 
 // The clamp to [0, 1] (AGXfsat): the .sat form of the operation that produced
 // the value, or an addition of -0.
@@ -1562,15 +1428,8 @@ def : Pat<(f16 (fma (AGXFPSrc16 f16:$a, i32:$am), (AGXFPSrc16 f16:$b, i32:$bm),
 // single precision and converts that to half precision (applegpu's
 // saturate_and_set_thread_result), as fptrunc of the operation does: the
 // conversion folds into the operation it converts.
-def FMUL32_F16_F32 : AGXALUPseudo<FMUL32_g13, (outs GPR16:$dst),
-                                  (ins SrcMods:$src0_mods, Src32Op:$src0,
-                                       SrcMods:$src1_mods, Src32Op:$src1), [],
-                                  [WriteFP]>;
-def FMADD32_F16_F32 : AGXALUPseudo<FMADD32_g13, (outs GPR16:$dst),
-                                   (ins SrcMods:$src0_mods, Src32Op:$src0,
-                                        SrcMods:$src1_mods, Src32Op:$src1,
-                                        SrcMods:$src2_mods, Src32Op:$src2), [],
-                                   [WriteFP3]>;
+def FMUL32_F16_F32 : FBinPseudo<FMUL32_g13, GPR16, Src32Op>;
+def FMADD32_F16_F32 : FMAPseudo<FMADD32_g13, GPR16, Src32Op, WriteFP3>;
 // Not when a source extends half precision: the FADD32_M / FMADD32_M forms
 // read it directly (and their result converts with an fadd).
 class AGXOneUseF32Op<dag ops, dag frag> : PatFrag<ops, frag, [{
@@ -1605,83 +1464,41 @@ def : Pat<(f16 (fpround (f32 (agx_fma_oneuse (AGXFPSrc32 f32:$a, i32:$am),
 // extension from half precision is folded into its uses (as Mesa's
 // agx_optimizer_fmov folds f2f32): FADD32_M<a><b> and FMADD32_M<a><b><c>
 // read 16-bit registers where a size is 16.
-class FPSrcOp<int size> {
-  RegisterOperand op = !if(!eq(size, 16), Src16Op, Src32Op);
+// A source of the given size, bound to $<n> and its modifiers to $<n>m: the
+// operand, and the pattern (of size 16: the extension of a half).
+class FPSrc<int size, string n> {
+  RegisterOperand Op = !if(!eq(size, 16), Src16Op, Src32Op);
+  dag Pat = !if(!eq(size, 16),
+                (f32 (fpextend !dag(AGXFPSrc16, [f16, i32], [n, n#"m"]))),
+                !dag(AGXFPSrc32, [f32, i32], [n, n#"m"]));
 }
 foreach s0 = [16, 32] in
 foreach s1 = [16, 32] in {
+  defvar A = FPSrc<s0, "a">;
+  defvar B = FPSrc<s1, "b">;
   if !or(!eq(s0, 16), !eq(s1, 16)) then {
-    def FADD32_M#s0#s1 : AGXALUPseudo<FADD32_g13, (outs GPR32:$dst),
-                                      (ins SrcMods:$src0_mods, FPSrcOp<s0>.op:$src0,
-                                           SrcMods:$src1_mods, FPSrcOp<s1>.op:$src1),
-                                      [], [WriteFP]>;
-    def FMUL32_M#s0#s1 : AGXALUPseudo<FMUL32_g13, (outs GPR32:$dst),
-                                      (ins SrcMods:$src0_mods, FPSrcOp<s0>.op:$src0,
-                                           SrcMods:$src1_mods, FPSrcOp<s1>.op:$src1),
-                                      [], [WriteFP]>;
+    def FADD32_M#s0#s1 : ALU2<FADD32_g13, GPR32, A.Op, B.Op, [WriteFP]>;
+    def FMUL32_M#s0#s1 : ALU2<FMUL32_g13, GPR32, A.Op, B.Op, [WriteFP]>;
+    def : Pat<(f32 (fadd A.Pat, B.Pat)),
+              (!cast<Instruction>("FADD32_M"#s0#s1) $am, $a, $bm, $b)>;
+    def : Pat<(f32 (fmul A.Pat, B.Pat)),
+              (!cast<Instruction>("FMUL32_M"#s0#s1) $am, $a, $bm, $b)>;
   }
   foreach s2 = [16, 32] in
-  if !or(!eq(s0, 16), !eq(s1, 16), !eq(s2, 16)) then
-  def FMADD32_M#s0#s1#s2 : AGXALUPseudo<FMADD32_g13, (outs GPR32:$dst),
-                                        (ins SrcMods:$src0_mods, FPSrcOp<s0>.op:$src0,
-                                             SrcMods:$src1_mods, FPSrcOp<s1>.op:$src1,
-                                             SrcMods:$src2_mods, FPSrcOp<s2>.op:$src2),
-                                        [], [WriteFP]>;
+  if !or(!eq(s0, 16), !eq(s1, 16), !eq(s2, 16)) then {
+    defvar C = FPSrc<s2, "c">;
+    def FMADD32_M#s0#s1#s2
+        : ALU3<FMADD32_g13, GPR32, A.Op, B.Op, C.Op, [WriteFP]>;
+    def : Pat<(f32 (fma A.Pat, B.Pat, C.Pat)),
+              (!cast<Instruction>("FMADD32_M"#s0#s1#s2) $am, $a, $bm, $b,
+                                                        $cm, $c)>;
+  }
 }
-
-def : Pat<(f32 (fadd (f32 (fpextend (AGXFPSrc16 f16:$a, i32:$am))),
-                  (f32 (fpextend (AGXFPSrc16 f16:$b, i32:$bm))))),
-          (FADD32_M1616 $am, $a, $bm, $b)>;
-def : Pat<(f32 (fadd (f32 (fpextend (AGXFPSrc16 f16:$a, i32:$am))),
-                  (AGXFPSrc32 f32:$b, i32:$bm))),
-          (FADD32_M1632 $am, $a, $bm, $b)>;
-def : Pat<(f32 (fadd (AGXFPSrc32 f32:$a, i32:$am),
-                  (f32 (fpextend (AGXFPSrc16 f16:$b, i32:$bm))))),
-          (FADD32_M3216 $am, $a, $bm, $b)>;
-def : Pat<(f32 (fmul (f32 (fpextend (AGXFPSrc16 f16:$a, i32:$am))),
-                  (f32 (fpextend (AGXFPSrc16 f16:$b, i32:$bm))))),
-          (FMUL32_M1616 $am, $a, $bm, $b)>;
-def : Pat<(f32 (fmul (f32 (fpextend (AGXFPSrc16 f16:$a, i32:$am))),
-                  (AGXFPSrc32 f32:$b, i32:$bm))),
-          (FMUL32_M1632 $am, $a, $bm, $b)>;
-def : Pat<(f32 (fmul (AGXFPSrc32 f32:$a, i32:$am),
-                  (f32 (fpextend (AGXFPSrc16 f16:$b, i32:$bm))))),
-          (FMUL32_M3216 $am, $a, $bm, $b)>;
-def : Pat<(f32 (fma (f32 (fpextend (AGXFPSrc16 f16:$a, i32:$am))),
-                 (f32 (fpextend (AGXFPSrc16 f16:$b, i32:$bm))),
-                 (f32 (fpextend (AGXFPSrc16 f16:$c, i32:$cm))))),
-          (FMADD32_M161616 $am, $a, $bm, $b, $cm, $c)>;
-def : Pat<(f32 (fma (f32 (fpextend (AGXFPSrc16 f16:$a, i32:$am))),
-                 (f32 (fpextend (AGXFPSrc16 f16:$b, i32:$bm))),
-                 (AGXFPSrc32 f32:$c, i32:$cm))),
-          (FMADD32_M161632 $am, $a, $bm, $b, $cm, $c)>;
-def : Pat<(f32 (fma (f32 (fpextend (AGXFPSrc16 f16:$a, i32:$am))),
-                 (AGXFPSrc32 f32:$b, i32:$bm),
-                 (f32 (fpextend (AGXFPSrc16 f16:$c, i32:$cm))))),
-          (FMADD32_M163216 $am, $a, $bm, $b, $cm, $c)>;
-def : Pat<(f32 (fma (f32 (fpextend (AGXFPSrc16 f16:$a, i32:$am))),
-                 (AGXFPSrc32 f32:$b, i32:$bm),
-                 (AGXFPSrc32 f32:$c, i32:$cm))),
-          (FMADD32_M163232 $am, $a, $bm, $b, $cm, $c)>;
-def : Pat<(f32 (fma (AGXFPSrc32 f32:$a, i32:$am),
-                 (f32 (fpextend (AGXFPSrc16 f16:$b, i32:$bm))),
-                 (f32 (fpextend (AGXFPSrc16 f16:$c, i32:$cm))))),
-          (FMADD32_M321616 $am, $a, $bm, $b, $cm, $c)>;
-def : Pat<(f32 (fma (AGXFPSrc32 f32:$a, i32:$am),
-                 (f32 (fpextend (AGXFPSrc16 f16:$b, i32:$bm))),
-                 (AGXFPSrc32 f32:$c, i32:$cm))),
-          (FMADD32_M321632 $am, $a, $bm, $b, $cm, $c)>;
-def : Pat<(f32 (fma (AGXFPSrc32 f32:$a, i32:$am),
-                 (AGXFPSrc32 f32:$b, i32:$bm),
-                 (f32 (fpextend (AGXFPSrc16 f16:$c, i32:$cm))))),
-          (FMADD32_M323216 $am, $a, $bm, $b, $cm, $c)>;
 
 multiclass FUnaryPseudo<Instruction real, SDPatternOperator node,
                         list<SchedReadWrite> sched = [WriteFRound]> {
-  def _F32 : AGXALUPseudo<real, (outs GPR32:$dst),
-                          (ins SrcMods:$src0_mods, Src32Op:$src0), [], sched>;
-  def _F16 : AGXALUPseudo<real, (outs GPR16:$dst),
-                          (ins SrcMods:$src0_mods, Src16Op:$src0), [], sched>;
+  def _F32 : ALU1<real, GPR32, Src32Op, sched>;
+  def _F16 : ALU1<real, GPR16, Src16Op, sched>;
   def : Pat<(f32 (node (AGXFPSrc32 f32:$a, i32:$am))),
             (!cast<Instruction>(NAME#"_F32") $am, $a)>;
   def : Pat<(f16 (node (AGXFPSrc16 f16:$a, i32:$am))),
@@ -1736,26 +1553,36 @@ defvar CVT_S32_TO_F = 11;
 defvar ROUND_RTZ = 0;
 defvar ROUND_RTE = 1;
 
-multiclass ConvertPseudo<RegisterClass rc, RegisterOperand src> {
-  def NAME : AGXALUPseudo<CONVERT_g13, (outs rc:$dst),
-                          (ins i32imm:$mode, SrcMods:$src0_mods, src:$src0,
-                               i32imm:$round), [], [WriteIMul]>;
-}
+class ConvertPseudo<RegisterClass rc, RegisterOperand src>
+    : AGXALUPseudo<CONVERT_g13, (outs rc:$dst),
+                   (ins i32imm:$mode, SrcMods:$src0_mods, src:$src0,
+                        i32imm:$round), [], [WriteIMul]>;
 
 // Naming: CONVERT_<dst bits>_<src bits>.
-defm CONVERT_32_32 : ConvertPseudo<GPR32, Src32Op>;
-defm CONVERT_32_16 : ConvertPseudo<GPR32, Src16Op>;
-defm CONVERT_16_32 : ConvertPseudo<GPR16, Src32Op>;
-defm CONVERT_16_16 : ConvertPseudo<GPR16, Src16Op>;
+def CONVERT_32_32 : ConvertPseudo<GPR32, Src32Op>;
+def CONVERT_32_16 : ConvertPseudo<GPR32, Src16Op>;
+def CONVERT_16_32 : ConvertPseudo<GPR16, Src32Op>;
+def CONVERT_16_16 : ConvertPseudo<GPR16, Src16Op>;
 
-def : Pat<(i32 (fp_to_sint f32:$a)), (CONVERT_32_32 CVT_F_TO_S32, 0, $a, ROUND_RTZ)>;
-def : Pat<(i32 (fp_to_uint f32:$a)), (CONVERT_32_32 CVT_F_TO_U32, 0, $a, ROUND_RTZ)>;
-def : Pat<(i32 (fp_to_sint f16:$a)), (CONVERT_32_16 CVT_F_TO_S32, 0, $a, ROUND_RTZ)>;
-def : Pat<(i32 (fp_to_uint f16:$a)), (CONVERT_32_16 CVT_F_TO_U32, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (fp_to_sint f32:$a)), (CONVERT_16_32 CVT_F_TO_S16, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (fp_to_uint f32:$a)), (CONVERT_16_32 CVT_F_TO_U16, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (fp_to_sint f16:$a)), (CONVERT_16_16 CVT_F_TO_S16, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (fp_to_uint f16:$a)), (CONVERT_16_16 CVT_F_TO_U16, 0, $a, ROUND_RTZ)>;
+// The modes of the conversions between a float and the integer type vt.
+class CvtModes<ValueType vt> {
+  int FToS = !if(!eq(vt, i32), CVT_F_TO_S32, CVT_F_TO_S16);
+  int FToU = !if(!eq(vt, i32), CVT_F_TO_U32, CVT_F_TO_U16);
+  int SToF = !if(!eq(vt, i32), CVT_S32_TO_F, CVT_S16_TO_F);
+  int UToF = !if(!eq(vt, i32), CVT_U32_TO_F, CVT_U16_TO_F);
+}
+// The convert pseudo from a value of type src to one of type dst.
+class Cvt<ValueType dst, ValueType src> {
+  Instruction Inst = !cast<Instruction>("CONVERT_"#dst.Size#"_"#src.Size);
+}
+
+foreach IVT = [i32, i16] in
+foreach FVT = [f32, f16] in {
+  def : Pat<(IVT (fp_to_sint FVT:$a)),
+            (Cvt<IVT, FVT>.Inst CvtModes<IVT>.FToS, 0, $a, ROUND_RTZ)>;
+  def : Pat<(IVT (fp_to_uint FVT:$a)),
+            (Cvt<IVT, FVT>.Inst CvtModes<IVT>.FToU, 0, $a, ROUND_RTZ)>;
+}
 // convert saturates, and NaN converts to 0 (B27).
 // A conversion of a value rounded to nearest even (rint, roundeven,
 // nearbyint: CUDA's __float2int_rn) is one convert that rounds so. The
@@ -1768,31 +1595,28 @@ def : Pat<(i16 (fp_to_uint f16:$a)), (CONVERT_16_16 CVT_F_TO_U16, 0, $a, ROUND_R
 // exponentials' n = rint(x log2 e), converted and also multiplied.)
 foreach R = [frint, froundeven, fnearbyint] in {
 defvar RN = PatFrag<(ops node:$a), (R node:$a), [{ return N->hasOneUse(); }]>;
-def : Pat<(i32 (fp_to_sint (f32 (RN f32:$a)))), (CONVERT_32_32 CVT_S32_TO_F, 0, $a, ROUND_RTZ)>;
-def : Pat<(i32 (fp_to_uint (f32 (RN f32:$a)))), (CONVERT_32_32 CVT_U32_TO_F, 0, $a, ROUND_RTZ)>;
-def : Pat<(i32 (fp_to_sint (f16 (RN f16:$a)))), (CONVERT_32_16 CVT_S32_TO_F, 0, $a, ROUND_RTZ)>;
-def : Pat<(i32 (fp_to_uint (f16 (RN f16:$a)))), (CONVERT_32_16 CVT_U32_TO_F, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (fp_to_sint (f32 (RN f32:$a)))), (CONVERT_16_32 CVT_S16_TO_F, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (fp_to_uint (f32 (RN f32:$a)))), (CONVERT_16_32 CVT_U16_TO_F, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (fp_to_sint (f16 (RN f16:$a)))), (CONVERT_16_16 CVT_S16_TO_F, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (fp_to_uint (f16 (RN f16:$a)))), (CONVERT_16_16 CVT_U16_TO_F, 0, $a, ROUND_RTZ)>;
-def : Pat<(i32 (fp_to_sint_sat (f32 (RN f32:$a)), i32)), (CONVERT_32_32 CVT_S32_TO_F, 0, $a, ROUND_RTZ)>;
-def : Pat<(i32 (fp_to_uint_sat (f32 (RN f32:$a)), i32)), (CONVERT_32_32 CVT_U32_TO_F, 0, $a, ROUND_RTZ)>;
-def : Pat<(i32 (fp_to_sint_sat (f16 (RN f16:$a)), i32)), (CONVERT_32_16 CVT_S32_TO_F, 0, $a, ROUND_RTZ)>;
-def : Pat<(i32 (fp_to_uint_sat (f16 (RN f16:$a)), i32)), (CONVERT_32_16 CVT_U32_TO_F, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (fp_to_sint_sat (f32 (RN f32:$a)), i16)), (CONVERT_16_32 CVT_S16_TO_F, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (fp_to_uint_sat (f32 (RN f32:$a)), i16)), (CONVERT_16_32 CVT_U16_TO_F, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (fp_to_sint_sat (f16 (RN f16:$a)), i16)), (CONVERT_16_16 CVT_S16_TO_F, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (fp_to_uint_sat (f16 (RN f16:$a)), i16)), (CONVERT_16_16 CVT_U16_TO_F, 0, $a, ROUND_RTZ)>;
+foreach IVT = [i32, i16] in
+foreach FVT = [f32, f16] in {
+  def : Pat<(IVT (fp_to_sint (FVT (RN FVT:$a)))),
+            (Cvt<IVT, FVT>.Inst CvtModes<IVT>.SToF, 0, $a, ROUND_RTZ)>;
+  def : Pat<(IVT (fp_to_uint (FVT (RN FVT:$a)))),
+            (Cvt<IVT, FVT>.Inst CvtModes<IVT>.UToF, 0, $a, ROUND_RTZ)>;
 }
-def : Pat<(i32 (fp_to_sint_sat f32:$a, i32)), (CONVERT_32_32 CVT_F_TO_S32, 0, $a, ROUND_RTZ)>;
-def : Pat<(i32 (fp_to_uint_sat f32:$a, i32)), (CONVERT_32_32 CVT_F_TO_U32, 0, $a, ROUND_RTZ)>;
-def : Pat<(i32 (fp_to_sint_sat f16:$a, i32)), (CONVERT_32_16 CVT_F_TO_S32, 0, $a, ROUND_RTZ)>;
-def : Pat<(i32 (fp_to_uint_sat f16:$a, i32)), (CONVERT_32_16 CVT_F_TO_U32, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (fp_to_sint_sat f32:$a, i16)), (CONVERT_16_32 CVT_F_TO_S16, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (fp_to_uint_sat f32:$a, i16)), (CONVERT_16_32 CVT_F_TO_U16, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (fp_to_sint_sat f16:$a, i16)), (CONVERT_16_16 CVT_F_TO_S16, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (fp_to_uint_sat f16:$a, i16)), (CONVERT_16_16 CVT_F_TO_U16, 0, $a, ROUND_RTZ)>;
+foreach IVT = [i32, i16] in
+foreach FVT = [f32, f16] in {
+  def : Pat<(IVT (fp_to_sint_sat (FVT (RN FVT:$a)), IVT)),
+            (Cvt<IVT, FVT>.Inst CvtModes<IVT>.SToF, 0, $a, ROUND_RTZ)>;
+  def : Pat<(IVT (fp_to_uint_sat (FVT (RN FVT:$a)), IVT)),
+            (Cvt<IVT, FVT>.Inst CvtModes<IVT>.UToF, 0, $a, ROUND_RTZ)>;
+}
+}
+foreach IVT = [i32, i16] in
+foreach FVT = [f32, f16] in {
+  def : Pat<(IVT (fp_to_sint_sat FVT:$a, IVT)),
+            (Cvt<IVT, FVT>.Inst CvtModes<IVT>.FToS, 0, $a, ROUND_RTZ)>;
+  def : Pat<(IVT (fp_to_uint_sat FVT:$a, IVT)),
+            (Cvt<IVT, FVT>.Inst CvtModes<IVT>.FToU, 0, $a, ROUND_RTZ)>;
+}
 // The 8-bit saturating modes (mode 0 / 1 with the direction field clear; as
 // for 16 and 32 bits, mode bit 1 rounds to nearest even, for a rint, roundeven
 // or nearbyint with no other use).
@@ -1800,24 +1624,29 @@ defvar CVT_F_TO_U8 = 0;
 defvar CVT_F_TO_S8 = 1;
 defvar CVT_F_TO_U8_RN = 2;
 defvar CVT_F_TO_S8_RN = 3;
-def : Pat<(i16 (AGXcvt_f_to_u8 f32:$a)), (CONVERT_16_32 CVT_F_TO_U8, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (AGXcvt_f_to_s8 f32:$a)), (CONVERT_16_32 CVT_F_TO_S8, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (AGXcvt_f_to_u8 f16:$a)), (CONVERT_16_16 CVT_F_TO_U8, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (AGXcvt_f_to_s8 f16:$a)), (CONVERT_16_16 CVT_F_TO_S8, 0, $a, ROUND_RTZ)>;
+foreach FVT = [f32, f16] in {
+  def : Pat<(i16 (AGXcvt_f_to_u8 FVT:$a)),
+            (Cvt<i16, FVT>.Inst CVT_F_TO_U8, 0, $a, ROUND_RTZ)>;
+  def : Pat<(i16 (AGXcvt_f_to_s8 FVT:$a)),
+            (Cvt<i16, FVT>.Inst CVT_F_TO_S8, 0, $a, ROUND_RTZ)>;
+}
 // The convert truncates: a ftrunc before it (round's lowering) is free.
 defvar TZ8 = PatFrag<(ops node:$a), (ftrunc node:$a), [{ return N->hasOneUse(); }]>;
-let AddedComplexity = 1 in {
-def : Pat<(i16 (AGXcvt_f_to_u8 (f32 (TZ8 f32:$a)))), (CONVERT_16_32 CVT_F_TO_U8, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (AGXcvt_f_to_s8 (f32 (TZ8 f32:$a)))), (CONVERT_16_32 CVT_F_TO_S8, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (AGXcvt_f_to_u8 (f16 (TZ8 f16:$a)))), (CONVERT_16_16 CVT_F_TO_U8, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (AGXcvt_f_to_s8 (f16 (TZ8 f16:$a)))), (CONVERT_16_16 CVT_F_TO_S8, 0, $a, ROUND_RTZ)>;
+let AddedComplexity = 1 in
+foreach FVT = [f32, f16] in {
+  def : Pat<(i16 (AGXcvt_f_to_u8 (FVT (TZ8 FVT:$a)))),
+            (Cvt<i16, FVT>.Inst CVT_F_TO_U8, 0, $a, ROUND_RTZ)>;
+  def : Pat<(i16 (AGXcvt_f_to_s8 (FVT (TZ8 FVT:$a)))),
+            (Cvt<i16, FVT>.Inst CVT_F_TO_S8, 0, $a, ROUND_RTZ)>;
 }
 foreach R = [frint, froundeven, fnearbyint] in {
 defvar RN8 = PatFrag<(ops node:$a), (R node:$a), [{ return N->hasOneUse(); }]>;
-def : Pat<(i16 (AGXcvt_f_to_u8 (f32 (RN8 f32:$a)))), (CONVERT_16_32 CVT_F_TO_U8_RN, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (AGXcvt_f_to_s8 (f32 (RN8 f32:$a)))), (CONVERT_16_32 CVT_F_TO_S8_RN, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (AGXcvt_f_to_u8 (f16 (RN8 f16:$a)))), (CONVERT_16_16 CVT_F_TO_U8_RN, 0, $a, ROUND_RTZ)>;
-def : Pat<(i16 (AGXcvt_f_to_s8 (f16 (RN8 f16:$a)))), (CONVERT_16_16 CVT_F_TO_S8_RN, 0, $a, ROUND_RTZ)>;
+foreach FVT = [f32, f16] in {
+  def : Pat<(i16 (AGXcvt_f_to_u8 (FVT (RN8 FVT:$a)))),
+            (Cvt<i16, FVT>.Inst CVT_F_TO_U8_RN, 0, $a, ROUND_RTZ)>;
+  def : Pat<(i16 (AGXcvt_f_to_s8 (FVT (RN8 FVT:$a)))),
+            (Cvt<i16, FVT>.Inst CVT_F_TO_S8_RN, 0, $a, ROUND_RTZ)>;
+}
 }
 def : Pat<(f32 (sint_to_fp i32:$a)), (CONVERT_32_32 CVT_S32_TO_F, 0, $a, ROUND_RTE)>;
 def : Pat<(f32 (uint_to_fp i32:$a)), (CONVERT_32_32 CVT_U32_TO_F, 0, $a, ROUND_RTE)>;
@@ -2163,38 +1992,31 @@ def STACK_STORE_64 : StackStorePseudo<GPR32x2>;
 def STACK_STORE_96 : StackStorePseudo<GPR96>;
 def STACK_STORE_128 : StackStorePseudo<GPR128>;
 
-def : Pat<(i32 (private_load (AGXStackAddr i32:$off))),
-          (STACK_LOAD_32 0, FMT_I32, 1, $off)>;
-def : Pat<(f32 (private_load (AGXStackAddr i32:$off))),
+foreach VT = [i32, f32] in
+def : Pat<(VT (private_load (AGXStackAddr i32:$off))),
           (STACK_LOAD_32 0, FMT_I32, 1, $off)>;
 def : Pat<(i64 (private_load (AGXStackAddr i32:$off))),
           (STACK_LOAD_64 0, FMT_I32, 3, $off)>;
-def : Pat<(i16 (private_load (AGXStackAddr i32:$off))),
+foreach VT = [i16, f16] in
+def : Pat<(VT (private_load (AGXStackAddr i32:$off))),
           (STACK_LOAD_16 0, FMT_I16, 1, $off)>;
-def : Pat<(f16 (private_load (AGXStackAddr i32:$off))),
-          (STACK_LOAD_16 0, FMT_I16, 1, $off)>;
-def : Pat<(i16 (private_extloadi8 (AGXStackAddr i32:$off))),
+foreach Load = [private_extloadi8, private_zextloadi8] in
+def : Pat<(i16 (Load (AGXStackAddr i32:$off))),
           (STACK_LOAD_16 0, FMT_I8, 1, $off)>;
-def : Pat<(i16 (private_zextloadi8 (AGXStackAddr i32:$off))),
-          (STACK_LOAD_16 0, FMT_I8, 1, $off)>;
-def : Pat<(i32 (private_extloadi8 (AGXStackAddr i32:$off))),
+foreach Load = [private_extloadi8, private_zextloadi8] in
+def : Pat<(i32 (Load (AGXStackAddr i32:$off))),
           (STACK_LOAD_32 0, FMT_I8, 1, $off)>;
-def : Pat<(i32 (private_zextloadi8 (AGXStackAddr i32:$off))),
-          (STACK_LOAD_32 0, FMT_I8, 1, $off)>;
-def : Pat<(i32 (private_extloadi16 (AGXStackAddr i32:$off))),
-          (STACK_LOAD_32 0, FMT_I16, 1, $off)>;
-def : Pat<(i32 (private_zextloadi16 (AGXStackAddr i32:$off))),
+foreach Load = [private_extloadi16, private_zextloadi16] in
+def : Pat<(i32 (Load (AGXStackAddr i32:$off))),
           (STACK_LOAD_32 0, FMT_I16, 1, $off)>;
 
-def : Pat<(private_store i32:$v, (AGXStackAddr i32:$off)),
-          (STACK_STORE_32 0, FMT_I32, 1, $v, $off)>;
-def : Pat<(private_store f32:$v, (AGXStackAddr i32:$off)),
+foreach VT = [i32, f32] in
+def : Pat<(private_store VT:$v, (AGXStackAddr i32:$off)),
           (STACK_STORE_32 0, FMT_I32, 1, $v, $off)>;
 def : Pat<(private_store i64:$v, (AGXStackAddr i32:$off)),
           (STACK_STORE_64 0, FMT_I32, 3, $v, $off)>;
-def : Pat<(private_store i16:$v, (AGXStackAddr i32:$off)),
-          (STACK_STORE_16 0, FMT_I16, 1, $v, $off)>;
-def : Pat<(private_store f16:$v, (AGXStackAddr i32:$off)),
+foreach VT = [i16, f16] in
+def : Pat<(private_store VT:$v, (AGXStackAddr i32:$off)),
           (STACK_STORE_16 0, FMT_I16, 1, $v, $off)>;
 def : Pat<(private_truncstorei8 i16:$v, (AGXStackAddr i32:$off)),
           (STACK_STORE_16 0, FMT_I8, 1, $v, $off)>;
@@ -2246,61 +2068,31 @@ defvar AOP_AND = 8;
 defvar AOP_OR = 9;
 defvar AOP_XOR = 10;
 
-let mayLoad = 1, mayStore = 1, hasSideEffects = 1, IsMemory = 1 in {
-def DEVICE_ATOMIC : AGXPseudo<(outs GPR32:$R),
-                              (ins i32imm:$op, i32imm:$g, Base64Op:$A,
-                                   IndexOp:$O, i32imm:$sgn, GPR32:$S,
-                                   i32imm:$coherent)> {
+let mayLoad = 1, mayStore = 1, hasSideEffects = 1, IsMemory = 1,
+    SchedRW = [WriteAtomic] in {
+class DeviceAtomicPseudo<dag outs, RegisterClass data>
+    : AGXPseudo<outs, (ins i32imm:$op, i32imm:$g, Base64Op:$A, IndexOp:$O,
+                           i32imm:$sgn, data:$S, i32imm:$coherent)> {
   let G13Real = ATOMIC_g13;
   let IsAsync = 1;
-  let SchedRW = [WriteAtomic];
+}
+class LocalAtomicPseudo<RegisterClass data>
+    : AGXPseudo<(outs GPR32:$R), (ins i32imm:$op, LocalBaseOp:$A,
+                                      LocalIndexOp:$O, data:$S)> {
+  let G13Real = THREADGROUP_ATOMIC_g13;
 }
 
+def DEVICE_ATOMIC : DeviceAtomicPseudo<(outs GPR32:$R), GPR32>;
 // The data operand is the pair {new value, compare value}.
-def DEVICE_ATOMIC_CMPXCHG : AGXPseudo<(outs GPR32:$R),
-                                      (ins i32imm:$op, i32imm:$g, Base64Op:$A,
-                                           IndexOp:$O, i32imm:$sgn, GPR64:$S,
-                                           i32imm:$coherent)> {
-  let G13Real = ATOMIC_g13;
-  let IsAsync = 1;
-  let SchedRW = [WriteAtomic];
-}
-
+def DEVICE_ATOMIC_CMPXCHG : DeviceAtomicPseudo<(outs GPR32:$R), GPR64>;
 // A 32-bit atomic whose old value is unused: no result register, and so no
 // wait (Mesa drops unused atomic results the same way, agx_dce).
-def DEVICE_ATOMIC_NORET : AGXPseudo<(outs),
-                                    (ins i32imm:$op, i32imm:$g, Base64Op:$A,
-                                         IndexOp:$O, i32imm:$sgn, GPR32:$S,
-                                         i32imm:$coherent)> {
-  let G13Real = ATOMIC_g13;
-  let IsAsync = 1;
-  let SchedRW = [WriteAtomic];
-}
-
+def DEVICE_ATOMIC_NORET : DeviceAtomicPseudo<(outs), GPR32>;
 // A 64-bit atomic without a result (the hardware returns only a "changed"
 // flag).
-def DEVICE_ATOMIC64_NORET : AGXPseudo<(outs),
-                                      (ins i32imm:$op, i32imm:$g, Base64Op:$A,
-                                           IndexOp:$O, i32imm:$sgn, GPR64:$S,
-                                           i32imm:$coherent)> {
-  let G13Real = ATOMIC_g13;
-  let IsAsync = 1;
-  let SchedRW = [WriteAtomic];
-}
-
-def LOCAL_ATOMIC : AGXPseudo<(outs GPR32:$R),
-                             (ins i32imm:$op, LocalBaseOp:$A, LocalIndexOp:$O,
-                                  GPR32:$S)> {
-  let G13Real = THREADGROUP_ATOMIC_g13;
-  let SchedRW = [WriteAtomic];
-}
-
-def LOCAL_ATOMIC_CMPXCHG : AGXPseudo<(outs GPR32:$R),
-                                     (ins i32imm:$op, LocalBaseOp:$A,
-                                          LocalIndexOp:$O, GPR64:$S)> {
-  let G13Real = THREADGROUP_ATOMIC_g13;
-  let SchedRW = [WriteAtomic];
-}
+def DEVICE_ATOMIC64_NORET : DeviceAtomicPseudo<(outs), GPR64>;
+def LOCAL_ATOMIC : LocalAtomicPseudo<GPR32>;
+def LOCAL_ATOMIC_CMPXCHG : LocalAtomicPseudo<GPR64>;
 }
 
 class AtomicFrag<SDPatternOperator op, list<int> as>
@@ -2461,22 +2253,13 @@ def WAIT : AGXPseudo<(outs), (ins i32imm:$slot), [(int_agx_wait timm:$slot)]> {
 // SIMD-group operations
 //===----------------------------------------------------------------------===//
 
-def shuffle_imm_xform : SDNodeXForm<imm, [{
-  return CurDAG->getTargetConstant(N->getZExtValue(), SDLoc(N), MVT::i16);
-}]>;
 def shuffle_imm : ImmLeaf<i32, [{ return Imm >= 0 && Imm < 256; }],
-                          shuffle_imm_xform>;
+                          agx_imm_to_i16>;
 
 multiclass ShufflePseudo<Instruction real, SDPatternOperator intr> {
   let isConvergent = 1 in {
-  def _32 : AGXALUPseudo<real, (outs GPR32:$dst),
-                         (ins SrcMods:$src0_mods, Src32Op:$src0,
-                              SrcMods:$src1_mods, Src16Op:$src1), [],
-                         [WriteShuffle]>;
-  def _16 : AGXALUPseudo<real, (outs GPR16:$dst),
-                         (ins SrcMods:$src0_mods, Src16Op:$src0,
-                              SrcMods:$src1_mods, Src16Op:$src1), [],
-                         [WriteShuffle]>;
+  def _32 : ALU2<real, GPR32, Src32Op, Src16Op, [WriteShuffle]>;
+  def _16 : ALU2<real, GPR16, Src16Op, Src16Op, [WriteShuffle]>;
   }
   foreach VT = [i32, f32] in
   def : Pat<(VT (intr VT:$v, i32:$idx)),
@@ -2490,10 +2273,10 @@ multiclass ShufflePseudo<Instruction real, SDPatternOperator intr> {
   let AddedComplexity = 10 in {
   foreach VT = [i32, f32] in
   def : Pat<(VT (intr VT:$v, shuffle_imm:$idx)),
-            (!cast<Instruction>(NAME#"_32") 0, $v, 0, (i16 (shuffle_imm_xform $idx)))>;
+            (!cast<Instruction>(NAME#"_32") 0, $v, 0, (i16 (agx_imm_to_i16 $idx)))>;
   foreach VT = [i16, f16] in
   def : Pat<(VT (intr VT:$v, shuffle_imm:$idx)),
-            (!cast<Instruction>(NAME#"_16") 0, $v, 0, (i16 (shuffle_imm_xform $idx)))>;
+            (!cast<Instruction>(NAME#"_16") 0, $v, 0, (i16 (agx_imm_to_i16 $idx)))>;
   }
 }
 
@@ -2510,22 +2293,15 @@ defm SIMD_SHUFFLE_ROTATE_UP : ShufflePseudo<SIMD_SHUFFLE_ROTATE_UP_g13,
 defm QUAD_SHUFFLE_ROTATE_UP : ShufflePseudo<QUAD_SHUFFLE_ROTATE_UP_g13,
                                            int_agx_quad_shuffle_rotate_up>;
 
-let isConvergent = 1 in {
-def ICMP_BALLOT : AGXALUPseudo<ICMP_BALLOT_g13, (outs GPR32:$dst),
-                               (ins i32imm:$cc, SrcMods:$src0_mods,
-                                    Src32Op:$src0, SrcMods:$src1_mods,
-                                    Src32Op:$src1), [], [WriteShuffle]>;
-def ICMP_QUAD_BALLOT : AGXALUPseudo<ICMP_QUAD_BALLOT_g13, (outs GPR32:$dst),
-                                    (ins i32imm:$cc, SrcMods:$src0_mods,
-                                         Src32Op:$src0, SrcMods:$src1_mods,
-                                         Src32Op:$src1), [], [WriteShuffle]>;
+class BallotPseudo<Instruction real>
+    : AGXALUPseudo<real, (outs GPR32:$dst),
+                   !con((ins i32imm:$cc), Srcs2<Src32Op, Src32Op>.Ins), [],
+                   [WriteShuffle]> {
+  let isConvergent = 1;
 }
-
-let isConvergent = 1 in
-def FCMP_BALLOT : AGXALUPseudo<FCMP_BALLOT_g13, (outs GPR32:$dst),
-                               (ins i32imm:$cc, SrcMods:$src0_mods,
-                                    Src32Op:$src0, SrcMods:$src1_mods,
-                                    Src32Op:$src1), [], [WriteShuffle]>;
+def ICMP_BALLOT : BallotPseudo<ICMP_BALLOT_g13>;
+def ICMP_QUAD_BALLOT : BallotPseudo<ICMP_QUAD_BALLOT_g13>;
+def FCMP_BALLOT : BallotPseudo<FCMP_BALLOT_g13>;
 
 // ballot(c) = icmp_ballot nueq c, 0 (the inverted ueq condition is 8).
 def : Pat<(i32 (AGXballot i32:$c)),
@@ -2559,13 +2335,10 @@ def AGXSIMDOpImm#Op.Op : TImmLeaf<i32, "return Imm == "#Op.Op#";">;
 foreach Kind = AGXReduceKinds in
 foreach Op = AGXSIMDOps in {
   defvar Real = !cast<Instruction>(Kind.Name#"_"#Op.Name#"_g13");
+  defvar Sched = [!if(!or(!eq(Kind.Opc, 1), !eq(Kind.Opc, 3)),
+                      WriteSIMDReduce, WriteQuadReduce)];
   let isConvergent = 1 in
-  def Kind.Name#_#Op.Name#_32
-      : AGXALUPseudo<Real, (outs GPR32:$dst),
-                     (ins SrcMods:$src0_mods, Src32Op:$src0), [],
-                     [!if(!eq(Kind.Opc, 1), WriteSIMDReduce,
-                          !if(!eq(Kind.Opc, 3), WriteSIMDReduce,
-                              WriteQuadReduce))]>;
+  def Kind.Name#_#Op.Name#_32 : ALU1<Real, GPR32, Src32Op, Sched>;
   defvar Intr = !cond(!eq(Kind.Opc, 0) : int_agx_quad_reduce,
                       !eq(Kind.Opc, 1) : int_agx_simd_reduce,
                       !eq(Kind.Opc, 2) : int_agx_quad_prefix,
@@ -2576,30 +2349,17 @@ foreach Op = AGXSIMDOps in {
   // The 16-bit forms (half-register source and destination: fp16 for the
   // float operations; recorded on the M2 Max, e.g. simd_fadd r14l, r6l).
   let isConvergent = 1 in
-  def Kind.Name#_#Op.Name#_16
-      : AGXALUPseudo<Real, (outs GPR16:$dst),
-                     (ins SrcMods:$src0_mods, Src16Op:$src0), [],
-                     [!if(!eq(Kind.Opc, 1), WriteSIMDReduce,
-                          !if(!eq(Kind.Opc, 3), WriteSIMDReduce,
-                              WriteQuadReduce))]>;
+  def Kind.Name#_#Op.Name#_16 : ALU1<Real, GPR16, Src16Op, Sched>;
   foreach VT = [i16, f16] in
   def : Pat<(VT (Intr VT:$v, (i32 !cast<TImmLeaf>("AGXSIMDOpImm"#Op.Op)))),
             (!cast<Instruction>(Kind.Name#"_"#Op.Name#"_16") 0, $v)>;
 }
 
 let isConvergent = 1 in {
-def SIMD_MATRIX_FMADD32 : AGXALUPseudo<SIMD_MATRIX_FMADD32_g13,
-                                       (outs GPR64:$dst),
-                                       (ins SrcMods:$src0_mods, Src64Op:$src0,
-                                            SrcMods:$src1_mods, Src64Op:$src1,
-                                            SrcMods:$src2_mods, Src64Op:$src2),
-                                       [], [WriteSIMDMatrix]>;
-def SIMD_MATRIX_FMADD16 : AGXALUPseudo<SIMD_MATRIX_FMADD16_g13,
-                                       (outs GPR32:$dst),
-                                       (ins SrcMods:$src0_mods, GPR32SrcOp:$src0,
-                                            SrcMods:$src1_mods, GPR32SrcOp:$src1,
-                                            SrcMods:$src2_mods, GPR32SrcOp:$src2),
-                                       [], [WriteSIMDMatrix]>;
+def SIMD_MATRIX_FMADD32
+    : ALU3<SIMD_MATRIX_FMADD32_g13, GPR64, Src64Op, Src64Op, Src64Op, [WriteSIMDMatrix]>;
+def SIMD_MATRIX_FMADD16
+    : ALU3<SIMD_MATRIX_FMADD16_g13, GPR32, GPR32SrcOp, GPR32SrcOp, GPR32SrcOp, [WriteSIMDMatrix]>;
 }
 
 let Predicates = [HasSIMDMatrix] in {
@@ -2616,57 +2376,22 @@ def : Pat<(i32 (int_agx_simd_matrix_fmadd16 i32:$a, i32:$b, i32:$c)),
 // Exec mask instructions, operating on the nesting counter r0l.
 let hasSideEffects = 1, Uses = [R0L], Defs = [R0L], IsExecMaskOp = 1,
     SchedRW = [WriteControl] in {
-def IF_ICMP : AGXPseudo<(outs), (ins i32imm:$nest, i32imm:$cc,
-                                     SrcMods:$src0_mods, Src32Op:$src0,
-                                     SrcMods:$src1_mods, Src32Op:$src1,
-                                     i32imm:$n)> {
-  let G13Real = IF_ICMP_g13;
+// The second source of the 16-bit forms is an immediate or a 16-bit register
+// (the first is compared zero-extended, as every integer comparison takes a
+// 16-bit source).
+class ExecCmpPseudo<Instruction real, RegisterOperand src = Src32Op>
+    : AGXPseudo<(outs), !con((ins i32imm:$nest, i32imm:$cc),
+                             Srcs2<src, src>.Ins, (ins i32imm:$n))> {
+  let G13Real = real;
 }
-def ELSE_ICMP : AGXPseudo<(outs), (ins i32imm:$nest, i32imm:$cc,
-                                       SrcMods:$src0_mods, Src32Op:$src0,
-                                       SrcMods:$src1_mods, Src32Op:$src1,
-                                       i32imm:$n)> {
-  let G13Real = ELSE_ICMP_g13;
-}
-def WHILE_ICMP : AGXPseudo<(outs), (ins i32imm:$nest, i32imm:$cc,
-                                        SrcMods:$src0_mods, Src32Op:$src0,
-                                        SrcMods:$src1_mods, Src32Op:$src1,
-                                        i32imm:$n)> {
-  let G13Real = WHILE_ICMP_g13;
-}
-// The same with a 16-bit first source (compared zero-extended, as every
-// integer comparison takes a 16-bit source), the second an immediate or
-// 16-bit register.
-def IF_ICMP16 : AGXPseudo<(outs), (ins i32imm:$nest, i32imm:$cc,
-                                       SrcMods:$src0_mods, Src16Op:$src0,
-                                       SrcMods:$src1_mods, Src16Op:$src1,
-                                       i32imm:$n)> {
-  let G13Real = IF_ICMP_g13;
-}
-def WHILE_ICMP16 : AGXPseudo<(outs), (ins i32imm:$nest, i32imm:$cc,
-                                          SrcMods:$src0_mods, Src16Op:$src0,
-                                          SrcMods:$src1_mods, Src16Op:$src1,
-                                          i32imm:$n)> {
-  let G13Real = WHILE_ICMP_g13;
-}
-def IF_FCMP : AGXPseudo<(outs), (ins i32imm:$nest, i32imm:$cc,
-                                     SrcMods:$src0_mods, Src32Op:$src0,
-                                     SrcMods:$src1_mods, Src32Op:$src1,
-                                     i32imm:$n)> {
-  let G13Real = IF_FCMP_g13;
-}
-def ELSE_FCMP : AGXPseudo<(outs), (ins i32imm:$nest, i32imm:$cc,
-                                       SrcMods:$src0_mods, Src32Op:$src0,
-                                       SrcMods:$src1_mods, Src32Op:$src1,
-                                       i32imm:$n)> {
-  let G13Real = ELSE_FCMP_g13;
-}
-def WHILE_FCMP : AGXPseudo<(outs), (ins i32imm:$nest, i32imm:$cc,
-                                        SrcMods:$src0_mods, Src32Op:$src0,
-                                        SrcMods:$src1_mods, Src32Op:$src1,
-                                        i32imm:$n)> {
-  let G13Real = WHILE_FCMP_g13;
-}
+def IF_ICMP : ExecCmpPseudo<IF_ICMP_g13>;
+def ELSE_ICMP : ExecCmpPseudo<ELSE_ICMP_g13>;
+def WHILE_ICMP : ExecCmpPseudo<WHILE_ICMP_g13>;
+def IF_ICMP16 : ExecCmpPseudo<IF_ICMP_g13, Src16Op>;
+def WHILE_ICMP16 : ExecCmpPseudo<WHILE_ICMP_g13, Src16Op>;
+def IF_FCMP : ExecCmpPseudo<IF_FCMP_g13>;
+def ELSE_FCMP : ExecCmpPseudo<ELSE_FCMP_g13>;
+def WHILE_FCMP : ExecCmpPseudo<WHILE_FCMP_g13>;
 def POP_EXEC : AGXPseudo<(outs), (ins i32imm:$nest, i32imm:$n)> {
   let G13Real = POP_EXEC_g13;
 }
@@ -2704,22 +2429,17 @@ def AGX_LOOP : AGXCodeGenPseudo<(outs), (ins GPR32:$brk, AGXBrTarget:$target),
 // AGX_IF / AGX_LOOP whose condition is the comparison ($cc, $src0, $src1)
 // itself (cc bit 3 inverts it), formed by AGXFoldOperands from a single-use
 // icmpsel / fcmpsel that only produces the truth value.
+class CFCmpPseudo<RegisterOperand src>
+    : AGXCodeGenPseudo<(outs), !con((ins i32imm:$cc), Srcs2<src, src>.Ins,
+                                    (ins AGXBrTarget:$target))>;
 foreach Kind = ["ICMP", "FCMP"] in {
-def AGX_IF_#Kind : AGXCodeGenPseudo<(outs),
-    (ins i32imm:$cc, SrcMods:$src0_mods, Src32Op:$src0,
-         SrcMods:$src1_mods, Src32Op:$src1, AGXBrTarget:$target), []>;
-def AGX_LOOP_#Kind : AGXCodeGenPseudo<(outs),
-    (ins i32imm:$cc, SrcMods:$src0_mods, Src32Op:$src0,
-         SrcMods:$src1_mods, Src32Op:$src1, AGXBrTarget:$target), []>;
+def AGX_IF_#Kind : CFCmpPseudo<Src32Op>;
+def AGX_LOOP_#Kind : CFCmpPseudo<Src32Op>;
 }
 // The same on a 16-bit value: AGX_IF / AGX_LOOP whose condition is a 16-bit
 // register zero-extended (a boolean phi of i16) take its 16 bits.
-def AGX_IF_ICMP16 : AGXCodeGenPseudo<(outs),
-    (ins i32imm:$cc, SrcMods:$src0_mods, Src16Op:$src0,
-         SrcMods:$src1_mods, Src16Op:$src1, AGXBrTarget:$target), []>;
-def AGX_LOOP_ICMP16 : AGXCodeGenPseudo<(outs),
-    (ins i32imm:$cc, SrcMods:$src0_mods, Src16Op:$src0,
-         SrcMods:$src1_mods, Src16Op:$src1, AGXBrTarget:$target), []>;
+def AGX_IF_ICMP16 : CFCmpPseudo<Src16Op>;
+def AGX_LOOP_ICMP16 : CFCmpPseudo<Src16Op>;
 }
 
 let hasSideEffects = 1, Uses = [R0L], Defs = [R0L] in {
@@ -2734,7 +2454,6 @@ def AGX_LOOP_BEGIN : AGXCodeGenPseudo<(outs), (ins), [(AGXloop_begin)]>;
 // extended by an asr, then masked or shifted down): one icmpsel with
 // immediates, instead of two shifts on the unit integer multiplies and bit
 // fields share (or an asr and an and).
-def agx_imm8 : ImmLeaf<i32, [{ return isUInt<8>(Imm); }]>;
 def agx_low_mask_shift : ImmLeaf<i32, [{ return Imm >= 24 && Imm < 32; }]>;
 def agx_low_mask_of_shift : SDNodeXForm<imm, [{
   return CurDAG->getTargetConstant((1u << (32 - N->getZExtValue())) - 1,
@@ -2766,12 +2485,9 @@ def agx_low_mask_of_shift16 : SDNodeXForm<imm, [{
   return CurDAG->getTargetConstant((1u << (16 - N->getZExtValue())) - 1,
                                    SDLoc(N), MVT::i16);
 }]>;
-def agx_imm16_keep : SDNodeXForm<imm, [{
-  return CurDAG->getTargetConstant(N->getZExtValue(), SDLoc(N), MVT::i16);
-}]>;
 def : Pat<(i16 (and (sra i16:$x, (i16 15)), agx_imm8_16:$m)),
           (ICMPSEL_I16 IC_SLT, 0, $x, 0, (i16 0), 0,
-                       (i16 (agx_imm16_keep $m)), 0, (i16 0))>;
+                       (i16 (agx_imm_to_i16 $m)), 0, (i16 0))>;
 def : Pat<(i16 (srl (sra i16:$x, (i16 15)), agx_low_mask_shift16:$s)),
           (ICMPSEL_I16 IC_SLT, 0, $x, 0, (i16 0), 0,
                        (i16 (agx_low_mask_of_shift16 $s)), 0, (i16 0))>;

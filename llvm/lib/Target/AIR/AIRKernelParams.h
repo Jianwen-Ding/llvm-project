@@ -82,6 +82,15 @@ void setAIRArgName(Argument &A, StringRef Name);
 /// Whether F is called (directly) from a function, i.e. not a kernel.
 bool isCalledFunction(const Function &F);
 
+/// isCalledFunction, counting only the calls made with F's own function type
+/// (CallBase::getCalledFunction).
+bool isCalledDirectly(const Function &F);
+
+/// Whether the module marks its kernels: a function it defines has the
+/// "air-kernel" attribute. Its kernels are then the functions so marked, and
+/// otherwise the functions nothing calls.
+bool marksKernels(const Module &M);
+
 } // namespace llvm
 
 #endif // LLVM_LIB_TARGET_AIR_AIRKERNELPARAMS_H

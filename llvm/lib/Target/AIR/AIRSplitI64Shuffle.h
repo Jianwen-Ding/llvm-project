@@ -31,13 +31,6 @@ public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
 };
 
-class AIRSplitI64ShuffleLegacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  AIRSplitI64ShuffleLegacy() : ModulePass(ID) {}
-  static char ID;
-};
-
 } // namespace llvm
 
 #endif // LLVM_LIB_TARGET_AIR_AIRSPLITI64SHUFFLE_H

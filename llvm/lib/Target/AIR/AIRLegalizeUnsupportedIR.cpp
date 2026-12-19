@@ -8,24 +8,19 @@
 
 #include "AIRLegalizeUnsupportedIR.h"
 #include "AIR.h"
+#include "AIRIRUtils.h"
 #include "llvm/ADT/DenseMap.h"
-#include "llvm/IR/AIR.h"
 #include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/Utils/Local.h"
 #include "llvm/Analysis/ValueTracking.h"
-#include <optional>
-#include "llvm/IR/Operator.h"
-#include "llvm/Transforms/Utils/IntegerDivision.h"
-#include "llvm/Transforms/Utils/LowerMemIntrinsics.h"
-#include "llvm/Transforms/Utils/LowerAtomic.h"
-#include "llvm/Transforms/Utils/BasicBlockUtils.h"
-#include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/IR/AIR.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/IRBuilder.h"
@@ -33,9 +28,15 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 #include "llvm/IR/ReplaceConstant.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Support/ErrorHandling.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/IntegerDivision.h"
+#include "llvm/Transforms/Utils/LowerAtomic.h"
+#include "llvm/Transforms/Utils/LowerMemIntrinsics.h"
+#include <optional>
 
 using namespace llvm;
 
@@ -44,18 +45,12 @@ using namespace llvm;
 namespace {
 
 void lowerCmpIntrinsics(Module &M) {
-  for (auto &F : M) {
-    if (F.isDeclaration())
-      continue;
-    SmallVector<CallInst *, 8> Calls;
-    for (auto &BB : F)
-      for (auto &I : BB)
-        if (auto *CI = dyn_cast<CallInst>(&I)) {
-          Intrinsic::ID ID = CI->getIntrinsicID();
-          if (ID == Intrinsic::scmp || ID == Intrinsic::ucmp)
-            Calls.push_back(CI);
-        }
-    for (CallInst *CI : Calls) {
+  for (Function &F : M)
+    for (Instruction &I : make_early_inc_range(instructions(F))) {
+      auto *CI = dyn_cast<IntrinsicInst>(&I);
+      if (!CI || (CI->getIntrinsicID() != Intrinsic::scmp &&
+                  CI->getIntrinsicID() != Intrinsic::ucmp))
+        continue;
       bool Signed = CI->getIntrinsicID() == Intrinsic::scmp;
       IRBuilder<> B(CI);
       Value *A = CI->getArgOperand(0);
@@ -63,15 +58,12 @@ void lowerCmpIntrinsics(Module &M) {
       Value *Gt = Signed ? B.CreateICmpSGT(A, Bv) : B.CreateICmpUGT(A, Bv);
       Value *Lt = Signed ? B.CreateICmpSLT(A, Bv) : B.CreateICmpULT(A, Bv);
       Type *RetTy = CI->getType();
-      Value *Res =
-          B.CreateSub(B.CreateZExt(Gt, RetTy), B.CreateZExt(Lt, RetTy));
-      CI->replaceAllUsesWith(Res);
+      CI->replaceAllUsesWith(
+          B.CreateSub(B.CreateZExt(Gt, RetTy), B.CreateZExt(Lt, RetTy)));
       CI->eraseFromParent();
     }
-  }
 
-  for (auto It = M.begin(); It != M.end();) {
-    Function &F = *It++;
+  for (Function &F : make_early_inc_range(M)) {
     Intrinsic::ID ID = F.getIntrinsicID();
     if ((ID == Intrinsic::scmp || ID == Intrinsic::ucmp) && F.use_empty())
       F.eraseFromParent();
@@ -101,19 +93,13 @@ void wideAIRFunctionsToIntrinsics(Module &M) {
     });
     if (Fn == std::end(Fns))
       continue;
-    for (User *U : make_early_inc_range(F.users())) {
-      auto *CI = dyn_cast<CallInst>(U);
-      if (!CI || CI->getCalledFunction() != &F)
-        continue;
+    for (CallInst *CI : metal::directCalls(F)) {
       IRBuilder<> B(CI);
       SmallVector<Value *, 2> Args(CI->args());
       // llvm.abs takes the INT_MIN-is-poison flag AIR's abs has not.
       if (Fn->second == Intrinsic::abs)
         Args.push_back(B.getFalse());
-      Value *R = B.CreateIntrinsic(Fn->second, {T}, Args);
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+      metal::replaceAndTakeName(CI, B.CreateIntrinsic(Fn->second, {T}, Args));
     }
     if (F.use_empty())
       F.eraseFromParent();
@@ -124,27 +110,27 @@ void wideAIRFunctionsToIntrinsics(Module &M) {
 // a type hint, llvm/IR/AIR.h) as two i64 limbs. The high limb of an N-bit
 // value holds its bits 64 to N - 1, zero above.
 void expandWideIntegers(Module &M) {
-  // Wide division and remainder first, as loops of the operations below (Metal has no i128).
-  {
-    SmallVector<BinaryOperator *, 4> Divs;
-    for (Function &F : M)
-      for (Instruction &I : instructions(F))
-        if (auto *BO = dyn_cast<BinaryOperator>(&I);
-            BO && BO->getType()->isIntegerTy() && BO->getType()->getIntegerBitWidth() > 64 &&
-            BO->getType()->getIntegerBitWidth() <= 128 &&
-            (BO->getOpcode() == Instruction::UDiv || BO->getOpcode() == Instruction::SDiv ||
-             BO->getOpcode() == Instruction::URem || BO->getOpcode() == Instruction::SRem))
-          Divs.push_back(BO);
-    for (BinaryOperator *BO : Divs) {
-      if (BO->getOpcode() == Instruction::UDiv || BO->getOpcode() == Instruction::SDiv)
-        expandDivision(BO);
-      else
-        expandRemainder(BO);
-    }
-  }
   auto isWide = [](Type *T) {
     return T->isIntegerTy() && T->getIntegerBitWidth() > 64 &&
            T->getIntegerBitWidth() <= 128;
+  };
+  // Wide division and remainder first, as loops of the operations below (Metal
+  // has no i128).
+  SmallVector<BinaryOperator *, 4> Divs;
+  for (Function &F : M)
+    for (Instruction &I : instructions(F))
+      if (I.isIntDivRem() && isWide(I.getType()))
+        Divs.push_back(cast<BinaryOperator>(&I));
+  for (BinaryOperator *BO : Divs) {
+    if (BO->getOpcode() == Instruction::UDiv ||
+        BO->getOpcode() == Instruction::SDiv)
+      expandDivision(BO);
+    else
+      expandRemainder(BO);
+  }
+  // The widths above 64 that a load or a store of the high limb has.
+  auto isAccessWidth = [](unsigned W) {
+    return W == 72 || W == 80 || W == 96 || W == 128;
   };
   LLVMContext &Ctx = M.getContext();
   Type *I64 = Type::getInt64Ty(Ctx);
@@ -159,7 +145,7 @@ void expandWideIntegers(Module &M) {
     ReversePostOrderTraversal<Function *> RPOT(&F);
     for (BasicBlock *BBP : RPOT)
       for (auto &I : *BBP)
-        if (isWide(I.getType()) || llvm::any_of(I.operands(), [&](Value *Op) {
+        if (isWide(I.getType()) || any_of(I.operands(), [&](Value *Op) {
               return isWide(Op->getType());
             }))
           Wide.push_back(&I);
@@ -343,7 +329,7 @@ void expandWideIntegers(Module &M) {
         Value *P = LI->getPointerOperand();
         Align A = LI->getAlign();
         Type *HiTy = Type::getIntNTy(Ctx, W - 64);
-        if (W - 64 != 8 && W - 64 != 16 && W - 64 != 32 && W - 64 != 64)
+        if (!isAccessWidth(W))
           report_fatal_error("AIRWriter: wide integer load of an odd width");
         Value *Lo = B.CreateAlignedLoad(I64, P, A, LI->isVolatile());
         Value *HP = B.CreateConstInBoundsGEP1_64(Type::getInt8Ty(Ctx), P, 8);
@@ -353,7 +339,7 @@ void expandWideIntegers(Module &M) {
       } else if (auto *SI = dyn_cast<StoreInst>(I);
                  SI && SI->isSimple() && isWide(SI->getValueOperand()->getType())) {
         unsigned SW = SI->getValueOperand()->getType()->getIntegerBitWidth();
-        if (SW - 64 != 8 && SW - 64 != 16 && SW - 64 != 32 && SW - 64 != 64)
+        if (!isAccessWidth(SW))
           report_fatal_error("AIRWriter: wide integer store of an odd width");
         auto [L, H] = limbsOf(SI->getValueOperand());
         Value *P = SI->getPointerOperand();
@@ -415,14 +401,9 @@ void expandWideIntegers(Module &M) {
         case Intrinsic::smin:
         case Intrinsic::smax: {
           Limbs2 Y = limbsOf(II->getArgOperand(1));
-          CmpInst::Predicate P =
-              StringSwitch<CmpInst::Predicate>(
-                  Intrinsic::getBaseName(II->getIntrinsicID()))
-                  .Case("llvm.umin", CmpInst::ICMP_ULT)
-                  .Case("llvm.umax", CmpInst::ICMP_UGT)
-                  .Case("llvm.smin", CmpInst::ICMP_SLT)
-                  .Default(CmpInst::ICMP_SGT);
-          Value *X = icmp(B, P, {L1, H1}, Y, W);
+          Value *X =
+              icmp(B, MinMaxIntrinsic::getPredicate(II->getIntrinsicID()),
+                   {L1, H1}, Y, W);
           Limbs[I] = {B.CreateSelect(X, L1, Y.first),
                       B.CreateSelect(X, H1, Y.second)};
           break;
@@ -433,13 +414,12 @@ void expandWideIntegers(Module &M) {
                              II->getCalledFunction()->getName() + "'");
         }
       } else {
-        report_fatal_error(Twine("AIRWriter: unhandled wide integer user '") +
-                           I->getOpcodeName() + "'" +
-                           (isa<LoadInst>(I) || isa<StoreInst>(I) ||
-                                    isa<AtomicRMWInst>(I) ||
-                                    isa<AtomicCmpXchgInst>(I)
-                                ? " (AIR has no atomics of this width)"
-                                : ""));
+        report_fatal_error(
+            Twine("AIRWriter: unhandled wide integer user '") +
+            I->getOpcodeName() + "'" +
+            (isa<LoadInst, StoreInst, AtomicRMWInst, AtomicCmpXchgInst>(I)
+                 ? " (AIR has no atomics of this width)"
+                 : ""));
       }
     }
     for (auto &[Phi, LH] : Phis)
@@ -450,8 +430,8 @@ void expandWideIntegers(Module &M) {
       }
     for (Instruction *I : Wide)
       I->replaceAllUsesWith(PoisonValue::get(I->getType()));
-    for (auto It = Wide.rbegin(); It != Wide.rend(); ++It)
-      (*It)->eraseFromParent();
+    for (Instruction *I : reverse(Wide))
+      I->eraseFromParent();
   }
   // Declarations of wide intrinsics left unused.
   for (Function &D : make_early_inc_range(M))
@@ -462,68 +442,54 @@ void expandWideIntegers(Module &M) {
 }
 
 void stripLifetimeIntrinsics(Module &M) {
-  SmallVector<Instruction *, 16> Dead;
-  for (auto &F : M)
-    for (auto &BB : F)
-      for (auto &I : BB)
-        if (auto *CI = dyn_cast<CallInst>(&I))
-          if (auto *Callee = CI->getCalledFunction()) {
-            Intrinsic::ID ID = Callee->getIntrinsicID();
-            if (ID == Intrinsic::lifetime_start ||
-                ID == Intrinsic::lifetime_end)
-              Dead.push_back(CI);
-          }
-  for (auto *I : Dead)
-    I->eraseFromParent();
-
-  SmallVector<Function *, 4> DeadDecls;
-  for (auto &F : M) {
+  for (Function &F : M)
+    for (Instruction &I : make_early_inc_range(instructions(F)))
+      if (isa<CallInst>(I) && I.isLifetimeStartOrEnd())
+        I.eraseFromParent();
+  for (Function &F : make_early_inc_range(M)) {
     Intrinsic::ID ID = F.getIntrinsicID();
     if ((ID == Intrinsic::lifetime_start || ID == Intrinsic::lifetime_end) &&
         F.use_empty())
-      DeadDecls.push_back(&F);
+      F.eraseFromParent();
   }
-  for (auto *F : DeadDecls)
-    F->eraseFromParent();
 }
 
 void canonicalizeNNegZExt(Module &M) {
-  SmallVector<ZExtInst *, 16> Zexts;
-  for (auto &F : M)
-    for (auto &BB : F)
-      for (auto &I : BB)
-        if (auto *ZE = dyn_cast<ZExtInst>(&I))
-          if (ZE->hasNonNeg())
-            Zexts.push_back(ZE);
-  for (auto *ZE : Zexts) {
-    auto *SE = CastInst::Create(Instruction::SExt, ZE->getOperand(0),
-                                ZE->getType(), "", ZE->getIterator());
-    SE->takeName(ZE);
-    ZE->replaceAllUsesWith(SE);
-    ZE->eraseFromParent();
-  }
+  for (Function &F : M)
+    for (Instruction &I : make_early_inc_range(instructions(F)))
+      if (auto *ZE = dyn_cast<ZExtInst>(&I); ZE && ZE->hasNonNeg())
+        metal::replaceAndTakeName(
+            ZE, CastInst::Create(Instruction::SExt, ZE->getOperand(0),
+                                 ZE->getType(), "", ZE->getIterator()));
 }
 
 void lowerFreezeInsts(Module &M) {
-  SmallVector<FreezeInst *, 8> Frozen;
-  for (auto &F : M)
-    for (auto &BB : F)
-      for (auto &I : BB)
-        if (auto *FI = dyn_cast<FreezeInst>(&I))
-          Frozen.push_back(FI);
-  for (auto *FI : Frozen) {
-    FI->replaceAllUsesWith(FI->getOperand(0));
-    FI->eraseFromParent();
-  }
+  for (Function &F : M)
+    for (Instruction &I : make_early_inc_range(instructions(F)))
+      if (isa<FreezeInst>(I)) {
+        I.replaceAllUsesWith(I.getOperand(0));
+        I.eraseFromParent();
+      }
 }
 
 void stripDisjointFlags(Module &M) {
   for (Function &F : M)
-    for (BasicBlock &BB : F)
-      for (Instruction &I : BB)
-        if (auto *BO = dyn_cast<PossiblyDisjointInst>(&I))
-          if (BO->isDisjoint())
-            BO->setIsDisjoint(false);
+    for (Instruction &I : instructions(F))
+      if (auto *BO = dyn_cast<PossiblyDisjointInst>(&I))
+        BO->setIsDisjoint(false);
+}
+
+// memcpy, memset or memmove as a loop of loads and stores.
+void expandAsLoop(MemIntrinsic *MI, const TargetTransformInfo &TTI) {
+  if (auto *MC = dyn_cast<MemCpyInst>(MI))
+    expandMemCpyAsLoop(MC, TTI);
+  else if (auto *MS = dyn_cast<MemSetInst>(MI))
+    expandMemSetAsLoop(MS);
+  else if (auto *MM = dyn_cast<MemMoveInst>(MI))
+    expandMemMoveAsLoop(MM, TTI);
+  else
+    return;
+  MI->eraseFromParent();
 }
 
 // Generic pointers (portable AIR's address-space hint, llvm/IR/AIR.h),
@@ -580,15 +546,11 @@ Space spaceOf(Value *P, SmallPtrSetImpl<Value *> &Seen) {
 }
 
 Value *pointerOperand(Instruction *I) {
-  if (auto *L = dyn_cast<LoadInst>(I))
-    return L->getPointerOperand();
-  if (auto *S = dyn_cast<StoreInst>(I))
-    return S->getPointerOperand();
   if (auto *R = dyn_cast<AtomicRMWInst>(I))
     return R->getPointerOperand();
   if (auto *C = dyn_cast<AtomicCmpXchgInst>(I))
     return C->getPointerOperand();
-  return nullptr;
+  return getLoadStorePointerOperand(I);
 }
 
 // A front end that numbers threadgroup memory itself ("air-shared-block" names the
@@ -648,55 +610,40 @@ void emulate(Module &M) {
   // The accesses, classified while the casts still show the origins.
   SmallVector<std::pair<Instruction *, Space>, 16> Accesses;
   SmallVector<MemIntrinsic *, 4> MemOps;
+  auto IsGeneric = [](Value *P) {
+    return P->getType()->isPointerTy() &&
+           P->getType()->getPointerAddressSpace() == air::GenericHintAS;
+  };
+  auto AddAccess = [&](Instruction &I) {
+    Value *P = pointerOperand(&I);
+    if (!P || !IsGeneric(P))
+      return;
+    SmallPtrSet<Value *, 8> Seen;
+    Space S = spaceOf(P, Seen);
+    if (S == Unknown && !AnyShared && !AnyPrivate)
+      S = Device;
+    Accesses.push_back({&I, S});
+  };
   for (Function &F : M)
     for (Instruction &I : instructions(F)) {
       if (auto *MI = dyn_cast<MemIntrinsic>(&I)) {
-        if (any_of(MI->args(), [](Value *A) {
-              return A->getType()->isPointerTy() &&
-                     A->getType()->getPointerAddressSpace() == air::GenericHintAS;
-            }))
+        if (any_of(MI->args(), IsGeneric))
           MemOps.push_back(MI);
-        continue;
+      } else {
+        AddAccess(I);
       }
-      Value *P = pointerOperand(&I);
-      if (!P || P->getType()->getPointerAddressSpace() != air::GenericHintAS)
-        continue;
-      SmallPtrSet<Value *, 8> Seen;
-      Space S = spaceOf(P, Seen);
-      if (S == Unknown && !AnyShared && !AnyPrivate)
-        S = Device;
-      Accesses.push_back({&I, S});
     }
   // Generic memcpy / memset / memmove: as loops of loads and stores, which
   // are then dispatched like the others.
   if (!MemOps.empty()) {
     TargetTransformInfo TTI(M.getDataLayout());
-    for (MemIntrinsic *MI : MemOps) {
-      if (auto *MC = dyn_cast<MemCpyInst>(MI))
-        expandMemCpyAsLoop(MC, TTI);
-      else if (auto *MS = dyn_cast<MemSetInst>(MI))
-        expandMemSetAsLoop(MS);
-      else if (auto *MM = dyn_cast<MemMoveInst>(MI))
-        expandMemMoveAsLoop(MM, TTI);
-      else
-        continue;
-      MI->eraseFromParent();
-    }
+    for (MemIntrinsic *MI : MemOps)
+      expandAsLoop(MI, TTI);
     // the loops' accesses, through the same pointers
-    if (!MemOps.empty()) {
-      Accesses.clear();
-      for (Function &F : M)
-        for (Instruction &I : instructions(F)) {
-          Value *P = pointerOperand(&I);
-          if (!P || P->getType()->getPointerAddressSpace() != air::GenericHintAS)
-            continue;
-          SmallPtrSet<Value *, 8> Seen;
-          Space S = spaceOf(P, Seen);
-          if (S == Unknown && !AnyShared && !AnyPrivate)
-            S = Device;
-          Accesses.push_back({&I, S});
-        }
-    }
+    Accesses.clear();
+    for (Function &F : M)
+      for (Instruction &I : instructions(F))
+        AddAccess(I);
   }
 
   for (auto [I, S] : Accesses) {
@@ -793,11 +740,8 @@ void emulate(Module &M) {
     } else if (From == air::GenericHintAS && (To == 3 || To == 0)) {
       R = untag(B, ASC->getOperand(0), To);
     }
-    if (R) {
-      R->takeName(ASC);
-      ASC->replaceAllUsesWith(R);
-      ASC->eraseFromParent();
-    }
+    if (R)
+      metal::replaceAndTakeName(ASC, R);
   }
 }
 } // namespace generic
@@ -1059,9 +1003,7 @@ void expandIntrinsicsMetalMishandles(Module &M) {
       Value *Y = B.CreateFPExt(I->getOperand(1), FTy);
       Value *R = B.CreateFPTrunc(
           callAIRMath(B, "air.fmod." + airFloatSuffix(FTy), FTy, {X, Y}), Ty);
-      R->takeName(I);
-      I->replaceAllUsesWith(R);
-      I->eraseFromParent();
+      metal::replaceAndTakeName(I, R);
       continue;
     }
     auto *CI = cast<IntrinsicInst>(I);
@@ -1076,10 +1018,8 @@ void expandIntrinsicsMetalMishandles(Module &M) {
     }
     case Intrinsic::roundeven:
     case Intrinsic::nearbyint: {
-      Value *R = B.CreateUnaryIntrinsic(Intrinsic::rint, X, CI);
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+      metal::replaceAndTakeName(CI,
+                                B.CreateUnaryIntrinsic(Intrinsic::rint, X, CI));
       break;
     }
     case Intrinsic::sadd_with_overflow:
@@ -1146,11 +1086,9 @@ void expandIntrinsicsMetalMishandles(Module &M) {
             ConstantInt::get(E->getType(), APInt::getSignedMinValue(32).sext(EW)));
       }
       E = B.CreateSExtOrTrunc(E, I32Ty);
-      CallInst *R = callAIRMath(B, "air.ldexp." + airFloatSuffix(X->getType()),
-                                X->getType(), {X, E});
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+      metal::replaceAndTakeName(
+          CI, callAIRMath(B, "air.ldexp." + airFloatSuffix(X->getType()),
+                          X->getType(), {X, E}));
       break;
     }
     case Intrinsic::fabs: {
@@ -1158,9 +1096,7 @@ void expandIntrinsicsMetalMishandles(Module &M) {
       Value *R = B.CreateBitCast(
           B.CreateAnd(B.CreateBitCast(X, ITy), ConstantInt::get(ITy, 0x7fff)),
           X->getType());
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+      metal::replaceAndTakeName(CI, R);
       break;
     }
     case Intrinsic::canonicalize: {
@@ -1184,9 +1120,7 @@ void expandIntrinsicsMetalMishandles(Module &M) {
       // (fsub, not fneg: AIRLowerFNeg has run)
       Value *R = B.CreateSelect(
           Neg, B.CreateFSub(ConstantFP::getNegativeZero(FTy), P), P);
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+      metal::replaceAndTakeName(CI, R);
       break;
     }
     case Intrinsic::lround:
@@ -1198,10 +1132,7 @@ void expandIntrinsicsMetalMishandles(Module &M) {
       // The integer of the rounded value; out of range it is unspecified.
       Value *Rounded = B.CreateUnaryIntrinsic(
           Round ? Intrinsic::round : Intrinsic::rint, X);
-      Value *R = B.CreateFPToSI(Rounded, CI->getType());
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+      metal::replaceAndTakeName(CI, B.CreateFPToSI(Rounded, CI->getType()));
       break;
     }
     case Intrinsic::minimumnum:
@@ -1234,9 +1165,7 @@ void expandIntrinsicsMetalMishandles(Module &M) {
       Value *Eq =
           B.CreateBitCast(Min ? B.CreateOr(XB, YB) : B.CreateAnd(XB, YB), FTy);
       Value *R = B.CreateSelect(B.CreateFCmpOEQ(X, Y), Eq, MM);
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+      metal::replaceAndTakeName(CI, R);
       break;
     }
     case Intrinsic::smulh:
@@ -1251,10 +1180,7 @@ void expandIntrinsicsMetalMishandles(Module &M) {
         return Signed ? B.CreateSExt(V, WTy) : B.CreateZExt(V, WTy);
       };
       Value *P = B.CreateMul(Ext(X), Ext(CI->getArgOperand(1)));
-      Value *R = B.CreateTrunc(B.CreateLShr(P, W), ITy);
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+      metal::replaceAndTakeName(CI, B.CreateTrunc(B.CreateLShr(P, W), ITy));
       break;
     }
     case Intrinsic::sincos: {
@@ -1379,11 +1305,6 @@ void defineThreadgroupGlobals(Module &M) {
     for (User *U : GV->users())
       if (auto *I = dyn_cast<Instruction>(U))
         Users.insert(I->getFunction());
-  NamedMDNode *Kernels = M.getNamedMetadata("air.kernel");
-  Type *I32 = Type::getInt32Ty(Ctx);
-  auto C32 = [&](unsigned V) {
-    return ConstantAsMetadata::get(ConstantInt::get(I32, V));
-  };
   for (Function *F : Users) {
     if (!F->hasFnAttribute("air-kernel")) {
       Ctx.diagnose(DiagnosticInfoUnsupported(
@@ -1420,34 +1341,48 @@ void defineThreadgroupGlobals(Module &M) {
     ValueAsMetadata::handleRAUW(F, NewF);
     NewF->takeName(F);
     F->eraseFromParent();
-    if (!Kernels)
-      continue;
-    Align A = Dynamic.front()->getAlign().valueOrOne();
-    MDNode *Arg = MDNode::get(
-        Ctx, {C32(TG->getArgNo()), MDString::get(Ctx, "air.buffer"),
-              MDString::get(Ctx, "air.location_index"), C32(TGIndex), C32(1),
-              MDString::get(Ctx, "air.read_write"),
-              MDString::get(Ctx, "air.address_space"), C32(3),
-              MDString::get(Ctx, "air.arg_type_size"), C32(1),
-              MDString::get(Ctx, "air.arg_type_align_size"), C32(A.value()),
-              MDString::get(Ctx, "air.arg_type_name"),
-              MDString::get(Ctx, "uchar"), MDString::get(Ctx, "air.arg_name"),
-              MDString::get(Ctx, TG->getName())});
-    for (MDNode *K : Kernels->operands()) {
-      auto *KF = K->getNumOperands() == 3
-                     ? mdconst::dyn_extract_or_null<Function>(K->getOperand(0))
-                     : nullptr;
-      auto *Args = KF == NewF ? dyn_cast<MDNode>(K->getOperand(2)) : nullptr;
-      if (!Args)
-        continue;
-      SmallVector<Metadata *, 8> Ops(Args->operands());
-      Ops.push_back(Arg);
-      K->replaceOperandWith(2, MDNode::get(Ctx, Ops));
-    }
+    metal::describeKernelBuffer(
+        M, *NewF, TG->getArgNo(), TGIndex, /*AddressSpace=*/3, /*TypeSize=*/1,
+        Dynamic.front()->getAlign().valueOrOne().value(), "uchar",
+        TG->getName());
   }
   for (GlobalVariable *GV : Dynamic)
     if (GV->use_empty())
       GV->eraseFromParent();
+}
+
+// A threadgroup byte array may be retyped by AIRPrepare, which the intrinsic's
+// i8 pointer would no longer match: as a loop of accesses, which follow the
+// retyping.
+static bool onRetypedByteGlobal(Value *P) {
+  auto *GV = dyn_cast<GlobalVariable>(getUnderlyingObject(P));
+  auto *AT = GV && GV->getAddressSpace() == 3
+                 ? dyn_cast<ArrayType>(GV->getValueType())
+                 : nullptr;
+  if (!AT || !AT->getElementType()->isIntegerTy(8))
+    return false;
+  // (retyped only for accesses wider than a byte)
+  SmallVector<const Value *, 8> Work{GV};
+  SmallPtrSet<const Value *, 8> Seen;
+  while (!Work.empty()) {
+    const Value *V = Work.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    for (const User *U : V->users()) {
+      if (auto *L = dyn_cast<LoadInst>(U)) {
+        if (!L->getType()->isIntegerTy(8))
+          return true;
+      } else if (auto *S = dyn_cast<StoreInst>(U)) {
+        if (!S->getValueOperand()->getType()->isIntegerTy(8))
+          return true;
+      } else if (isa<GEPOperator, BitCastOperator, AddrSpaceCastOperator,
+                     PtrToIntOperator, IntToPtrInst>(U) ||
+                 isa<BinaryOperator>(U)) {
+        Work.push_back(U);
+      }
+    }
+  }
+  return false;
 }
 
 // memcpy, memset and memmove of a length known only at run time as loops of loads
@@ -1462,38 +1397,9 @@ void expandVariableMemIntrinsics(Module &M) {
     SmallVector<MemIntrinsic *, 4> Here;
     for (Instruction &I : instructions(F)) {
       if (auto *MI = dyn_cast<MemIntrinsic>(&I)) {
-        // A threadgroup byte array may be retyped by AIRPrepare, which the intrinsic's i8 pointer
-        // would no longer match: as a loop of accesses, which follow the retyping.
-        auto OnByteGlobal = [](Value *P) {
-          auto *GV = dyn_cast<GlobalVariable>(getUnderlyingObject(P));
-          auto *AT = GV && GV->getAddressSpace() == 3 ? dyn_cast<ArrayType>(GV->getValueType()) : nullptr;
-          if (!AT || !AT->getElementType()->isIntegerTy(8))
-            return false;
-          // (retyped only for accesses wider than a byte)
-          SmallVector<const Value *, 8> Work{GV};
-          SmallPtrSet<const Value *, 8> Seen;
-          while (!Work.empty()) {
-            const Value *V = Work.pop_back_val();
-            if (!Seen.insert(V).second)
-              continue;
-            for (const User *U : V->users()) {
-              if (auto *L = dyn_cast<LoadInst>(U)) {
-                if (!L->getType()->isIntegerTy(8))
-                  return true;
-              } else if (auto *S = dyn_cast<StoreInst>(U)) {
-                if (!S->getValueOperand()->getType()->isIntegerTy(8))
-                  return true;
-              } else if (isa<GEPOperator, BitCastOperator, AddrSpaceCastOperator, PtrToIntOperator, IntToPtrInst>(U) ||
-                         isa<BinaryOperator>(U)) {
-                Work.push_back(U);
-              }
-            }
-          }
-          return false;
-        };
-        bool Byte = OnByteGlobal(MI->getDest());
+        bool Byte = onRetypedByteGlobal(MI->getDest());
         if (auto *MT = dyn_cast<MemTransferInst>(MI))
-          Byte |= OnByteGlobal(MT->getSource());
+          Byte |= onRetypedByteGlobal(MT->getSource());
         if (Byte)
           Always.push_back(MI);
         else if (!isa<ConstantInt>(MI->getLength()))
@@ -1510,17 +1416,8 @@ void expandVariableMemIntrinsics(Module &M) {
   if (Ops.empty())
     return;
   TargetTransformInfo TTI(M.getDataLayout());
-  for (MemIntrinsic *MI : Ops) {
-    if (auto *MC = dyn_cast<MemCpyInst>(MI))
-      expandMemCpyAsLoop(MC, TTI);
-    else if (auto *MS = dyn_cast<MemSetInst>(MI))
-      expandMemSetAsLoop(MS);
-    else if (auto *MM = dyn_cast<MemMoveInst>(MI))
-      expandMemMoveAsLoop(MM, TTI);
-    else
-      continue;
-    MI->eraseFromParent();
-  }
+  for (MemIntrinsic *MI : Ops)
+    expandAsLoop(MI, TTI);
 }
 
 // A GEP of an address made by inttoptr as integer arithmetic and an inttoptr
@@ -1577,9 +1474,7 @@ void gepsOfIntToPtrAsIntegers(Module &M) {
         Value *Off = emitGEPOffset(&B, DL, GEP, /*NoAssumptions=*/true);
         Value *R = B.CreateIntToPtr(
             B.CreateAdd(Addr, B.CreateSExtOrTrunc(Off, IntTy)), GEP->getType());
-        R->takeName(GEP);
-        GEP->replaceAllUsesWith(R);
-        GEP->eraseFromParent();
+        metal::replaceAndTakeName(GEP, R);
         if (!is_contained(Bases, Base))
           Bases.push_back(Base);
         Changed = true;
@@ -1740,8 +1635,7 @@ void flushHalfDenormals(Module &M) {
         continue;
       Type *Op0 = I.getNumOperands() ? I.getOperand(0)->getType() : nullptr;
       bool Reads = isHalfArithmetic(I) ||
-                   ((isa<FCmpInst>(I) || isa<FPExtInst>(I) ||
-                     isa<FPToSIInst>(I) || isa<FPToUIInst>(I)) &&
+                   (isa<FCmpInst, FPExtInst, FPToSIInst, FPToUIInst>(I) &&
                     isHalfTy(Op0));
       bool Writes = isa<FPTruncInst>(I) && isHalfTy(I.getType());
       if (Reads || Writes)
@@ -1754,8 +1648,7 @@ void flushHalfDenormals(Module &M) {
         unsigned NumOps = isa<CallBase>(I) ? cast<CallBase>(I)->arg_size()
                                            : I->getNumOperands();
         for (unsigned Op = 0; Op < NumOps; ++Op)
-          if (I->getOperand(Op)->getType()->isFPOrFPVectorTy() &&
-              isHalfTy(I->getOperand(Op)->getType()))
+          if (isHalfTy(I->getOperand(Op)->getType()))
             I->setOperand(Op, Flush(B, I->getOperand(Op), false));
       }
       if (auto *II = dyn_cast<IntrinsicInst>(I);
@@ -1808,21 +1701,5 @@ bool legalizeUnsupportedIR(Module &M) {
 
 } // namespace
 
-PreservedAnalyses
-AIRLegalizeUnsupportedIRPass::run(Module &M, ModuleAnalysisManager &AM) {
-  return legalizeUnsupportedIR(M) ? PreservedAnalyses::none()
-                                  : PreservedAnalyses::all();
-}
-
-bool AIRLegalizeUnsupportedIRLegacy::runOnModule(Module &M) {
-  return legalizeUnsupportedIR(M);
-}
-
-char AIRLegalizeUnsupportedIRLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRLegalizeUnsupportedIRLegacy, DEBUG_TYPE,
-                "AIR Legalize Unsupported IR", false, false)
-
-ModulePass *llvm::createAIRLegalizeUnsupportedIRLegacyPass() {
-  return new AIRLegalizeUnsupportedIRLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRLegalizeUnsupportedIR, legalizeUnsupportedIR, DEBUG_TYPE,
+                       "AIR Legalize Unsupported IR")

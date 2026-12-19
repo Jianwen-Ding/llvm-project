@@ -19,13 +19,6 @@ public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
 };
 
-class AIRDemoteF64Legacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  AIRDemoteF64Legacy() : ModulePass(ID) {}
-  static char ID;
-};
-
 } // namespace llvm
 
 #endif // LLVM_LIB_TARGET_AIR_AIRDEMOTEF64_H

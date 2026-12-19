@@ -9,6 +9,7 @@
 #include "AIRScalarArgsToConstantBuffers.h"
 #include "AIR.h"
 #include "AIRAddressSpaces.h"
+#include "AIRKernelParams.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -16,7 +17,6 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
-#include "llvm/InitializePasses.h"
 
 using namespace llvm;
 
@@ -34,13 +34,6 @@ static Type *storageType(Type *T) {
   if (auto *VT = dyn_cast<VectorType>(T))
     return VectorType::get(I8, VT->getElementCount());
   return I8;
-}
-
-static bool isCalledDirectly(const Function &F) {
-  return any_of(F.users(), [&](const User *U) {
-    auto *CB = dyn_cast<CallBase>(U);
-    return CB && CB->getCalledFunction() == &F;
-  });
 }
 
 static bool rewriteKernel(Function &F) {
@@ -108,22 +101,19 @@ static bool rewriteKernel(Function &F) {
 
   // Keep metadata that names the kernel pointing at the new function.
   ValueAsMetadata::handleRAUW(&F, NewF);
-  std::string Name = F.getName().str();
+  NewF->takeName(&F);
   F.eraseFromParent();
-  NewF->setName(Name);
   return true;
 }
 
 static bool scalarArgsToConstantBuffers(Module &M,
                                         bool ArgumentBufferKernelsOnly) {
   // A pre-baked !air.kernel describes the signature as it is.
-  if (M.getNamedMetadata("air.kernel"))
+  if (M.getNamedMetadata(air::KernelMD))
     return false;
   // Kernels are the functions marked "air-kernel" when the module marks any,
   // otherwise those nothing calls (as air-system-values decides).
-  bool HaveKernelAttr = any_of(M, [](const Function &F) {
-    return !F.isDeclaration() && F.hasFnAttribute("air-kernel");
-  });
+  bool HaveKernelAttr = marksKernels(M);
   SmallVector<Function *, 4> Kernels;
   for (Function &F : M) {
     if (F.isDeclaration())
@@ -147,16 +137,29 @@ AIRScalarArgsToConstantBuffersPass::run(Module &M, ModuleAnalysisManager &AM) {
              : PreservedAnalyses::all();
 }
 
-bool AIRScalarArgsToConstantBuffersLegacy::runOnModule(Module &M) {
-  return scalarArgsToConstantBuffers(M, ArgumentBufferKernelsOnly);
-}
+namespace {
+struct AIRScalarArgsToConstantBuffersLegacy : ModulePass {
+  static char ID;
+  /// With \p ArgumentBufferKernelsOnly, only the kernels whose buffers
+  /// air-argument-buffer packed (Metal's pipeline, where
+  /// air-scalar-buffer-packing leaves them out).
+  bool ArgumentBufferKernelsOnly;
+
+  AIRScalarArgsToConstantBuffersLegacy(bool ArgumentBufferKernelsOnly = false)
+      : ModulePass(ID), ArgumentBufferKernelsOnly(ArgumentBufferKernelsOnly) {}
+
+  bool runOnModule(Module &M) override {
+    return scalarArgsToConstantBuffers(M, ArgumentBufferKernelsOnly);
+  }
+};
+} // namespace
 
 char AIRScalarArgsToConstantBuffersLegacy::ID = 0;
 
 INITIALIZE_PASS(AIRScalarArgsToConstantBuffersLegacy, DEBUG_TYPE,
                 "AIR Scalar Arguments To Constant Buffers", false, false)
 
-ModulePass *
-llvm::createAIRScalarArgsToConstantBuffersLegacyPass(bool ArgumentBufferKernelsOnly) {
+ModulePass *llvm::createAIRScalarArgsToConstantBuffersLegacyPass(
+    bool ArgumentBufferKernelsOnly) {
   return new AIRScalarArgsToConstantBuffersLegacy(ArgumentBufferKernelsOnly);
 }

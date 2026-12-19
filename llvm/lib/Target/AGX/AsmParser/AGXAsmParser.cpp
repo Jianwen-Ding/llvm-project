@@ -143,11 +143,24 @@ public:
     }
   }
 
-  bool isRegKind(std::initializer_list<AGX::RegKind> Kinds) const {
+  using RegKinds = std::initializer_list<AGX::RegKind>;
+  /// 16- and 32-bit general purpose and uniform registers.
+  static constexpr RegKinds Src32Kinds = {
+      AGX::RegKind::GPR16, AGX::RegKind::GPR32, AGX::RegKind::UGPR16,
+      AGX::RegKind::UGPR32};
+  /// ... and 64-bit general purpose registers.
+  static constexpr RegKinds Src64Kinds = {
+      AGX::RegKind::GPR16, AGX::RegKind::GPR32, AGX::RegKind::GPR64,
+      AGX::RegKind::UGPR16, AGX::RegKind::UGPR32};
+  static constexpr RegKinds Src16Kinds = {
+      AGX::RegKind::GPR16, AGX::RegKind::UGPR16, AGX::RegKind::UGPR32};
+
+  bool isRegKind(RegKinds Kinds) const {
     return Kind == Register && is_contained(Kinds, RegKind);
   }
-  bool isIntImm8() const {
-    return Kind == Immediate && ImmKind == IK_Int && isUInt<8>(Imm);
+  bool isIntImm8() const { return isImm() && isUInt<8>(Imm); }
+  bool isIntImm16() const {
+    return isImm() && (isInt<16>(Imm) || isUInt<16>(Imm));
   }
   bool hasOnlyMods(unsigned Allowed) const { return (Mods & ~Allowed) == 0; }
 
@@ -155,39 +168,21 @@ public:
       AGX::SRC_MOD_CACHE | AGX::SRC_MOD_DISCARD;
   static constexpr unsigned FPMods = AGX::SRC_MOD_ABS | AGX::SRC_MOD_NEG;
 
-  bool isSrcImpl(std::initializer_list<AGX::RegKind> Kinds,
-                 unsigned AllowedMods) const {
-    if (Kind == Immediate)
-      return isIntImm8();
+  bool isSrcReg(RegKinds Kinds, unsigned AllowedMods) const {
     return isRegKind(Kinds) && hasOnlyMods(HintMods | AllowedMods);
   }
+  bool isSrcImpl(RegKinds Kinds, unsigned AllowedMods) const {
+    return Kind == Immediate ? isIntImm8() : isSrcReg(Kinds, AllowedMods);
+  }
+  bool isSrcFImpl(RegKinds Kinds) const {
+    return Kind == Immediate ? isFPImm() : isSrcReg(Kinds, FPMods);
+  }
 
-  bool isSrc() const {
-    return isSrcImpl({AGX::RegKind::GPR16, AGX::RegKind::GPR32,
-                      AGX::RegKind::UGPR16, AGX::RegKind::UGPR32},
-                     0);
-  }
-  bool isSrc64() const {
-    return isSrcImpl({AGX::RegKind::GPR16, AGX::RegKind::GPR32,
-                      AGX::RegKind::GPR64, AGX::RegKind::UGPR16,
-                      AGX::RegKind::UGPR32},
-                     0);
-  }
-  bool isSrc16() const {
-    return isSrcImpl(
-        {AGX::RegKind::GPR16, AGX::RegKind::UGPR16, AGX::RegKind::UGPR32}, 0);
-  }
-  bool isSrcSX() const {
-    return isSrcImpl({AGX::RegKind::GPR16, AGX::RegKind::GPR32,
-                      AGX::RegKind::UGPR16, AGX::RegKind::UGPR32},
-                     AGX::SRC_MOD_SX);
-  }
-  bool isSrcSX64() const {
-    return isSrcImpl({AGX::RegKind::GPR16, AGX::RegKind::GPR32,
-                      AGX::RegKind::GPR64, AGX::RegKind::UGPR16,
-                      AGX::RegKind::UGPR32},
-                     AGX::SRC_MOD_SX);
-  }
+  bool isSrc() const { return isSrcImpl(Src32Kinds, 0); }
+  bool isSrc64() const { return isSrcImpl(Src64Kinds, 0); }
+  bool isSrc16() const { return isSrcImpl(Src16Kinds, 0); }
+  bool isSrcSX() const { return isSrcImpl(Src32Kinds, AGX::SRC_MOD_SX); }
+  bool isSrcSX64() const { return isSrcImpl(Src64Kinds, AGX::SRC_MOD_SX); }
   bool isFPImm() const {
     if (Kind != Immediate)
       return false;
@@ -195,32 +190,17 @@ public:
       return AGX::encodeFPImm8(FPImm).has_value();
     return isIntImm8();
   }
-  bool isSrcF() const {
-    if (Kind == Immediate)
-      return isFPImm();
-    return isRegKind({AGX::RegKind::GPR16, AGX::RegKind::GPR32,
-                      AGX::RegKind::UGPR16, AGX::RegKind::UGPR32}) &&
-           hasOnlyMods(HintMods | FPMods);
-  }
+  bool isSrcF() const { return isSrcFImpl(Src32Kinds); }
   // A SIMD-group matrix fragment: SrcF, or a 64-bit pair (the two float
   // elements simd_matrix_fmadd32 takes in each operand, as code generation
   // writes them).
   bool isSrcFPair() const {
-    if (isSrcF())
-      return true;
-    return Kind != Immediate && isRegKind({AGX::RegKind::GPR64}) &&
-           hasOnlyMods(HintMods | FPMods);
+    return isSrcF() || isSrcReg({AGX::RegKind::GPR64}, FPMods);
   }
-  bool isSrcF16() const {
-    if (Kind == Immediate)
-      return isFPImm();
-    return isRegKind({AGX::RegKind::GPR16, AGX::RegKind::UGPR16,
-                      AGX::RegKind::UGPR32}) &&
-           hasOnlyMods(HintMods | FPMods);
-  }
+  bool isSrcF16() const { return isSrcFImpl(Src16Kinds); }
   bool isCmpselSrc() const { return isSrc(); }
 
-  bool isDstImpl(std::initializer_list<AGX::RegKind> Kinds) const {
+  bool isDstImpl(RegKinds Kinds) const {
     return isRegKind(Kinds) && hasOnlyMods(AGX::SRC_MOD_CACHE);
   }
   bool isDst() const {
@@ -265,9 +245,7 @@ public:
     return (Kind == Register && !Reg) ||
            isRegKind({AGX::RegKind::GPR16, AGX::RegKind::GPR32});
   }
-  bool isStoreFlag() const {
-    return Kind == Immediate && ImmKind == IK_Int && Imm >= 0 && Imm <= 3;
-  }
+  bool isStoreFlag() const { return isImm() && Imm >= 0 && Imm <= 3; }
   bool isAtomicSrc() const {
     return isRegKind({AGX::RegKind::GPR32, AGX::RegKind::GPR64});
   }
@@ -275,22 +253,16 @@ public:
     return isRegKind({AGX::RegKind::GPR64, AGX::RegKind::UGPR64});
   }
   bool isMemIndex() const {
-    return (Kind == Immediate && ImmKind == IK_Int &&
-            (isInt<16>(Imm) || isUInt<16>(Imm))) ||
-           isRegKind({AGX::RegKind::GPR32});
+    return isIntImm16() || isRegKind({AGX::RegKind::GPR32});
   }
   bool isLocalBase() const {
-    return (Kind == Immediate && ImmKind == IK_Int && Imm == 0) ||
+    return (isImm() && Imm == 0) ||
            isRegKind({AGX::RegKind::GPR16, AGX::RegKind::UGPR16});
   }
   bool isLocalIndex() const {
-    return (Kind == Immediate && ImmKind == IK_Int &&
-            (isInt<16>(Imm) || isUInt<16>(Imm))) ||
-           isRegKind({AGX::RegKind::GPR16});
+    return isIntImm16() || isRegKind({AGX::RegKind::GPR16});
   }
-  bool isBrTarget() const {
-    return Kind == Expression || (Kind == Immediate && ImmKind == IK_Int);
-  }
+  bool isBrTarget() const { return Kind == Expression || isImm(); }
 
   void addSrcOperands(MCInst &Inst, unsigned N) const {
     assert(N == 2 && "invalid number of operands");
@@ -346,7 +318,6 @@ public:
   };
 
 private:
-
   bool parseRegister(MCRegister &Reg, SMLoc &StartLoc, SMLoc &EndLoc) override;
   ParseStatus tryParseRegister(MCRegister &Reg, SMLoc &StartLoc,
                                SMLoc &EndLoc) override;
@@ -367,25 +338,55 @@ private:
   ParseStatus parseSrc(OperandVector &Operands);
   ParseStatus parseDst(OperandVector &Operands);
   ParseStatus parseImm(OperandVector &Operands);
+  /// Parse "<Keyword> <absolute expression>" into V, with S the keyword's
+  /// location.
+  ParseStatus parseKeywordValue(StringRef Keyword, int64_t &V, SMLoc &S);
   ParseStatus parseShift(OperandVector &Operands);
   ParseStatus parseBitfieldMask(OperandVector &Operands);
   ParseStatus parseTruthTable(OperandVector &Operands);
   ParseStatus parseNamedEnum(OperandVector &Operands, AGXOperand::ImmKindTy IK,
                              std::optional<unsigned> (*Lookup)(StringRef));
-  ParseStatus parseICond(OperandVector &Operands);
-  ParseStatus parseFCond(OperandVector &Operands);
+  ParseStatus parseICond(OperandVector &Operands) {
+    return parseNamedEnum(Operands, AGXOperand::IK_ICond, AGX::parseICond);
+  }
+  ParseStatus parseFCond(OperandVector &Operands) {
+    return parseNamedEnum(Operands, AGXOperand::IK_FCond, AGX::parseFCond);
+  }
   ParseStatus parseICond3(OperandVector &Operands) {
     return parseICond(Operands);
   }
   ParseStatus parseFCond3(OperandVector &Operands) {
     return parseFCond(Operands);
   }
-  ParseStatus parseConvertMode(OperandVector &Operands);
-  ParseStatus parseRoundMode(OperandVector &Operands);
-  ParseStatus parseMemFormat(OperandVector &Operands);
-  ParseStatus parseMemMask(OperandVector &Operands);
-  ParseStatus parseSignedness(OperandVector &Operands);
-  ParseStatus parseAtomicOp(OperandVector &Operands);
+  ParseStatus parseConvertMode(OperandVector &Operands) {
+    return parseNamedEnum(Operands, AGXOperand::IK_ConvertMode,
+                          AGX::parseConvertMode);
+  }
+  ParseStatus parseRoundMode(OperandVector &Operands) {
+    return parseNamedEnum(Operands, AGXOperand::IK_RoundMode,
+                          AGX::parseRoundMode);
+  }
+  ParseStatus parseMemFormat(OperandVector &Operands) {
+    return parseNamedEnum(Operands, AGXOperand::IK_MemFormat,
+                          AGX::parseMemFormat);
+  }
+  ParseStatus parseMemMask(OperandVector &Operands) {
+    return parseNamedEnum(Operands, AGXOperand::IK_MemMask, AGX::parseMemMask);
+  }
+  ParseStatus parseSignedness(OperandVector &Operands) {
+    return parseNamedEnum(Operands, AGXOperand::IK_Signedness,
+                          [](StringRef Name) -> std::optional<unsigned> {
+                            if (Name == "signed")
+                              return 0;
+                            if (Name == "unsigned")
+                              return 1;
+                            return std::nullopt;
+                          });
+  }
+  ParseStatus parseAtomicOp(OperandVector &Operands) {
+    return parseNamedEnum(Operands, AGXOperand::IK_AtomicOp,
+                          AGX::parseAtomicOp);
+  }
   ParseStatus parseSpecialReg(OperandVector &Operands);
   ParseStatus parseNestCounter(OperandVector &Operands);
   ParseStatus parseMemReg(OperandVector &Operands);
@@ -409,7 +410,6 @@ public:
 } // namespace
 
 #define GET_REGISTER_MATCHER
-#define GET_SUBTARGET_FEATURE_NAME
 #define GET_MATCHER_IMPLEMENTATION
 #define GET_MNEMONIC_SPELL_CHECKER
 #include "AGXGenAsmMatcher.inc"
@@ -476,36 +476,20 @@ bool AGXAsmParser::parseRegName(StringRef Name, ParsedReg &PR,
   PR.HalfIndex = First;
   PR.Count = Elts.size();
   if (File == 'u') {
-    if (Is16 && PR.Count == 1)
-      PR.Kind = AGX::RegKind::UGPR16;
-    else if (!Is16 && PR.Count == 1)
-      PR.Kind = AGX::RegKind::UGPR32;
-    else if (!Is16 && PR.Count == 2)
-      PR.Kind = AGX::RegKind::UGPR64;
-    else
+    if (PR.Count > (Is16 ? 1 : 2))
       return false;
+    PR.Kind = Is16 ? AGX::RegKind::UGPR16
+                   : PR.Count == 1 ? AGX::RegKind::UGPR32
+                                   : AGX::RegKind::UGPR64;
     return true;
   }
-  if (Is16) {
-    PR.Kind = AGX::RegKind::GPR16;
-    return PR.Count <= 4;
-  }
-  switch (PR.Count) {
-  case 1:
-    PR.Kind = AGX::RegKind::GPR32;
-    return true;
-  case 2:
-    PR.Kind = AGX::RegKind::GPR64;
-    return true;
-  case 3:
-    PR.Kind = AGX::RegKind::GPR96;
-    return true;
-  case 4:
-    PR.Kind = AGX::RegKind::GPR128;
-    return true;
-  default:
+  if (PR.Count > 4)
     return false;
-  }
+  static const AGX::RegKind Kinds[] = {AGX::RegKind::GPR32, AGX::RegKind::GPR64,
+                                       AGX::RegKind::GPR96,
+                                       AGX::RegKind::GPR128};
+  PR.Kind = Is16 ? AGX::RegKind::GPR16 : Kinds[PR.Count - 1];
+  return true;
 }
 
 bool AGXAsmParser::parseRegister(MCRegister &Reg, SMLoc &StartLoc,
@@ -608,15 +592,23 @@ ParseStatus AGXAsmParser::parseImm(OperandVector &Operands) {
   return parseIntOperand(Operands, AGXOperand::IK_Int);
 }
 
-ParseStatus AGXAsmParser::parseShift(OperandVector &Operands) {
+ParseStatus AGXAsmParser::parseKeywordValue(StringRef Keyword, int64_t &V,
+                                            SMLoc &S) {
   const AsmToken &Tok = getParser().getTok();
-  if (Tok.isNot(AsmToken::Identifier) || Tok.getIdentifier() != "lsl")
+  if (Tok.isNot(AsmToken::Identifier) || Tok.getIdentifier() != Keyword)
     return ParseStatus::NoMatch;
-  SMLoc S = Tok.getLoc();
+  S = Tok.getLoc();
   Parser.Lex();
-  int64_t V;
   if (getParser().parseAbsoluteExpression(V))
     return ParseStatus::Failure;
+  return ParseStatus::Success;
+}
+
+ParseStatus AGXAsmParser::parseShift(OperandVector &Operands) {
+  int64_t V;
+  SMLoc S;
+  if (ParseStatus Res = parseKeywordValue("lsl", V, S); !Res.isSuccess())
+    return Res;
   if (V < 0 || V > 7)
     return Error(S, "shift out of range");
   Operands.push_back(
@@ -625,14 +617,10 @@ ParseStatus AGXAsmParser::parseShift(OperandVector &Operands) {
 }
 
 ParseStatus AGXAsmParser::parseBitfieldMask(OperandVector &Operands) {
-  const AsmToken &Tok = getParser().getTok();
-  if (Tok.isNot(AsmToken::Identifier) || Tok.getIdentifier() != "mask")
-    return ParseStatus::NoMatch;
-  SMLoc S = Tok.getLoc();
-  Parser.Lex();
   int64_t V;
-  if (getParser().parseAbsoluteExpression(V))
-    return ParseStatus::Failure;
+  SMLoc S;
+  if (ParseStatus Res = parseKeywordValue("mask", V, S); !Res.isSuccess())
+    return Res;
   uint64_t Plus1 = uint64_t(V) + 1;
   if (V <= 0 || !isPowerOf2_64(Plus1) || Log2_64(Plus1) > 32)
     return Error(S, "mask must be 2^n - 1 with 0 < n <= 32");
@@ -679,50 +667,6 @@ AGXAsmParser::parseNamedEnum(OperandVector &Operands, AGXOperand::ImmKindTy IK,
   Parser.Lex();
   Operands.push_back(AGXOperand::createImm(*V, IK, S, E));
   return ParseStatus::Success;
-}
-
-ParseStatus AGXAsmParser::parseICond(OperandVector &Operands) {
-  return parseNamedEnum(Operands, AGXOperand::IK_ICond, AGX::parseICond);
-}
-
-ParseStatus AGXAsmParser::parseFCond(OperandVector &Operands) {
-  return parseNamedEnum(Operands, AGXOperand::IK_FCond, AGX::parseFCond);
-}
-
-ParseStatus AGXAsmParser::parseConvertMode(OperandVector &Operands) {
-  return parseNamedEnum(Operands, AGXOperand::IK_ConvertMode,
-                        AGX::parseConvertMode);
-}
-
-ParseStatus AGXAsmParser::parseRoundMode(OperandVector &Operands) {
-  return parseNamedEnum(Operands, AGXOperand::IK_RoundMode,
-                        AGX::parseRoundMode);
-}
-
-ParseStatus AGXAsmParser::parseMemFormat(OperandVector &Operands) {
-  return parseNamedEnum(Operands, AGXOperand::IK_MemFormat,
-                        AGX::parseMemFormat);
-}
-
-ParseStatus AGXAsmParser::parseMemMask(OperandVector &Operands) {
-  return parseNamedEnum(Operands, AGXOperand::IK_MemMask, AGX::parseMemMask);
-}
-
-static std::optional<unsigned> parseSignednessName(StringRef Name) {
-  if (Name == "signed")
-    return 0;
-  if (Name == "unsigned")
-    return 1;
-  return std::nullopt;
-}
-
-ParseStatus AGXAsmParser::parseSignedness(OperandVector &Operands) {
-  return parseNamedEnum(Operands, AGXOperand::IK_Signedness,
-                        parseSignednessName);
-}
-
-ParseStatus AGXAsmParser::parseAtomicOp(OperandVector &Operands) {
-  return parseNamedEnum(Operands, AGXOperand::IK_AtomicOp, AGX::parseAtomicOp);
 }
 
 ParseStatus AGXAsmParser::parseSpecialReg(OperandVector &Operands) {
@@ -778,12 +722,11 @@ ParseStatus AGXAsmParser::parseMemReg(OperandVector &Operands) {
     return ParseStatus::NoMatch;
   // Register tuples are kept whole; memory instructions encode their first
   // register. 16-bit tuples are represented by their first half register.
-  AGX::RegKind Kind = PR.Kind;
-  MCRegister Reg = AGX::getRegister(Kind, PR.HalfIndex, MRI());
+  MCRegister Reg = AGX::getRegister(PR.Kind, PR.HalfIndex, MRI());
   if (!Reg)
     return Error(S, "invalid register");
   Parser.Lex();
-  Operands.push_back(AGXOperand::createReg(Reg, Kind, 0, S, E));
+  Operands.push_back(AGXOperand::createReg(Reg, PR.Kind, 0, S, E));
   return ParseStatus::Success;
 }
 

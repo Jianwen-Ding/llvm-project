@@ -22,6 +22,7 @@ add_llvm_target(AIRCodeGen
   AIRDemoteF64.cpp
   AIREmulateF64.cpp
   AIRDeviceLoadsVolatile.cpp
+  AIRIRUtils.cpp
   AIRInlineNonKernel.cpp
   AIRKernelParams.cpp
   LLVMToAIRIntrinsics.cpp

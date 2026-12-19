@@ -46,7 +46,6 @@ struct AIRVersion {
   unsigned TripleOSMajor; // OSMajor, except 16 -> 26 (Apple renumber)
   unsigned MSLMajor;      // Metal Shading Language major: <=15 -> 3, >=16 -> 4
   unsigned MSLMinor;      // 13->0, 14->1, 15->2, 16->0  (from `xcrun metal`)
-  unsigned ContainerByte; // MTLB header byte 8: 13->7,14->7,15->8,16->9
 
   /// air.version major is always 2 across all supported macOS versions.
   static constexpr unsigned AIRMajor = 2;
@@ -55,10 +54,7 @@ struct AIRVersion {
     unsigned TripleOS = (OS >= 16) ? OS + 10 : OS;
     unsigned MSLMaj = (OS >= 16) ? 4 : 3;
     unsigned MSLMin = (OS >= 16) ? 0 : (OS - 13);
-    // MTLB container format byte (header byte 8), from `xcrun metal`:
-    // 13->7, 14->7, 15->8, 16->9.
-    unsigned CByte = (OS <= 14) ? 7 : (OS == 15 ? 8 : 9);
-    return {OS, OS - 8, OS + 12, TripleOS, MSLMaj, MSLMin, CByte};
+    return {OS, OS - 8, OS + 12, TripleOS, MSLMaj, MSLMin};
   }
 
   /// Parse the macOS major from a triple string such as

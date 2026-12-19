@@ -34,6 +34,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
+#include "AGXIRUtils.h"
 #include "AGXSoftF64.h"
 #include "AGXSubtarget.h"
 #include "llvm/ADT/PostOrderIterator.h"
@@ -63,8 +64,53 @@
 #include <cmath>
 
 using namespace llvm;
+using namespace llvm::AGX;
+using namespace llvm::PatternMatch;
 
 #define DEBUG_TYPE "agx-strict-fp"
+
+/// Instructions built by the software implementations themselves, which
+/// need no further lowering.
+static constexpr const char *ExactTag = "agx.exact";
+/// Instructions whose denormals follow IEEE although their function flushes
+/// them (their operands and results were flushed explicitly if needed).
+static constexpr const char *IEEETag = "agx.ieee";
+/// Binary32 operations that keep denormals in any function and with or
+/// without ieee-fp32 (AGXUsage.rst, "Floating point"): an IEEE operation the
+/// front end needs in otherwise flushing code.
+static constexpr const char *KeepDenormalsTag = "agx.keep-denormals";
+/// A front end's operation whose result a flush does not change.
+static constexpr const char *FlushHarmlessTag = "air.flush.harmless";
+
+/// Whether I has none of the tags that take it from the hardware's flushing
+/// arithmetic.
+static bool isUntagged(const Instruction &I) {
+  return !I.hasMetadata(KeepDenormalsTag) && !I.hasMetadata(IEEETag) &&
+         !I.hasMetadata(ExactTag);
+}
+
+/// The uses of I as they are now.
+static SmallVector<Use *, 4> usesOf(Instruction &I) {
+  SmallVector<Use *, 4> Uses;
+  for (Use &U : I.uses())
+    Uses.push_back(&U);
+  return Uses;
+}
+
+static void setUses(ArrayRef<Use *> Uses, Value *V) {
+  for (Use *U : Uses)
+    U->set(V);
+}
+
+/// Acc | V, or V alone where there is no Acc yet.
+static Value *orWith(IRBuilderBase &B, Value *Acc, Value *V) {
+  return Acc ? B.CreateOr(Acc, V) : V;
+}
+
+static bool isConstFalse(const Value *V) {
+  auto *C = dyn_cast<Constant>(V);
+  return C && C->isNullValue();
+}
 
 namespace {
 
@@ -93,14 +139,6 @@ struct Format {
 };
 constexpr Format Binary32 = {24, 127, 32};
 constexpr Format Binary16 = {11, 15, 16};
-
-/// Rounding directions, numbered like FLT_ROUNDS and llvm.get.rounding.
-enum RoundingCode : uint32_t {
-  RoundTowardZero = 0,
-  RoundNearestEven = 1,
-  RoundUp = 2,
-  RoundDown = 3,
-};
 
 /// sign * M * 2^E: Sign is i1, M is i64 and E is i32.
 struct Term {
@@ -220,6 +258,24 @@ public:
     return B.CreateICmpEQ(B.CreateAnd(Bits, c32(0x7f800000)), c32(0x7f800000));
   }
   Value *signBit(Value *Bits) { return B.CreateICmpSLT(Bits, c32(0)); }
+  Value *magnitude(Value *Bits) { return B.CreateAnd(Bits, c32(0x7fffffff)); }
+  /// The exponent field of a float's bits.
+  Value *expField(Value *Bits) {
+    return B.CreateAnd(B.CreateLShr(Bits, 23), c32(0xff));
+  }
+  /// Whether an exponent field is a normal number's (1 to 254).
+  Value *normalExp(Value *E) {
+    return B.CreateICmpULT(B.CreateSub(E, c32(1)), c32(254));
+  }
+  /// A + X rounded to nearest and its error (exact where nothing is
+  /// denormal or overflows: Knuth's TwoSum).
+  std::pair<Value *, Value *> twoSum(Value *A, Value *X) {
+    Value *S = B.CreateFAdd(A, X);
+    Value *BB = B.CreateFSub(S, A);
+    Value *E = B.CreateFAdd(B.CreateFSub(A, B.CreateFSub(S, BB)),
+                            B.CreateFSub(X, BB));
+    return {S, E};
+  }
 
   /// A finite value (bits in an i32) as sign * M * 2^E with M <
   /// 2^Precision. With Normalize, the most significant bit of a nonzero M is
@@ -414,19 +470,16 @@ public:
   std::pair<Value *, Value *> fastAdd(Value *X, Value *Y, bool Sub) {
     if (Sub)
       Y = B.CreateFNeg(Y);
-    Value *S = B.CreateFAdd(X, Y);
-    Value *BB = B.CreateFSub(S, X);
-    Value *Err = B.CreateFAdd(B.CreateFSub(X, B.CreateFSub(S, BB)), B.CreateFSub(Y, BB));
+    auto [S, Err] = twoSum(X, Y);
     // Both operands zero or in [2^-102, 2^126), at once: the smaller
     // magnitude less one (a zero wraps to the largest) and the larger one.
-    Value *MX = B.CreateAnd(bits(X), c32(0x7fffffff));
-    Value *MY = B.CreateAnd(bits(Y), c32(0x7fffffff));
+    Value *MX = magnitude(bits(X)), *MY = magnitude(bits(Y));
     Value *Small = B.CreateBinaryIntrinsic(
         Intrinsic::umin, B.CreateSub(MX, c32(1)), B.CreateSub(MY, c32(1)));
     Value *Large = B.CreateBinaryIntrinsic(Intrinsic::umax, MX, MY);
     Value *Valid = B.CreateAnd(B.CreateICmpUGE(Small, c32(0x0c800000 - 1)),
                                B.CreateICmpULT(Large, c32(0x7e800000)));
-    Value *SM = B.CreateAnd(bits(S), c32(0x7fffffff));
+    Value *SM = magnitude(bits(S));
     // An exact zero sum is -0 rounding down, unless both operands are +0.
     Value *BothPlusZero = B.CreateICmpEQ(B.CreateOr(bits(X), bits(Y)), c32(0));
     Value *DownZero = B.CreateAnd(B.CreateICmpEQ(SM, c32(0)), roundingIs(RoundDown));
@@ -441,18 +494,14 @@ public:
   std::pair<Value *, Value *> fastMul(Value *X, Value *Y) {
     Value *P = B.CreateFMul(X, Y);
     Value *Err = fma(X, Y, B.CreateFNeg(P));
-    Value *EX = B.CreateAnd(B.CreateLShr(bits(X), 23), c32(0xff));
-    Value *EY = B.CreateAnd(B.CreateLShr(bits(Y), 23), c32(0xff));
-    auto Normal = [&](Value *E) {
-      return B.CreateICmpULT(B.CreateSub(E, c32(1)), c32(254));
-    };
-    Value *PM = B.CreateAnd(bits(P), c32(0x7fffffff));
-    Value *Valid = B.CreateAnd(B.CreateAnd(Normal(EX), Normal(EY)),
+    Value *EX = expField(bits(X)), *EY = expField(bits(Y));
+    Value *PM = magnitude(bits(P));
+    Value *Valid = B.CreateAnd(B.CreateAnd(normalExp(EX), normalExp(EY)),
                                B.CreateICmpUGE(B.CreateAdd(EX, EY), c32(254 - 80)));
     Valid = B.CreateAnd(Valid, B.CreateICmpULT(PM, c32(0x7f800000)));
     // A zero operand and a zero or normal one: the product is an exact zero.
     auto ZeroOrNormal = [&](Value *V, Value *E) {
-      return B.CreateOr(isZero(bits(V)), Normal(E));
+      return B.CreateOr(isZero(bits(V)), normalExp(E));
     };
     Value *ZeroProduct = B.CreateAnd(B.CreateOr(isZero(bits(X)), isZero(bits(Y))),
                                      B.CreateAnd(ZeroOrNormal(X, EX), ZeroOrNormal(Y, EY)));
@@ -470,33 +519,23 @@ public:
   /// [2^-102, 2^123), and a finite nonzero R; an exact zero takes the general
   /// path (its sign).
   std::pair<Value *, Value *> fastFma(Value *X, Value *Y, Value *Z) {
-    auto TwoSum = [&](Value *A, Value *Bv) {
-      Value *S = B.CreateFAdd(A, Bv);
-      Value *BB = B.CreateFSub(S, A);
-      Value *E = B.CreateFAdd(B.CreateFSub(A, B.CreateFSub(S, BB)), B.CreateFSub(Bv, BB));
-      return std::pair(S, E);
-    };
     Value *R = fma(X, Y, Z);
     Value *U1 = B.CreateFMul(X, Y);
     Value *U2 = fma(X, Y, B.CreateFNeg(U1));
-    auto [A1, A2] = TwoSum(Z, U2);
-    auto [B1, B2] = TwoSum(U1, A1);
+    auto [A1, A2] = twoSum(Z, U2);
+    auto [B1, B2] = twoSum(U1, A1);
     Value *G = B.CreateFAdd(B.CreateFSub(B1, R), B2);
     Value *Err = B.CreateFAdd(G, A2);
-    Value *EX = B.CreateAnd(B.CreateLShr(bits(X), 23), c32(0xff));
-    Value *EY = B.CreateAnd(B.CreateLShr(bits(Y), 23), c32(0xff));
-    auto Normal = [&](Value *E) {
-      return B.CreateICmpULT(B.CreateSub(E, c32(1)), c32(254));
-    };
+    Value *EX = expField(bits(X)), *EY = expField(bits(Y));
     // biased exponents adding up to 254 - 80 .. 254 + 121 (the product below 2^123)
     Value *ES = B.CreateAdd(EX, EY);
-    Value *Valid = B.CreateAnd(B.CreateAnd(Normal(EX), Normal(EY)),
+    Value *Valid = B.CreateAnd(B.CreateAnd(normalExp(EX), normalExp(EY)),
                                B.CreateICmpULT(B.CreateSub(ES, c32(254 - 80)), c32(80 + 121 + 1)));
-    Value *ZM = B.CreateAnd(bits(Z), c32(0x7fffffff));
+    Value *ZM = magnitude(bits(Z));
     // Z zero, or in [2^-102, 2^123)
     Value *ZOk = B.CreateOr(B.CreateICmpEQ(ZM, c32(0)),
                             B.CreateICmpULT(B.CreateSub(ZM, c32(0x0c800000)), c32(0x7d000000 - 0x0c800000)));
-    Value *RM = B.CreateAnd(bits(R), c32(0x7fffffff));
+    Value *RM = magnitude(bits(R));
     Value *ROk = B.CreateAnd(B.CreateICmpNE(RM, c32(0)), B.CreateICmpULT(RM, c32(0x7f800000)));
     Valid = B.CreateAnd(Valid, B.CreateAnd(ZOk, ROk));
     return {adjust(R, Err), Valid};
@@ -508,11 +547,7 @@ public:
   /// the correctly rounded one. Returns the result and whether it is valid.
   std::pair<Value *, Value *> fastDiv(Value *A, Value *D) {
     Value *AB = bits(A), *DB = bits(D);
-    Value *EA = B.CreateAnd(B.CreateLShr(AB, 23), c32(0xff));
-    Value *ED = B.CreateAnd(B.CreateLShr(DB, 23), c32(0xff));
-    auto Normal = [&](Value *E) {
-      return B.CreateICmpULT(B.CreateSub(E, c32(1)), c32(254));
-    };
+    Value *EA = expField(AB), *ED = expField(DB);
     Value *Mant = c32(0x7fffff), *One = c32(0x3f800000);
     Value *A1 = flt(B.CreateOr(B.CreateAnd(AB, Mant), One));
     Value *D1 = flt(B.CreateOr(B.CreateAnd(DB, Mant), One));
@@ -542,8 +577,9 @@ public:
     Q = adjustMagnitude(Q, fma(NegD, Q, A1), Neg);
     Value *QB = bits(Q);
     Value *Shift = B.CreateSub(EA, ED);
-    Value *Exp = B.CreateAdd(B.CreateAnd(B.CreateLShr(QB, 23), c32(0xff)), Shift);
-    Value *Valid = B.CreateAnd(B.CreateAnd(Normal(EA), Normal(ED)), Normal(Exp));
+    Value *Exp = B.CreateAdd(expField(QB), Shift);
+    Value *Valid = B.CreateAnd(B.CreateAnd(normalExp(EA), normalExp(ED)),
+                               normalExp(Exp));
     Value *Sign = B.CreateAnd(B.CreateXor(AB, DB), c32(0x80000000));
     Value *R = B.CreateOr(B.CreateAdd(QB, B.CreateShl(Shift, 23)), Sign);
     return {flt(R), Valid};
@@ -554,11 +590,8 @@ public:
   /// operands and a normal result.
   std::pair<Value *, Value *> hwDiv(Value *A, Value *D) {
     auto *Q = cast<Instruction>(B.CreateFDiv(A, D));
-    Q->setMetadata("agx.exact", MDNode::get(Q->getContext(), {}));
-    auto Normal = [&](Value *V) {
-      Value *E = B.CreateAnd(B.CreateLShr(bits(V), 23), c32(0xff));
-      return B.CreateICmpULT(B.CreateSub(E, c32(1)), c32(254));
-    };
+    Q->setMetadata(ExactTag, MDNode::get(Q->getContext(), {}));
+    auto Normal = [&](Value *V) { return normalExp(expField(bits(V))); };
     return {Q, B.CreateAnd(B.CreateAnd(Normal(A), Normal(D)), Normal(Q))};
   }
 
@@ -566,7 +599,7 @@ public:
   /// positive normal operand.
   std::pair<Value *, Value *> hwSqrt(Value *X) {
     auto *S = cast<Instruction>(B.CreateUnaryIntrinsic(Intrinsic::sqrt, X));
-    S->setMetadata("agx.exact", MDNode::get(S->getContext(), {}));
+    S->setMetadata(ExactTag, MDNode::get(S->getContext(), {}));
     Value *Valid = B.CreateICmpULT(B.CreateSub(bits(X), c32(0x00800000)), c32(0x7f000000));
     return {S, Valid};
   }
@@ -578,7 +611,7 @@ public:
     Value *XB = bits(X);
     Value *Valid = B.CreateICmpULT(B.CreateSub(XB, c32(0x00800000)),
                                    c32(0x7f000000));
-    Value *K = B.CreateSub(B.CreateAnd(B.CreateLShr(XB, 23), c32(0xff)), c32(127));
+    Value *K = B.CreateSub(expField(XB), c32(127));
     Value *Odd = B.CreateAnd(K, c32(1));
     Value *Exp = B.CreateSelect(B.CreateICmpNE(Odd, c32(0)), c32(0x40000000),
                                 c32(0x3f800000));
@@ -636,8 +669,8 @@ public:
     // Zeros, infinities and NaNs.
     Value *SignBits = B.CreateShl(B.CreateZExt(Sign, I32), 31);
     Value *AZero = isZero(AB), *DZero = isZero(DB);
-    Value *AInf = B.CreateICmpEQ(B.CreateAnd(AB, c32(0x7fffffff)), c32(0x7f800000));
-    Value *DInf = B.CreateICmpEQ(B.CreateAnd(DB, c32(0x7fffffff)), c32(0x7f800000));
+    Value *AInf = B.CreateICmpEQ(magnitude(AB), c32(0x7f800000));
+    Value *DInf = B.CreateICmpEQ(magnitude(DB), c32(0x7f800000));
     Value *NaN = B.CreateOr(B.CreateFCmpUNO(A, D),
                             B.CreateOr(B.CreateAnd(AZero, DZero),
                                        B.CreateAnd(AInf, DInf)));
@@ -749,49 +782,46 @@ public:
     // or zero, so the comparison is exact; that covers zeros, the overflow
     // to infinity and infinities, NaNs compare false). A float denormal,
     // which the hardware flushes, takes the integer conversion.
-    if (auto *RC = dyn_cast<ConstantInt>(Rounding)) {
+    if (auto *RC = dyn_cast<ConstantInt>(Rounding);
+        RC && RC->getZExtValue() <= RoundDown) {
       uint64_t Dir = RC->getZExtValue();
-      if (Dir == RoundNearestEven || Dir == RoundTowardZero || Dir == RoundUp ||
-          Dir == RoundDown) {
-        Value *R = HW;
-        if (Dir != RoundNearestEven) {
-          Value *E = B.CreateFPExt(HW, X->getType());
-          Value *HB = B.CreateBitCast(HW, B.getInt16Ty());
-          Value *Up = B.CreateAdd(HB, ConstantInt::get(B.getInt16Ty(), 1));
-          Value *Down = B.CreateSub(HB, ConstantInt::get(B.getInt16Ty(), 1));
-          // a unit up or down in magnitude (the sign bit is kept)
-          Value *Adj;
-          if (Dir == RoundTowardZero) {
-            Value *Past =
-                B.CreateFCmpOGT(B.CreateUnaryIntrinsic(Intrinsic::fabs, E),
-                                B.CreateUnaryIntrinsic(Intrinsic::fabs, X));
-            Adj = B.CreateSelect(Past, Down, HB);
-          } else {
-            bool UpDir = Dir == RoundUp;
-            Value *Past = UpDir ? B.CreateFCmpOLT(E, X) : B.CreateFCmpOGT(E, X);
-            // toward +inf: a positive grows, a negative shrinks (and the
-            // reverse toward -inf)
-            Value *Grow = UpDir ? B.CreateNot(NegX) : NegX;
-            Adj = B.CreateSelect(Past, B.CreateSelect(Grow, Up, Down), HB);
-          }
-          R = B.CreateBitCast(Adj, B.getHalfTy());
+      Value *R = HW;
+      if (Dir != RoundNearestEven) {
+        Value *E = B.CreateFPExt(HW, X->getType());
+        Value *HB = B.CreateBitCast(HW, B.getInt16Ty());
+        Value *Up = B.CreateAdd(HB, ConstantInt::get(B.getInt16Ty(), 1));
+        Value *Down = B.CreateSub(HB, ConstantInt::get(B.getInt16Ty(), 1));
+        // a unit up or down in magnitude (the sign bit is kept)
+        Value *Adj;
+        if (Dir == RoundTowardZero) {
+          Value *Past =
+              B.CreateFCmpOGT(B.CreateFAbs(E), B.CreateFAbs(X));
+          Adj = B.CreateSelect(Past, Down, HB);
+        } else {
+          bool UpDir = Dir == RoundUp;
+          Value *Past = UpDir ? B.CreateFCmpOLT(E, X) : B.CreateFCmpOGT(E, X);
+          // toward +inf: a positive grows, a negative shrinks (and the
+          // reverse toward -inf)
+          Value *Grow = UpDir ? B.CreateNot(NegX) : NegX;
+          Adj = B.CreateSelect(Past, B.CreateSelect(Grow, Up, Down), HB);
         }
-        // a float denormal (which the hardware flushes) is below half the
-        // smallest half denormal: a zero of its sign, or that denormal
-        // rounding away from zero
-        Value *Mag = B.CreateAnd(XB, c32(0x7fffffff));
-        Value *Denormal = B.CreateAnd(B.CreateICmpNE(Mag, c32(0)),
-                                      B.CreateICmpULT(Mag, c32(0x800000)));
-        Value *Away = Dir == RoundUp     ? B.CreateNot(NegX)
-                      : Dir == RoundDown ? NegX
-                                         : B.getFalse();
-        Value *Tiny = B.CreateOr(
-            B.CreateSelect(NegX, ConstantInt::get(B.getInt16Ty(), 0x8000),
-                           ConstantInt::get(B.getInt16Ty(), 0)),
-            B.CreateZExt(Away, B.getInt16Ty()));
-        return B.CreateSelect(Denormal, B.CreateBitCast(Tiny, B.getHalfTy()),
-                              R);
+        R = B.CreateBitCast(Adj, B.getHalfTy());
       }
+      // a float denormal (which the hardware flushes) is below half the
+      // smallest half denormal: a zero of its sign, or that denormal
+      // rounding away from zero
+      Value *Mag = magnitude(XB);
+      Value *Denormal = B.CreateAnd(B.CreateICmpNE(Mag, c32(0)),
+                                    B.CreateICmpULT(Mag, c32(0x800000)));
+      Value *Away = Dir == RoundUp     ? B.CreateNot(NegX)
+                    : Dir == RoundDown ? NegX
+                                       : B.getFalse();
+      Value *Tiny = B.CreateOr(
+          B.CreateSelect(NegX, ConstantInt::get(B.getInt16Ty(), 0x8000),
+                         ConstantInt::get(B.getInt16Ty(), 0)),
+          B.CreateZExt(Away, B.getInt16Ty()));
+      return B.CreateSelect(Denormal, B.CreateBitCast(Tiny, B.getHalfTy()),
+                            R);
     }
     Value *Exact = toFloat(convert(unpack(XB, false), Binary16), B.getHalfTy());
     return B.CreateSelect(isInfOrNaN(XB), HW, Exact);
@@ -817,8 +847,7 @@ public:
   Value *flushDenormal(Value *X) {
     Type *Ty = X->getType();
     APFloat Min = APFloat::getSmallestNormalized(Ty->getFltSemantics());
-    Value *Small = B.CreateFCmpOLT(B.CreateUnaryIntrinsic(Intrinsic::fabs, X),
-                                   ConstantFP::get(Ty, Min));
+    Value *Small = B.CreateFCmpOLT(B.CreateFAbs(X), ConstantFP::get(Ty, Min));
     Value *Zero = B.CreateBinaryIntrinsic(Intrinsic::copysign,
                                           ConstantFP::get(Ty, 0.0), X);
     return B.CreateSelect(Small, Zero, X);
@@ -893,10 +922,10 @@ public:
 
   /// fcmp that orders denormals.
   Value *compare(CmpInst::Predicate P, Value *X, Value *Y, Value *HW) {
-    if (match(Y, PatternMatch::m_AnyZeroFP()))
+    if (match(Y, m_AnyZeroFP()))
       if (Value *R = compareZero(P, X))
         return R;
-    if (match(X, PatternMatch::m_AnyZeroFP()))
+    if (match(X, m_AnyZeroFP()))
       if (Value *R = compareZero(CmpInst::getSwappedPredicate(P), Y))
         return R;
     Value *XB = bits(X), *YB = bits(Y);
@@ -941,23 +970,15 @@ public:
     // hardware's >= holds wherever the exact comparison does; it is false
     // for a NaN operand; and on non-NaN values the keys are an order in which
     // -0 equals +0.
-    if (CompareGeKeys && !CompareOnEqual.getNumOccurrences())
-      switch (P) {
-      case CmpInst::FCMP_OGT:
-      case CmpInst::FCMP_OGE:
-        if (auto *BI = dyn_cast<Instruction>(Both))
-          if (BI->use_empty())
-            BI->eraseFromParent();
-        return B.CreateAnd(B.CreateFCmpOGE(X, Y), Int);
-      case CmpInst::FCMP_OLT:
-      case CmpInst::FCMP_OLE:
-        if (auto *BI = dyn_cast<Instruction>(Both))
-          if (BI->use_empty())
-            BI->eraseFromParent();
-        return B.CreateAnd(B.CreateFCmpOLE(X, Y), Int);
-      default:
-        break;
-      }
+    bool Greater = P == CmpInst::FCMP_OGT || P == CmpInst::FCMP_OGE;
+    bool Less = P == CmpInst::FCMP_OLT || P == CmpInst::FCMP_OLE;
+    if (CompareGeKeys && !CompareOnEqual.getNumOccurrences() &&
+        (Greater || Less)) {
+      if (auto *BI = dyn_cast<Instruction>(Both); BI && BI->use_empty())
+        BI->eraseFromParent();
+      return B.CreateAnd(
+          Greater ? B.CreateFCmpOGE(X, Y) : B.CreateFCmpOLE(X, Y), Int);
+    }
     return B.CreateSelect(Both, Int, HW);
   }
 
@@ -1135,13 +1156,10 @@ static void canonicalizeNaN(Instruction &I) {
   unsigned Width = APFloat::getSizeInBits(Sem);
   APFloat NaN(Sem, APInt::getSignedMaxValue(Width));
   IRBuilder<> B(I.getNextNode());
-  SmallVector<Use *, 4> Uses;
-  for (Use &U : I.uses())
-    Uses.push_back(&U);
+  SmallVector<Use *, 4> Uses = usesOf(I);
   Value *R = B.CreateSelect(B.CreateFCmpUNO(&I, &I), ConstantFP::get(Ty, NaN),
                             &I);
-  for (Use *U : Uses)
-    U->set(R);
+  setUses(Uses, R);
 }
 
 /// A canonical NaN made on the bits of a float V (a front end does it so where
@@ -1150,7 +1168,6 @@ static void canonicalizeNaN(Instruction &I) {
 /// it, select(bits(fabs(V)) > bits(Inf), NaN, V): returns V, or null. On AGX
 /// a float comparison sees NaNs, and one fcmpsel replaces the and and icmpsel.
 static Value *matchBitsCanonicalNaN(SelectInst &S) {
-  using namespace PatternMatch;
   Value *X, *V;
   const APInt *Abs = nullptr, *Inf, *NaN = nullptr;
   if (match(&S, m_Select(m_SpecificICmp(ICmpInst::ICMP_UGT,
@@ -1302,8 +1319,8 @@ static bool knownNotDenormal(Value *V, const BasicBlock *At) {
     if (auto It = GroupFast.find(V); It != GroupFast.end())
       return It->second->getParent() == At;
     Value *A;
-    if (match(V, PatternMatch::m_FNeg(PatternMatch::m_Value(A))) ||
-        match(V, PatternMatch::m_FAbs(PatternMatch::m_Value(A)))) {
+    if (match(V, m_FNeg(m_Value(A))) ||
+        match(V, m_FAbs(m_Value(A)))) {
       V = A;
       continue;
     }
@@ -1320,8 +1337,7 @@ static bool knownNotDenormal(Value *V, const BasicBlock *At) {
     if (auto *F = dyn_cast<IntrinsicInst>(V);
         Exp2FixNormal && F && F->getIntrinsicID() == Intrinsic::fma &&
         F->getArgOperand(0) == F->getArgOperand(2) &&
-        !F->hasMetadata("agx.keep-denormals") && !F->hasMetadata("agx.ieee") &&
-        !F->hasMetadata("agx.exact")) {
+        isUntagged(*F)) {
       V = F->getArgOperand(0);
       continue;
     }
@@ -1373,8 +1389,7 @@ static bool neverDenormal(const Value *V, SmallPtrSetImpl<const Value *> &Visiti
        I->getOpcode() == Instruction::FMul ||
        getIntrinsicID(*I) == Intrinsic::fma ||
        getIntrinsicID(*I) == Intrinsic::fmuladd) &&
-      !I->hasMetadata("agx.keep-denormals") && !I->hasMetadata("agx.ieee") &&
-      !I->hasMetadata("agx.exact"))
+      isUntagged(*I))
     return true;
   switch (I->getOpcode()) {
   case Instruction::SIToFP:
@@ -1545,7 +1560,11 @@ static Value *groupFlag(const Instruction &I, unsigned K) {
 }
 
 /// Flag F in the condition being built: nullptr where the run has it.
-static Value *useGroupFlag(Value *F);
+static Value *useGroupFlag(Value *F) {
+  if (SPMode == SlowPathMode::Collect && !GroupFlagsInRun.insert(F).second)
+    return nullptr;
+  return F;
+}
 
 /// The thread's taint (an i1 alloca, promoted at the end): some tested load
 /// so far was tiny.
@@ -1608,17 +1627,19 @@ static cl::opt<bool> GroupChain(
 /// which a chained condition includes.
 static thread_local Value *SPPrev = nullptr;
 static thread_local bool SPChained = false;
-static Value *useGroupFlag(Value *F) {
-  if (SPMode == SlowPathMode::Collect && !GroupFlagsInRun.insert(F).second)
-    return nullptr;
-  return F;
-}
 
 static Value *chainPrev() {
   if (SPMode != SlowPathMode::Collect || !GroupChain || !SPPrev)
     return nullptr;
   SPChained = true;
   return SPPrev;
+}
+
+/// T, or-ed into the run's condition so far where conditions chain.
+static Value *chained(IRBuilderBase &B, Value *T) {
+  if (Value *P = chainPrev())
+    return B.CreateSelect(T, B.getTrue(), P);
+  return T;
 }
 
 /// Prev, or Tiny with neither factor zero: as selects falling back to Prev.
@@ -1738,14 +1759,10 @@ static thread_local DenseMap<Value *, Value *> ZeroLimitOf;
 
 /// The tiny limit of a product of factors with zero tests ZX and ZY.
 static Value *zeroLimit(IRBuilderBase &B, SoftFloat &SF, Value *ZX, Value *ZY) {
-  auto IsFalse = [](Value *V) {
-    auto *C = dyn_cast<Constant>(V);
-    return C && C->isNullValue();
-  };
   Value *Neg = ConstantFP::get(B.getFloatTy(), -1.0);
   bool Memo = SPMode == SlowPathMode::Collect && RunMembers;
   auto One = [&](Value *Z) -> Value * {
-    if (IsFalse(Z))
+    if (isConstFalse(Z))
       return SF.fconst(0x1p-125f);
     if (Memo)
       if (Value *L = ZeroLimitOf.lookup(Z))
@@ -1755,9 +1772,9 @@ static Value *zeroLimit(IRBuilderBase &B, SoftFloat &SF, Value *ZX, Value *ZY) {
       ZeroLimitOf[Z] = L;
     return L;
   };
-  if (ZX == ZY || IsFalse(ZY))
+  if (ZX == ZY || isConstFalse(ZY))
     return One(ZX);
-  if (IsFalse(ZX))
+  if (isConstFalse(ZX))
     return One(ZY);
   // (the factor whose limit the run has already, else y's, inside)
   if (Memo && ZeroLimitOf.count(ZX) && !ZeroLimitOf.count(ZY))
@@ -1907,6 +1924,17 @@ static thread_local ValueMap<const Value *, bool> SlowJoinBad;
 /// The blocks whose flag the run being collected tests already.
 static thread_local SmallPtrSet<BasicBlock *, 4> PhiFlagsInRun;
 
+/// A flag phi at the start of BB with the incoming blocks of Like, its values
+/// filled in by patchPhiFlags.
+static PHINode *createDenFlag(BasicBlock *BB, PHINode *Like) {
+  IRBuilder<> HB(BB, BB->begin());
+  PHINode *Flag =
+      HB.CreatePHI(HB.getInt1Ty(), Like->getNumIncomingValues(), "denflag");
+  for (BasicBlock *P : Like->blocks())
+    Flag->addIncoming(PoisonValue::get(HB.getInt1Ty()), P);
+  return Flag;
+}
+
 /// A float phi's denormal test in a run: its block's flag, once per run
 /// (nullptr: tested already).
 static std::optional<Value *> phiDenormal(Value *V) {
@@ -1927,12 +1955,8 @@ static std::optional<Value *> phiDenormal(Value *V) {
   }
   BasicBlock *H = PN->getParent();
   PhiFlag &E = PhiFlags[H];
-  if (!E.Flag) {
-    IRBuilder<> HB(H, H->begin());
-    E.Flag = HB.CreatePHI(HB.getInt1Ty(), PN->getNumIncomingValues(), "denflag");
-    for (BasicBlock *P : PN->blocks())
-      E.Flag->addIncoming(PoisonValue::get(HB.getInt1Ty()), P);
-  }
+  if (!E.Flag)
+    E.Flag = createDenFlag(H, PN);
   if (!is_contained(E.Phis, PN))
     E.Phis.push_back(PN);
   if (!PhiFlagsInRun.insert(H).second)
@@ -2018,7 +2042,7 @@ static void patchPhiFlags(Function &F) {
       Value *Any = nullptr;
       for (PHINode *PN : E.Phis) {
         Value *D = SF.isDenormal(SF.bits(PN));
-        Any = Any ? B.CreateOr(Any, D) : D;
+        Any = orWith(B, Any, D);
       }
       E.Flag->replaceAllUsesWith(Any);
       E.Flag->eraseFromParent();
@@ -2030,12 +2054,7 @@ static void patchPhiFlags(Function &F) {
         FlagOf[BB] = E.Flag;
         continue;
       }
-      IRBuilder<> HB(BB, BB->begin());
-      PHINode *Flag = HB.CreatePHI(HB.getInt1Ty(),
-                                   Phis.front()->getNumIncomingValues(), "denflag");
-      for (BasicBlock *P : Phis.front()->blocks())
-        Flag->addIncoming(PoisonValue::get(HB.getInt1Ty()), P);
-      FlagOf[BB] = Flag;
+      FlagOf[BB] = createDenFlag(BB, Phis.front());
     }
     for (auto &[BB, Phis] : Blocks) {
       PHINode *Flag = FlagOf[BB];
@@ -2055,7 +2074,7 @@ static void patchPhiFlags(Function &F) {
         IRBuilder<> B(P->getTerminator());
         Value *Any = nullptr;
         for (Value *V : Flags)
-          Any = Any ? B.CreateOr(Any, V) : V;
+          Any = orWith(B, Any, V);
         Flag->setIncomingValue(K, Any ? Any : ConstantInt::getFalse(Ctx));
       }
     }
@@ -2067,7 +2086,7 @@ static void patchPhiFlags(Function &F) {
     Value *Any = nullptr;
     for (PHINode *J : JoinsOf[Key]) {
       Value *D = SF.isDenormal(SF.bits(J->getIncomingValue(1)));
-      Any = Any ? TB.CreateOr(Any, D) : D;
+      Any = orWith(TB, Any, D);
     }
     FP->setIncomingValue(1, Any);
   }
@@ -2097,9 +2116,7 @@ using RightFn = function_ref<Value *(SoftFloat &, IRBuilderBase &)>;
 template <typename CondFn, typename SlowFn>
 static void lowerWithSlowPath(Instruction &I, CondFn BuildCond,
                               SlowFn BuildSlow, RightFn Right = nullptr) {
-  SmallVector<Use *, 4> Uses;
-  for (Use &U : I.uses())
-    Uses.push_back(&U);
+  SmallVector<Use *, 4> Uses = usesOf(I);
   Instruction *Next = I.getNextNode();
   IRBuilder<> B(Next);
   SoftFloat SF(B);
@@ -2127,8 +2144,7 @@ static void lowerWithSlowPath(Instruction &I, CondFn BuildCond,
     PHINode *Phi = B.CreatePHI(I.getType(), 2);
     Phi->addIncoming(PoisonValue::get(I.getType()), Head);
     Phi->addIncoming(Slow, ThenTerm->getParent());
-    for (Use *U : Uses)
-      U->set(Phi);
+    setUses(Uses, Phi);
     if (I.use_empty())
       I.eraseFromParent();
     return;
@@ -2167,8 +2183,7 @@ static void lowerWithSlowPath(Instruction &I, CondFn BuildCond,
   PHINode *Phi = B.CreatePHI(I.getType(), 2);
   Phi->addIncoming(&I, Head);
   Phi->addIncoming(Slow, Then);
-  for (Use *U : Uses)
-    U->set(Phi);
+  setUses(Uses, Phi);
   if (isF32(Phi))
     SlowJoinBad[Phi] = true;
 }
@@ -2189,17 +2204,13 @@ static void replaceWithSlowPath(Instruction &I, FastFn BuildFast,
   SoftFloat SF(B);
   if (SPMode == SlowPathMode::Exact) {
     Value *Slow = BuildSlow(SF, B);
-    Slow->takeName(&I);
-    I.replaceAllUsesWith(Slow);
-    I.eraseFromParent();
+    AGX::replaceAndErase(&I, Slow);
     return;
   }
   auto [Fast, Valid] = BuildFast(SF, B);
   if (SPMode == SlowPathMode::Collect) {
     SPInvalid.push_back(B.CreateNot(Valid));
-    Fast->takeName(&I);
-    I.replaceAllUsesWith(Fast);
-    I.eraseFromParent();
+    AGX::replaceAndErase(&I, Fast);
     return;
   }
   Instruction *ThenTerm =
@@ -2213,9 +2224,7 @@ static void replaceWithSlowPath(Instruction &I, FastFn BuildFast,
   PHINode *Phi = B.CreatePHI(I.getType(), 2);
   Phi->addIncoming(Fast, Head);
   Phi->addIncoming(Slow, Then);
-  Phi->takeName(&I);
-  I.replaceAllUsesWith(Phi);
-  I.eraseFromParent();
+  AGX::replaceAndErase(&I, Phi);
 }
 
 /// Replace I by the value computed by Build right after it.
@@ -2223,9 +2232,7 @@ template <typename BuildFn> static void replace(Instruction &I, BuildFn Build) {
   IRBuilder<> B(I.getNextNode());
   SoftFloat SF(B);
   Value *R = Build(SF, B);
-  R->takeName(&I);
-  I.replaceAllUsesWith(R);
-  I.eraseFromParent();
+  AGX::replaceAndErase(&I, R);
 }
 
 static cl::opt<bool> OneLog2Expansion(
@@ -2310,12 +2317,12 @@ static Value *scaledAdd(SoftFloat &SF, IRBuilderBase &B, Instruction &I,
                                             : B.CreateFAdd(X, Y);
   Value *Lim = SF.fconst(0x1p-62f);
   auto Small = [&](Value *V) {
-    return B.CreateFCmpOLT(B.CreateUnaryIntrinsic(Intrinsic::fabs, V), Lim);
+    return B.CreateFCmpOLT(B.CreateFAbs(V), Lim);
   };
   Value *SX = SF.scaleUp64(X), *SY = SF.scaleUp64(Y);
   Value *S = Sub ? B.CreateFSub(SX, SY) : B.CreateFAdd(SX, SY);
   Value *SB = SF.bits(S);
-  Value *AbsS = B.CreateUnaryIntrinsic(Intrinsic::fabs, S);
+  Value *AbsS = B.CreateFAbs(S);
   Value *Den = B.CreateOr(
       B.CreateAnd(SB, SF.c32(0x80000000)),
       B.CreateFPToUI(B.CreateFMul(AbsS, SF.fconst(0x1p85f)), B.getInt32Ty()));
@@ -2438,22 +2445,16 @@ static bool lowerIEEE(Instruction &I) {
         [&](SoftFloat &SF, IRBuilderBase &B) {
           // (a sum of multiples of 2^-126 while no tested load was tiny:
           // never denormal, nor are its operands)
-          if (Value *T = granSafe(I, B)) {
-            if (Value *P = chainPrev())
-              return B.CreateSelect(T, B.getTrue(), P);
-            return T;
-          }
+          if (Value *T = granSafe(I, B))
+            return chained(B, T);
           // (x + x: only a denormal x)
           if (AddExactTests && X == Y) {
             Value *T = SF.isDenormal(SF.bits(X));
-            if (Value *P = chainPrev())
-              return B.CreateSelect(T, B.getTrue(), P);
-            return T;
+            return chained(B, T);
           }
           Value *Limit = SF.fconst(0x1p-101f);
           auto Small = [&](Value *V) {
-            return B.CreateFCmpOLT(
-                B.CreateUnaryIntrinsic(Intrinsic::fabs, V), Limit);
+            return B.CreateFCmpOLT(B.CreateFAbs(V), Limit);
           };
           // (a loop-invariant operand: its limit, selected before the loop,
           // and one comparison of the other operand in the loop)
@@ -2465,15 +2466,11 @@ static bool lowerIEEE(Instruction &I) {
             if (!Lim) {
               IRBuilder<> PB(It->second.second);
               Lim = PB.CreateSelect(
-                  PB.CreateFCmpOLT(PB.CreateUnaryIntrinsic(Intrinsic::fabs, Inv),
-                                   Limit),
+                  PB.CreateFCmpOLT(PB.CreateFAbs(Inv), Limit),
                   Limit, ConstantFP::get(Limit->getType(), 0.0));
             }
-            Value *T = B.CreateFCmpOLT(
-                B.CreateUnaryIntrinsic(Intrinsic::fabs, Var), Lim);
-            if (Value *P = chainPrev())
-              return B.CreateSelect(T, B.getTrue(), P);
-            return T;
+            Value *T = B.CreateFCmpOLT(B.CreateFAbs(Var), Lim);
+            return chained(B, T);
           }
           // (operands never denormal: the hardware's sum is the exact one
           // unless the exact one is denormal, which the hardware flushes to
@@ -2495,9 +2492,7 @@ static bool lowerIEEE(Instruction &I) {
                 B.CreateSub(SF.c32(1),
                             B.CreateShl(B.CreateOr(SF.bits(X), SF.bits(Y)), 1)),
                 SF.c32(0xE0000001));
-            if (Value *P = chainPrev())
-              return B.CreateSelect(T, B.getTrue(), P);
-            return T;
+            return chained(B, T);
           }
           if (Value *P = chainPrev())
             return B.CreateSelect(Small(X),
@@ -2551,8 +2546,7 @@ static bool lowerIEEE(Instruction &I) {
               Lim = PB.CreateSelect(Z, ConstantFP::get(Inv->getType(), -1.0),
                                     SF.fconst(0x1p-125f));
             }
-            Value *TinyL = B.CreateFCmpULE(
-                B.CreateUnaryIntrinsic(Intrinsic::fabs, &I), Lim);
+            Value *TinyL = B.CreateFCmpULE(B.CreateFAbs(&I), Lim);
             Value *ZV = zeroTest(I, 1 - K, SF, B);
             if (Value *P = chainPrev())
               return chainTiny(B, TinyL, ZV, ZV, P);
@@ -2566,28 +2560,19 @@ static bool lowerIEEE(Instruction &I) {
           }
           // (a multiple of 2^-126 while no tested load was tiny, as are
           // its operands: the taint stands for all the tests)
-          if (Value *T = granSafe(I, B)) {
-            if (Value *P = chainPrev())
-              return B.CreateSelect(T, B.getTrue(), P);
-            return T;
-          }
+          if (Value *T = granSafe(I, B))
+            return chained(B, T);
           // A product at most 2^-125 (or NaN) of nonzero operands.
-          Value *Tiny = B.CreateFCmpULE(
-              B.CreateUnaryIntrinsic(Intrinsic::fabs, &I),
-              SF.fconst(0x1p-125f));
+          Value *Tiny = B.CreateFCmpULE(B.CreateFAbs(&I), SF.fconst(0x1p-125f));
           Value *ZX, *ZY;
           factorTests(I, SF, B, ZX, ZY, nullptr);
           // (one test of no instruction of its own: p's zero test for the
           // later products of the run)
           if (RunProductZeros && SPMode == SlowPathMode::Collect &&
               RunMembers && RunMembers->contains(&I)) {
-            auto IsFalse = [](Value *V) {
-              auto *C = dyn_cast<Constant>(V);
-              return C && C->isNullValue();
-            };
-            if (ZX == ZY || IsFalse(ZY))
+            if (ZX == ZY || isConstFalse(ZY))
               RunZeroOf[&I] = ZX;
-            else if (IsFalse(ZX))
+            else if (isConstFalse(ZX))
               RunZeroOf[&I] = ZY;
           }
           // (a tested group's value: its zero test is a comparison, which
@@ -2596,7 +2581,7 @@ static bool lowerIEEE(Instruction &I) {
           for (unsigned K : {0u, 1u})
             if (Value *F = groupFlag(I, K))
               if (Value *D = useGroupFlag(F); D && D != Den)
-                Den = Den ? B.CreateOr(Den, D) : D;
+                Den = orWith(B, Den, D);
           if (ZeroLimits) {
             auto *TI = cast<Instruction>(Tiny);
             Value *Abs = TI->getOperand(0);
@@ -2618,12 +2603,7 @@ static bool lowerIEEE(Instruction &I) {
         [&](SoftFloat &SF, IRBuilderBase &B) {
           if (MulScaledSlow)
             return scaledMul(SF, B, X, Y);
-          Value *XB = SF.bits(X), *YB = SF.bits(Y);
-          Value *Exact = SF.flt(SF.convert(
-              SF.mul(SF.unpack(XB, false), SF.unpack(YB, false))));
-          Value *Special = B.CreateFMul(SF.nonzeroNormal(X), SF.nonzeroNormal(Y));
-          return B.CreateSelect(B.CreateOr(SF.isInfOrNaN(XB), SF.isInfOrNaN(YB)),
-                                Special, Exact);
+          return SF.roundedMul(X, Y);
         });
     return true;
   }
@@ -2651,16 +2631,13 @@ static bool lowerIEEE(Instruction &I) {
     // (the hardware orders zeros and normal numbers)
     if (operandNotDenormal(I, 0) && operandNotDenormal(I, 1))
       return false;
-    SmallVector<Use *, 4> Uses;
-    for (Use &U : I.uses())
-      Uses.push_back(&U);
+    SmallVector<Use *, 4> Uses = usesOf(I);
     IRBuilder<> B(I.getNextNode());
     SoftFloat SF(B);
     Value *R = SF.compare(P, X, Y, &I);
     if (R == &I)
       return false;
-    for (Use *U : Uses)
-      U->set(R);
+    setUses(Uses, R);
     return true;
   }
   default:
@@ -2691,7 +2668,7 @@ static bool lowerIEEE(Instruction &I) {
                          : operandDenormal(I.getOperand(K - 1), VB, SF);
             if (!D)
               continue;
-            Den = Den ? B.CreateOr(Den, D) : D;
+            Den = orWith(B, Den, D);
           }
           if (!Den)
             Den = B.getFalse();
@@ -2700,9 +2677,7 @@ static bool lowerIEEE(Instruction &I) {
           // operands' tests too, nonzero operands being at least 2^-126)
           if (Value *T = granSafe(I, B)) {
             Den = GranSafeOperands || isa<Constant>(Den) ? T : B.CreateOr(Den, T);
-            if (Value *P = chainPrev())
-              return B.CreateSelect(Den, B.getTrue(), P);
-            return Den;
+            return chained(B, Den);
           }
           // (an addend of at least 2^-126 in the run and a product of its
           // sign, zero included: |x y + z| >= |z|, never below the normal
@@ -2710,38 +2685,25 @@ static bool lowerIEEE(Instruction &I) {
           SmallPtrSet<const Value *, 8> VX, VY;
           if (Exp2RunNormal && Exp2RunFixed.contains(Z) &&
               knownNotDenormal(Z, I.getParent()) &&
-              knownNonNegative(X, VX) && knownNonNegative(Y, VY)) {
-            if (Value *P = chainPrev())
-              return B.CreateSelect(Den, B.getTrue(), P);
-            return Den;
-          }
+              knownNonNegative(X, VX) && knownNonNegative(Y, VY))
+            return chained(B, Den);
           if (ZeroLimits) {
-            Value *Tiny = B.CreateFCmpULE(
-                B.CreateUnaryIntrinsic(Intrinsic::fabs, &I),
-                zeroLimit(B, SF, ZX, ZY));
+            Value *Tiny =
+                B.CreateFCmpULE(B.CreateFAbs(&I), zeroLimit(B, SF, ZX, ZY));
             if (Value *P = chainPrev())
               return B.CreateSelect(Den, B.getTrue(),
                                     B.CreateSelect(Tiny, B.getTrue(), P));
             return B.CreateOr(Den, Tiny);
           }
-          Value *Tiny = B.CreateFCmpULE(
-              B.CreateUnaryIntrinsic(Intrinsic::fabs, &I), SF.fconst(0x1p-125f));
+          Value *Tiny = B.CreateFCmpULE(B.CreateFAbs(&I), SF.fconst(0x1p-125f));
           if (Value *P = chainPrev())
             return B.CreateSelect(Den, B.getTrue(),
                                   chainTiny(B, Tiny, ZX, ZY, P));
           Tiny = B.CreateAnd(Tiny, B.CreateNot(ZX == ZY ? ZX : B.CreateOr(ZX, ZY)));
           return B.CreateOr(Den, Tiny);
         },
-        [&](SoftFloat &SF, IRBuilderBase &B) {
-          Value *XB = SF.bits(X), *YB = SF.bits(Y), *ZB = SF.bits(Z);
-          Term P = SF.mul(SF.unpack(XB, false), SF.unpack(YB, false));
-          Value *Exact = SF.flt(SF.convert(SF.add(P, SF.unpack(ZB, false))));
-          Value *Special = B.CreateIntrinsic(
-              Intrinsic::fma, {B.getFloatTy()},
-              {SF.nonzeroNormal(X), SF.nonzeroNormal(Y), SF.nonzeroNormal(Z)});
-          Value *AnySpecial = B.CreateOr(
-              SF.isInfOrNaN(XB), B.CreateOr(SF.isInfOrNaN(YB), SF.isInfOrNaN(ZB)));
-          return B.CreateSelect(AnySpecial, Special, Exact);
+        [&](SoftFloat &SF, IRBuilderBase &) {
+          return SF.roundedFma(X, Y, Z);
         });
     return true;
   }
@@ -2782,15 +2744,15 @@ static bool lowerIEEE(Instruction &I) {
               // hardware's order was right, and R is that operand. (A
               // constant operand folds its own test instead, so that
               // max(x, 0) is not sent to the exact path for every x <= 0.)
-              Value *TR = B.CreateFCmpOGE(B.CreateUnaryIntrinsic(Intrinsic::fabs, R), T);
+              Value *TR = B.CreateFCmpOGE(B.CreateFAbs(R), T);
               if (Value *P = chainPrev())
                 Bad = B.CreateSelect(TR, P, B.getTrue());
               else
                 Bad = B.CreateNot(TR);
               return std::pair<Value *, Value *>(R, B.CreateNot(Bad));
             }
-            Value *TX = B.CreateFCmpOGE(B.CreateUnaryIntrinsic(Intrinsic::fabs, X), T);
-            Value *TY = B.CreateFCmpOGE(B.CreateUnaryIntrinsic(Intrinsic::fabs, Y), T);
+            Value *TX = B.CreateFCmpOGE(B.CreateFAbs(X), T);
+            Value *TY = B.CreateFCmpOGE(B.CreateFAbs(Y), T);
             // (both below 2^-126 or NaN; as selects falling back to the
             // run's condition so far where it chains)
             if (Value *P = chainPrev())
@@ -2820,9 +2782,7 @@ static bool lowerIEEE(Instruction &I) {
     Value *X = II->getArgOperand(0);
     if (operandNotDenormal(I, 0))
       return false;
-    SmallVector<Use *, 4> Uses;
-    for (Use &U : I.uses())
-      Uses.push_back(&U);
+    SmallVector<Use *, 4> Uses = usesOf(I);
     IRBuilder<> B(I.getNextNode());
     SoftFloat SF(B);
     Value *XB = SF.bits(X);
@@ -2833,8 +2793,7 @@ static bool lowerIEEE(Instruction &I) {
     if (ID == Intrinsic::ceil)
       Fix = B.CreateSelect(SF.signBit(XB), SF.c32(0x80000000), SF.c32(0x3f800000));
     Value *R = B.CreateSelect(SF.isDenormal(XB), SF.flt(Fix), &I);
-    for (Use *U : Uses)
-      U->set(R);
+    setUses(Uses, R);
     return true;
   }
   case Intrinsic::agx_rcp:
@@ -2851,44 +2810,37 @@ static bool lowerIEEE(Instruction &I) {
       });
       return true;
     }
-    SmallVector<Use *, 4> Uses;
-    for (Use &U : I.uses())
-      Uses.push_back(&U);
+    SmallVector<Use *, 4> Uses = usesOf(I);
     IRBuilder<> B(I.getNextNode());
     SoftFloat SF(B);
     // (log2 of the strict mode: the precise expansion, within the rounding of the
     // exact result where the hardware's approximation may be off by one)
     bool Log2 = ID == Intrinsic::log2 || ID == Intrinsic::agx_log2;
     Value *Den = SF.isDenormal(SF.bits(X));
+    // The result for x from the one for 2^64 x.
+    auto Unscaled = [&](Value *V) {
+      if (ID == Intrinsic::agx_rcp)
+        return B.CreateFMul(V, SF.fconst(0x1p64f));
+      if (ID == Intrinsic::agx_rsqrt)
+        return B.CreateFMul(V, SF.fconst(0x1p32f));
+      return B.CreateFSub(V, SF.fconst(64.0f));
+    };
     Value *R;
     if (OneLog2Expansion) {
       // one evaluation, of the operand scaled where it is denormal
       Value *Op = B.CreateSelect(Den, SF.scaleUp64(X), X);
       Value *V = Log2 ? AGX::expandMath(B, Intrinsic::log2, {Op})
                       : B.CreateIntrinsic(ID, {B.getFloatTy()}, {Op});
-      Value *Fixed;
-      if (ID == Intrinsic::agx_rcp)
-        Fixed = B.CreateFMul(V, SF.fconst(0x1p64f));
-      else if (ID == Intrinsic::agx_rsqrt)
-        Fixed = B.CreateFMul(V, SF.fconst(0x1p32f));
-      else
-        Fixed = B.CreateFSub(V, SF.fconst(64.0f));
-      R = B.CreateSelect(Den, Fixed, V);
+      R = B.CreateSelect(Den, Unscaled(V), V);
     } else {
-    Value *Scaled = Log2 ? AGX::expandMath(B, Intrinsic::log2, {SF.scaleUp64(X)})
-                         : B.CreateIntrinsic(ID, {B.getFloatTy()}, {SF.scaleUp64(X)});
-    Value *Normal = Log2 ? AGX::expandMath(B, Intrinsic::log2, {X}) : static_cast<Value *>(&I);
-    Value *Fixed;
-    if (ID == Intrinsic::agx_rcp)
-      Fixed = B.CreateFMul(Scaled, SF.fconst(0x1p64f));
-    else if (ID == Intrinsic::agx_rsqrt)
-      Fixed = B.CreateFMul(Scaled, SF.fconst(0x1p32f));
-    else
-      Fixed = B.CreateFSub(Scaled, SF.fconst(64.0f));
-    R = B.CreateSelect(Den, Fixed, Normal);
+      Value *Scaled =
+          Log2 ? AGX::expandMath(B, Intrinsic::log2, {SF.scaleUp64(X)})
+               : B.CreateIntrinsic(ID, {B.getFloatTy()}, {SF.scaleUp64(X)});
+      Value *Normal = Log2 ? AGX::expandMath(B, Intrinsic::log2, {X})
+                           : static_cast<Value *>(&I);
+      R = B.CreateSelect(Den, Unscaled(Scaled), Normal);
     }
-    for (Use *U : Uses)
-      U->set(R);
+    setUses(Uses, R);
     return true;
   }
   case Intrinsic::exp2:
@@ -2897,9 +2849,7 @@ static bool lowerIEEE(Instruction &I) {
     // [1, 2), and the scaling by 2^n is exact (rounded once for denormal
     // results), so integral x give exact powers of 2.
     Value *X = II->getArgOperand(0);
-    SmallVector<Use *, 4> Uses;
-    for (Use &U : I.uses())
-      Uses.push_back(&U);
+    SmallVector<Use *, 4> Uses = usesOf(I);
     IRBuilder<> B(I.getNextNode());
     SoftFloat SF(B);
     // (every user adds a constant of magnitude >= 2^-100, 1 + exp(-x) say: a
@@ -2910,10 +2860,10 @@ static bool lowerIEEE(Instruction &I) {
           auto *A = dyn_cast<BinaryOperator>(U);
           const APFloat *C;
           return A && A->getOpcode() == Instruction::FAdd &&
-                 (PatternMatch::match(A->getOperand(0),
-                                      PatternMatch::m_APFloat(C)) ||
-                  PatternMatch::match(A->getOperand(1),
-                                      PatternMatch::m_APFloat(C))) &&
+                 (match(A->getOperand(0),
+                                      m_APFloat(C)) ||
+                  match(A->getOperand(1),
+                                      m_APFloat(C))) &&
                  C->isFiniteNonZero() &&
                  abs(*C) >= APFloat(0x1p-100f);
         });
@@ -2933,12 +2883,8 @@ static bool lowerIEEE(Instruction &I) {
           B.CreateIntrinsic(Intrinsic::fma, {B.getFloatTy()},
                             {&I, SF.fconst(0x1.62e43p-24f), &I}),
           &I);
-      auto SetUses = [&](Value *V) {
-        for (Use *U : Uses)
-          U->set(V);
-      };
       if (Absorbed) {
-        SetUses(Fixed);
+        setUses(Uses, Fixed);
         return true;
       }
       // (x <= Hi to the exact path; with -agx-ieee-exp2-zero-window only
@@ -2949,8 +2895,7 @@ static bool lowerIEEE(Instruction &I) {
         if (!Window)
           return B.CreateFCmpOLE(X, SF.fconst(Hi));
         Value *C = B.CreateFAdd(X, SF.fconst(-(Hi - 150.0f) / 2));
-        return B.CreateFCmpOLE(B.CreateUnaryIntrinsic(Intrinsic::fabs, C),
-                               SF.fconst((Hi + 150.0f) / 2));
+        return B.CreateFCmpOLE(B.CreateFAbs(C), SF.fconst((Hi + 150.0f) / 2));
       };
       if (SPMode == SlowPathMode::Collect) {
         // (x <= -125 with -agx-ieee-exp2-run-normal: where the run's check
@@ -2967,7 +2912,7 @@ static bool lowerIEEE(Instruction &I) {
                                     Exp2ZeroWindow && !Addend));
         if (Exp2RunNormal && !(Exp2ZeroWindow && !Addend))
           Exp2RunFixed.insert(Fixed);
-        SetUses(Fixed);
+        setUses(Uses, Fixed);
         return true;
       }
       Value *Den = DenTest(-126.0f, Exp2ZeroWindow);
@@ -2990,7 +2935,7 @@ static bool lowerIEEE(Instruction &I) {
       PHINode *Phi = JB.CreatePHI(JB.getFloatTy(), 2);
       Phi->addIncoming(Fixed, Head);
       Phi->addIncoming(Slow, Br->getParent());
-      SetUses(Phi);
+      setUses(Uses, Phi);
       return true;
     }
     if (Exp2RunRange && Exp2FastScale && !Absorbed &&
@@ -3005,9 +2950,7 @@ static bool lowerIEEE(Instruction &I) {
       Value *R = SF.flt(B.CreateAdd(SF.bits(P), B.CreateShl(NI, 23)));
       SPInvalid.push_back(B.CreateFCmpULT(X, SF.fconst(-126.0f)));
       SPInvalid.push_back(B.CreateFCmpUGE(X, SF.fconst(128.0f)));
-      R->takeName(&I);
-      I.replaceAllUsesWith(R);
-      I.eraseFromParent();
+      AGX::replaceAndErase(&I, R);
       return true;
     }
     // Below -152 the result rounds to 0 anyway; clamp so that n fits.
@@ -3018,38 +2961,26 @@ static bool lowerIEEE(Instruction &I) {
     Value *P = B.CreateIntrinsic(ID, {B.getFloatTy()}, {Frac});
     Value *NI = B.CreateFPToSI(N, B.getInt32Ty());
     Value *R;
-    if (Absorbed) {
+    if (Absorbed || (Exp2FastScale && SPMode == SlowPathMode::Collect)) {
       Value *Fast = SF.flt(B.CreateAdd(SF.bits(P), B.CreateShl(NI, 23)));
-      Fast = B.CreateSelect(B.CreateICmpSLT(NI, B.getInt32(-126)),
-                            SF.fconst(0.0f), Fast);
-      // (n > 127: past the largest finite value, +inf; the exponent add
-      // would carry into the sign)
-      Fast = B.CreateSelect(B.CreateICmpSGT(NI, B.getInt32(127)),
-                            SF.fconst(INFINITY), Fast);
+      Value *Below = B.CreateICmpSLT(NI, B.getInt32(-126));
+      if (Absorbed) {
+        Fast = B.CreateSelect(Below, SF.fconst(0.0f), Fast);
+        // (n > 127: past the largest finite value, +inf; the exponent add
+        // would carry into the sign)
+        Fast = B.CreateSelect(B.CreateICmpSGT(NI, B.getInt32(127)),
+                              SF.fconst(INFINITY), Fast);
+      } else {
+        // (in a run checked together: the exponent add, the run's exact path
+        // where the result is denormal)
+        SPInvalid.push_back(Below);
+        SPInvalid.push_back(B.CreateICmpSGT(NI, B.getInt32(127)));
+      }
       auto *H = I.clone();
       H->insertAfter(I.getIterator());
-      Value *Special = B.CreateFCmpUEQ(
-          B.CreateUnaryIntrinsic(Intrinsic::fabs, X), SF.fconst(INFINITY));
+      Value *Special = B.CreateFCmpUEQ(B.CreateFAbs(X), SF.fconst(INFINITY));
       R = B.CreateSelect(Special, H, Fast);
-      R->takeName(&I);
-      I.replaceAllUsesWith(R);
-      I.eraseFromParent();
-      return true;
-    }
-    if (Exp2FastScale && SPMode == SlowPathMode::Collect) {
-      // (in a run checked together: the exponent add, the run's exact path
-      // where the result is denormal)
-      Value *Fast = SF.flt(B.CreateAdd(SF.bits(P), B.CreateShl(NI, 23)));
-      SPInvalid.push_back(B.CreateICmpSLT(NI, B.getInt32(-126)));
-      SPInvalid.push_back(B.CreateICmpSGT(NI, B.getInt32(127)));
-      auto *H = I.clone();
-      H->insertAfter(I.getIterator());
-      Value *Special = B.CreateFCmpUEQ(
-          B.CreateUnaryIntrinsic(Intrinsic::fabs, X), SF.fconst(INFINITY));
-      R = B.CreateSelect(Special, H, Fast);
-      R->takeName(&I);
-      I.replaceAllUsesWith(R);
-      I.eraseFromParent();
+      AGX::replaceAndErase(&I, R);
       return true;
     }
     if (Exp2FastScale) {
@@ -3103,11 +3034,9 @@ static bool lowerIEEE(Instruction &I) {
       R = SF.flt(SF.convert(T));
     }
     // NaN and infinities (2^-inf = 0) as the hardware gives them.
-    Value *Special = B.CreateFCmpUEQ(B.CreateUnaryIntrinsic(Intrinsic::fabs, X),
-                                     SF.fconst(INFINITY));
+    Value *Special = B.CreateFCmpUEQ(B.CreateFAbs(X), SF.fconst(INFINITY));
     R = B.CreateSelect(Special, &I, R);
-    for (Use *U : Uses)
-      U->set(R);
+    setUses(Uses, R);
     return true;
   }
   case Intrinsic::sin:
@@ -3117,34 +3046,19 @@ static bool lowerIEEE(Instruction &I) {
     // Below 2^-12, sin x and cos x round to x and 1 (the hardware flushes
     // denormal operands and loses the sign of zero).
     Value *X = II->getArgOperand(0);
-    SmallVector<Use *, 4> Uses;
-    for (Use &U : I.uses())
-      Uses.push_back(&U);
+    SmallVector<Use *, 4> Uses = usesOf(I);
     IRBuilder<> B(I.getNextNode());
     SoftFloat SF(B);
-    Value *Small = B.CreateFCmpOLT(B.CreateUnaryIntrinsic(Intrinsic::fabs, X),
-                                   SF.fconst(0x1p-12f));
+    Value *Small = B.CreateFCmpOLT(B.CreateFAbs(X), SF.fconst(0x1p-12f));
     bool Sin = ID == Intrinsic::sin || ID == Intrinsic::agx_sin;
     Value *R = B.CreateSelect(Small, Sin ? X : SF.fconst(1.0f), &I);
-    for (Use *U : Uses)
-      U->set(R);
+    setUses(Uses, R);
     return true;
   }
   default:
     return false;
   }
 }
-
-/// Instructions built by the software implementations themselves, which
-/// need no further lowering.
-static constexpr const char *ExactTag = "agx.exact";
-/// Instructions whose denormals follow IEEE although their function flushes
-/// them (their operands and results were flushed explicitly if needed).
-static constexpr const char *IEEETag = "agx.ieee";
-/// Binary32 operations that keep denormals in any function and with or
-/// without ieee-fp32 (AGXUsage.rst, "Floating point"): an IEEE operation the
-/// front end needs in otherwise flushing code.
-static constexpr const char *KeepDenormalsTag = "agx.keep-denormals";
 
 static cl::opt<bool> IgnoreKeepDenormals(
     "agx-ignore-keep-denormals", cl::init(false), cl::Hidden,
@@ -3182,13 +3096,10 @@ static bool lowerFlushing(Instruction &I) {
   for (Use &Op : I.operands())
     if (Op->getType()->isFloatTy())
       Op.set(SF.flushDenormal(Op));
-  SmallVector<Use *, 4> Uses;
-  for (Use &U : I.uses())
-    Uses.push_back(&U);
+  SmallVector<Use *, 4> Uses = usesOf(I);
   B.SetInsertPoint(I.getNextNode());
   Value *Result = SF.flushDenormal(&I);
-  for (Use *U : Uses)
-    U->set(Result);
+  setUses(Uses, Result);
   lowerIEEE(I);
   return true;
 }
@@ -3327,9 +3238,7 @@ static bool promoteBFloat(Instruction &I, bool CanonicalNaN) {
     Value *R = AGX::buildSoftFMA(B, I.getOperand(0), I.getOperand(1),
                                  I.getOperand(2), B.getInt32(RoundNearestEven),
                                  CanonicalNaN);
-    R->takeName(&I);
-    I.replaceAllUsesWith(R);
-    I.eraseFromParent();
+    AGX::replaceAndErase(&I, R);
     return true;
   }
   Type *F32 = B.getFloatTy();
@@ -3349,9 +3258,7 @@ static bool promoteBFloat(Instruction &I, bool CanonicalNaN) {
     NI->copyFastMathFlags(&I);
   NI->setMetadata(IEEETag, MDNode::get(I.getContext(), {}));
   Value *R = IsCmp ? New : B.CreateFPTrunc(New, I.getType());
-  R->takeName(&I);
-  I.replaceAllUsesWith(R);
-  I.eraseFromParent();
+  AGX::replaceAndErase(&I, R);
   return true;
 }
 
@@ -3880,24 +3787,6 @@ static cl::opt<bool> GranShuffles(
              "(through i32) has the float's (L16-E245; on with "
              "-agx-sched-keep-loads-ahead, L16-E246)"));
 
-static bool isLaneShuffle(Intrinsic::ID ID) {
-  switch (ID) {
-  case Intrinsic::agx_simd_shuffle:
-  case Intrinsic::agx_simd_shuffle_xor:
-  case Intrinsic::agx_simd_shuffle_up:
-  case Intrinsic::agx_simd_shuffle_down:
-  case Intrinsic::agx_quad_shuffle:
-  case Intrinsic::agx_quad_shuffle_xor:
-  case Intrinsic::agx_quad_shuffle_up:
-  case Intrinsic::agx_quad_shuffle_down:
-  case Intrinsic::agx_simd_shuffle_rotate_up:
-  case Intrinsic::agx_quad_shuffle_rotate_up:
-    return true;
-  default:
-    return false;
-  }
-}
-
 static void granularities(Function &F, bool Groups,
                           SmallPtrSetImpl<const Instruction *> &Out) {
   constexpr int Zero = 1 << 20, Any = -(1 << 20);
@@ -3959,7 +3848,7 @@ static void granularities(Function &F, bool Groups,
       // taint, another lane's taint would have to be clear too)
       if (!Groups && GranShuffles)
         if (auto *Sh = dyn_cast<IntrinsicInst>(I.getOperand(0));
-            Sh && isLaneShuffle(Sh->getIntrinsicID()))
+            Sh && isShuffleIntrinsic(Sh->getIntrinsicID()))
           if (auto *BC = dyn_cast<BitCastInst>(Sh->getArgOperand(0));
               BC && BC->getSrcTy()->isFloatTy())
             return Of(BC->getOperand(0));
@@ -4467,8 +4356,6 @@ struct TentativeGroup {
 };
 static thread_local SmallVector<TentativeGroup, 4> Tentative;
 
-static void recordGranSafe(Function &F);
-
 /// Removes the tentative groups none of whose values an operation testing
 /// the taint uses (their tests would cost and replace nothing).
 static void pruneTentativeGroups(Function &F) {
@@ -4541,15 +4428,14 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
     SmallVector<Instruction *, 16> Lanes;
     unsigned Uses = 0, ConvUses = 0, MulUses = 0;
     auto Flush = [&]() {
-      bool Stored = LoadGroupStoredAny && StoreTestedFlag &&
-                    all_of(Lanes, [](Instruction *V) {
-                      auto *L = dyn_cast<LoadInst>(V);
-                      if (!L)
-                        L = cast<LoadInst>(
-                            cast<ExtractElementInst>(V)->getVectorOperand());
-                      return StoreTested.contains(
-                          getUnderlyingObject(L->getPointerOperand()));
-                    });
+      bool FromStores = StoreTestedFlag && all_of(Lanes, [](Instruction *V) {
+        auto *L = dyn_cast<LoadInst>(V);
+        if (!L)
+          L = cast<LoadInst>(cast<ExtractElementInst>(V)->getVectorOperand());
+        return StoreTested.contains(
+            getUnderlyingObject(L->getPointerOperand()));
+      });
+      bool Stored = LoadGroupStoredAny && FromStores;
       bool Conv = LoadGroupConvFactors && LoadGroupTiny &&
                   ConvUses >= Lanes.size();
       // (a group only the new rules form, additions' uses or a tested
@@ -4573,23 +4459,21 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
         Instruction *After = IP->getNextNode();
         Mark = IP;
         Value *Min = nullptr, *Flag;
-        bool FromStores = StoreTestedFlag && all_of(Lanes, [](Instruction *V) {
-          auto *L = dyn_cast<LoadInst>(V);
-          if (!L)
-            L = cast<LoadInst>(cast<ExtractElementInst>(V)->getVectorOperand());
-          return StoreTested.contains(getUnderlyingObject(L->getPointerOperand()));
-        });
-        if (FromStores) {
-          // (the values were tested where they were stored: the flag stands
-          // for both tests, a tiny value's as well as a denormal's)
-          Flag = storeTestFlagAt(B, &*B.GetInsertPoint());
+        // Keeps V in the taint for the rest of the function.
+        auto AddTaint = [&](Value *V) {
           if (!Taint) {
             IRBuilder<> EB(&*F.getEntryBlock().getFirstInsertionPt());
             Taint = EB.CreateAlloca(EB.getInt1Ty());
             EB.CreateStore(EB.getFalse(), Taint);
           }
-          B.CreateStore(B.CreateOr(B.CreateLoad(B.getInt1Ty(), Taint), Flag),
+          B.CreateStore(B.CreateOr(B.CreateLoad(B.getInt1Ty(), Taint), V),
                         Taint);
+        };
+        if (FromStores) {
+          // (the values were tested where they were stored: the flag stands
+          // for both tests, a tiny value's as well as a denormal's)
+          Flag = storeTestFlagAt(B, &*B.GetInsertPoint());
+          AddTaint(Flag);
         } else if (LoadGroupTiny && LoadGroupOneKey) {
           // Keys 1 - (bits << 1), one isub of a shifted operand each: a
           // zero's is 1, the least, and a nonzero value's 2^32 + 1 - 2|x|,
@@ -4605,36 +4489,23 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
           }
           Flag = B.CreateICmpUGT(Max, B.getInt32(0xFF000002));
           Value *Tiny = B.CreateICmpUGT(Max, B.getInt32(0xA9000002));
-          if (!Taint) {
-            IRBuilder<> EB(&*F.getEntryBlock().getFirstInsertionPt());
-            Taint = EB.CreateAlloca(EB.getInt1Ty());
-            EB.CreateStore(EB.getFalse(), Taint);
-          }
-          B.CreateStore(B.CreateOr(B.CreateLoad(B.getInt1Ty(), Taint), Tiny),
-                        Taint);
+          AddTaint(Tiny);
         } else {
-        // Some value denormal: (bits << 1) - 2 below 0xFFFFFE (a zero's is
-        // 0xFFFFFFFE, a normal number's at least 0xFFFFFE).
-        for (Instruction *V : Lanes) {
-          Value *X = B.CreateSub(
-              B.CreateShl(B.CreateBitCast(V, B.getInt32Ty()), 1), B.getInt32(2));
-          Min = Min ? B.CreateBinaryIntrinsic(Intrinsic::umin, Min, X) : X;
-        }
-        Flag = B.CreateICmpULT(Min, B.getInt32(0xFFFFFE));
-        if (LoadGroupTiny) {
+          // Some value denormal: (bits << 1) - 2 below 0xFFFFFE (a zero's is
+          // 0xFFFFFFFE, a normal number's at least 0xFFFFFE).
+          for (Instruction *V : Lanes) {
+            Value *X = B.CreateSub(
+                B.CreateShl(B.CreateBitCast(V, B.getInt32Ty()), 1),
+                B.getInt32(2));
+            Min = Min ? B.CreateBinaryIntrinsic(Intrinsic::umin, Min, X) : X;
+          }
+          Flag = B.CreateICmpULT(Min, B.getInt32(0xFFFFFE));
           // The taint: some value nonzero below 2^-40 ((bits << 1) - 2 below
           // (87 << 24) - 2), kept for the rest of the function. (Not the
           // group's flag: the exact paths' operand checks keep testing for
           // denormals only.)
-          Value *Tiny = B.CreateICmpULT(Min, B.getInt32((87u << 24) - 2));
-          if (!Taint) {
-            IRBuilder<> EB(&*F.getEntryBlock().getFirstInsertionPt());
-            Taint = EB.CreateAlloca(EB.getInt1Ty());
-            EB.CreateStore(EB.getFalse(), Taint);
-          }
-          B.CreateStore(B.CreateOr(B.CreateLoad(B.getInt1Ty(), Taint), Tiny),
-                        Taint);
-        }
+          if (LoadGroupTiny)
+            AddTaint(B.CreateICmpULT(Min, B.getInt32((87u << 24) - 2)));
         }
         for (Instruction *V : Lanes)
           GroupFlagOf[V] = Flag;
@@ -4754,9 +4625,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
         Mul->copyFastMathFlags(I);
         auto *Add = cast<Instruction>(B.CreateFAdd(Mul, I->getOperand(2)));
         Add->copyFastMathFlags(I);
-        Add->takeName(I);
-        I->replaceAllUsesWith(Add);
-        I->eraseFromParent();
+        AGX::replaceAndErase(I, Add);
       } else {
         lowerBF16FMA(*I, CanonicalNaN);
       }
@@ -4787,7 +4656,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
     auto Tagged = [](Value *V) {
       auto *I = dyn_cast<Instruction>(V);
       return I && I->hasMetadata(KeepDenormalsTag) && I->hasOneUse() &&
-             isF32(I) && !I->hasMetadata("air.flush.harmless");
+             isF32(I) && !I->hasMetadata(FlushHarmlessTag);
     };
     SmallVector<Instruction *, 8> Mark;
     for (Instruction &I : instructions(F)) {
@@ -4799,9 +4668,9 @@ bool AGXStrictFP::runOnFunction(Function &F) {
           M && M->getOpcode() == Instruction::FMul && Tagged(M)) {
         const APFloat *C;
         unsigned K = 1;
-        if (!PatternMatch::match(M->getOperand(1), PatternMatch::m_APFloat(C)))
+        if (!match(M->getOperand(1), m_APFloat(C)))
           K = 0;
-        if (!PatternMatch::match(M->getOperand(K), PatternMatch::m_APFloat(C)) ||
+        if (!match(M->getOperand(K), m_APFloat(C)) ||
             !C->isFiniteNonZero() || C->isDenormal() ||
             abs(*C) > APFloat(2.0f))
           continue;
@@ -4814,7 +4683,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
         Mark.push_back(S);
     }
     for (Instruction *I : Mark) {
-      I->setMetadata("air.flush.harmless", Harmless);
+      I->setMetadata(FlushHarmlessTag, Harmless);
       Changed = true;
     }
   }
@@ -4862,19 +4731,20 @@ bool AGXStrictFP::runOnFunction(Function &F) {
         Changed = true;
       }
   }
+  auto KeepsDenormals = [&](const Instruction *I) {
+    return I->hasMetadata(KeepDenormalsTag) ||
+           (ST.hasIEEEFP32() && (FunctionIEEE || I->hasMetadata(IEEETag)));
+  };
   {
     // IEEE operations that can share one check (lowerIEEEGroups)
     SmallVector<Instruction *, 32> IEEEOps;
     for (Instruction *I : Worklist)
-      if (!I->hasMetadata("air.flush.harmless") &&
-          (I->hasMetadata(KeepDenormalsTag) ||
-           (ST.hasIEEEFP32() && (FunctionIEEE || I->hasMetadata(IEEETag)))))
+      if (!I->hasMetadata(FlushHarmlessTag) && KeepsDenormals(I))
         IEEEOps.push_back(I);
     SmallVector<Instruction *, 32> Left(IEEEOps);
     SmallPtrSet<Instruction *, 32> Work(Worklist.begin(), Worklist.end());
     SmallVector<Instruction *, 16> NewWork;
     GroupFast.clear();
-  Exp2RunFixed.clear();
     Exp2RunFixed.clear();
     if (lowerIEEEGroups(F, Left, Work, NewWork)) {
       Changed = true;
@@ -4888,17 +4758,15 @@ bool AGXStrictFP::runOnFunction(Function &F) {
   }
   for (Instruction *I : Worklist) {
     // (a front end's operation whose result a flush does not change)
-    if (I->hasMetadata("air.flush.harmless"))
+    if (I->hasMetadata(FlushHarmlessTag))
       continue;
-    if (I->hasMetadata(KeepDenormalsTag) ||
-        (ST.hasIEEEFP32() && (FunctionIEEE || I->hasMetadata(IEEETag)))) {
+    if (KeepsDenormals(I)) {
       // (an exact copy's operation: its slow path alone)
       if (TaintSpanExactSlow && !TaintSpanExactBlocks && TaintExactOps.contains(I))
         SPMode = SlowPathMode::Exact;
       Changed |= lowerIEEE(*I);
       SPMode = SlowPathMode::Normal;
-    }
-    else if (ST.hasIEEEFP32() && isCorrectlyRounded(*I))
+    } else if (ST.hasIEEEFP32() && isCorrectlyRounded(*I))
       Changed |= lowerFlushing(*I);
   }
   patchPhiFlags(F);
@@ -5048,26 +4916,17 @@ static Value *lowerRounded(ConstrainedFPIntrinsic *CI, Value *Rounding,
   Value *R = nullptr;
   auto Arg = [&](unsigned I) { return CI->getArgOperand(I); };
   bool Float = Ty->isFloatTy();
+  Intrinsic::ID ID = CI->getIntrinsicID();
   {
     TaggingBuilder B(CI);
     SoftFloat SF(B);
     SF.Rounding = Rounding;
-    switch (CI->getIntrinsicID()) {
-    case Intrinsic::experimental_constrained_fadd:
-    case Intrinsic::experimental_constrained_fsub:
-    case Intrinsic::experimental_constrained_fmul:
-      // with a fast path below
-      break;
-    case Intrinsic::experimental_constrained_fma:
-    case Intrinsic::experimental_constrained_fmuladd:
-      // with a fast path below
-      break;
+    switch (ID) {
     case Intrinsic::experimental_constrained_sitofp:
     case Intrinsic::experimental_constrained_uitofp:
       if (Float || Ty->isHalfTy())
-        R = SF.roundedFromInt(Arg(0), CI->getIntrinsicID() ==
-                                          Intrinsic::experimental_constrained_sitofp,
-                              Ty);
+        R = SF.roundedFromInt(
+            Arg(0), ID == Intrinsic::experimental_constrained_sitofp, Ty);
       break;
     case Intrinsic::experimental_constrained_fptrunc:
       if (Ty->isHalfTy() && Arg(0)->getType()->isFloatTy())
@@ -5081,71 +4940,66 @@ static Value *lowerRounded(ConstrainedFPIntrinsic *CI, Value *Rounding,
       break;
     }
   }
-  Intrinsic::ID ID = CI->getIntrinsicID();
-  bool AddOrMul = Float && (ID == Intrinsic::experimental_constrained_fadd ||
-                            ID == Intrinsic::experimental_constrained_fsub ||
-                            ID == Intrinsic::experimental_constrained_fmul);
-  bool Fma = Float && (ID == Intrinsic::experimental_constrained_fma ||
-                       ID == Intrinsic::experimental_constrained_fmuladd);
-  bool DivOrSqrt = Float && (ID == Intrinsic::experimental_constrained_fdiv ||
-                             ID == Intrinsic::experimental_constrained_sqrt);
-  if (!R && !DivOrSqrt && !AddOrMul && !Fma)
+  // (the float operations with a fast path: the hardware's result corrected
+  // with its exact error, or the correctly rounded division or root)
+  bool WithFastPath = false;
+  if (Float)
+    switch (ID) {
+    case Intrinsic::experimental_constrained_fadd:
+    case Intrinsic::experimental_constrained_fsub:
+    case Intrinsic::experimental_constrained_fmul:
+    case Intrinsic::experimental_constrained_fma:
+    case Intrinsic::experimental_constrained_fmuladd:
+    case Intrinsic::experimental_constrained_fdiv:
+    case Intrinsic::experimental_constrained_sqrt:
+      WithFastPath = true;
+      break;
+    default:
+      break;
+    }
+  if (!R && !WithFastPath)
     return nullptr;
-  if (Fma) {
-    // Placeholder replaced below by the hardware fma corrected with the sign
-    // of its exact error, or the result of integer arithmetic.
-    Value *X = Arg(0), *Y = Arg(1), *Z = Arg(2);
-    IRBuilder<> B(CI);
-    Instruction *Stub = cast<Instruction>(B.CreateFreeze(X));
-    replaceWithSlowPath<TaggingBuilder>(
-        *Stub,
-        [&](SoftFloat &SF, IRBuilderBase &) {
-          SF.Rounding = Rounding;
-          return SF.fastFma(X, Y, Z);
-        },
-        [&](SoftFloat &SF, IRBuilderBase &) {
-          SF.Rounding = Rounding;
-          return SF.roundedFma(X, Y, Z);
-        });
-    R = &*CI->getParent()->begin();
-  }
-  if (AddOrMul) {
-    // Placeholder replaced below by the hardware result corrected with its
-    // exact error, or the result of integer arithmetic.
-    Value *X = Arg(0), *Y = Arg(1);
-    bool Sub = ID == Intrinsic::experimental_constrained_fsub;
-    bool Mul = ID == Intrinsic::experimental_constrained_fmul;
-    IRBuilder<> B(CI);
-    Instruction *Stub = cast<Instruction>(B.CreateFreeze(X));
-    replaceWithSlowPath<TaggingBuilder>(
-        *Stub,
-        [&](SoftFloat &SF, IRBuilderBase &) {
-          SF.Rounding = Rounding;
-          return Mul ? SF.fastMul(X, Y) : SF.fastAdd(X, Y, Sub);
-        },
-        [&](SoftFloat &SF, IRBuilderBase &) {
-          SF.Rounding = Rounding;
-          return Mul ? SF.roundedMul(X, Y) : SF.roundedAdd(X, Y, Sub);
-        });
-    R = &*CI->getParent()->begin();
-  }
-  if (DivOrSqrt) {
-    // Placeholder replaced below by the correctly rounded division or root.
+  if (WithFastPath) {
+    // Placeholder replaced below by the fast path's result, or the result of
+    // integer arithmetic.
     Value *X = Arg(0);
-    Value *Y = CI->getIntrinsicID() == Intrinsic::experimental_constrained_fdiv
-                   ? Arg(1)
-                   : nullptr;
     IRBuilder<> B(CI);
     Instruction *Stub = cast<Instruction>(B.CreateFreeze(X));
     replaceWithSlowPath<TaggingBuilder>(
         *Stub,
         [&](SoftFloat &SF, IRBuilderBase &) {
           SF.Rounding = Rounding;
-          return Y ? SF.fastDiv(X, Y) : SF.fastSqrt(X);
+          switch (ID) {
+          case Intrinsic::experimental_constrained_fadd:
+            return SF.fastAdd(X, Arg(1), false);
+          case Intrinsic::experimental_constrained_fsub:
+            return SF.fastAdd(X, Arg(1), true);
+          case Intrinsic::experimental_constrained_fmul:
+            return SF.fastMul(X, Arg(1));
+          case Intrinsic::experimental_constrained_fdiv:
+            return SF.fastDiv(X, Arg(1));
+          case Intrinsic::experimental_constrained_sqrt:
+            return SF.fastSqrt(X);
+          default:
+            return SF.fastFma(X, Arg(1), Arg(2));
+          }
         },
         [&](SoftFloat &SF, IRBuilderBase &) {
           SF.Rounding = Rounding;
-          return Y ? SF.div(X, Y) : SF.sqrt(X);
+          switch (ID) {
+          case Intrinsic::experimental_constrained_fadd:
+            return SF.roundedAdd(X, Arg(1), false);
+          case Intrinsic::experimental_constrained_fsub:
+            return SF.roundedAdd(X, Arg(1), true);
+          case Intrinsic::experimental_constrained_fmul:
+            return SF.roundedMul(X, Arg(1));
+          case Intrinsic::experimental_constrained_fdiv:
+            return SF.div(X, Arg(1));
+          case Intrinsic::experimental_constrained_sqrt:
+            return SF.sqrt(X);
+          default:
+            return SF.roundedFma(X, Arg(1), Arg(2));
+          }
         });
     // The phi that replaced the stub is the first instruction of the block
     // that now holds CI.
@@ -5426,9 +5280,7 @@ bool AGXLowerFPEnv::runOnFunction(Function &F) {
     else
       Rounding = B.CreateAnd(ResHalf ? B.CreateLShr(Env, ModeHalfShift) : Env, 3);
     if (Value *R = lowerRoundf(*CI, Rounding, B)) {
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+      AGX::replaceAndErase(CI, R);
       continue;
     }
     bool HasFPOperand = OpTy->isFloatingPointTy();
@@ -5489,9 +5341,7 @@ bool AGXLowerFPEnv::runOnFunction(Function &F) {
         R = B.CreateSelect(Flush, SF.flushDenormal(R), R);
       }
     }
-    R->takeName(CI);
-    CI->replaceAllUsesWith(R);
-    CI->eraseFromParent();
+    AGX::replaceAndErase(CI, R);
   }
   for (auto &[CI, Fr] : ModeAt) {
     Fr->replaceAllUsesWith(Fr->getOperand(0));

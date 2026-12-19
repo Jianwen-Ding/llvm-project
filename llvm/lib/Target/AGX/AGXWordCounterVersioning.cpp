@@ -32,6 +32,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
+#include "AGXIRUtils.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/Analysis/AssumptionCache.h"
@@ -41,19 +42,18 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
-#include "llvm/IR/IntrinsicsAGX.h"
+
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
-#include "llvm/Transforms/Utils/BasicBlockUtils.h"
-#include "llvm/Transforms/Utils/Cloning.h"
+
 #include "llvm/Transforms/Utils/LCSSA.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 #include "llvm/Transforms/Utils/LoopUtils.h"
 #include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
-#include "llvm/Transforms/Utils/ValueMapper.h"
+
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
@@ -122,22 +122,11 @@ FunctionPass *llvm::createAGXWordCounterVersioningPass() {
 /// Whether I is a device load or store of whole words at least word
 /// aligned whose pointer operand is P.
 static bool isWordAccess(Instruction *I, Value *P, const DataLayout &DL) {
-  Type *Ty;
-  Align A;
-  if (auto *LI = dyn_cast<LoadInst>(I)) {
-    if (LI->getPointerOperand() != P || LI->isVolatile() || LI->isAtomic())
-      return false;
-    Ty = LI->getType();
-    A = LI->getAlign();
-  } else if (auto *SI = dyn_cast<StoreInst>(I)) {
-    if (SI->getPointerOperand() != P || SI->isVolatile() || SI->isAtomic())
-      return false;
-    Ty = SI->getValueOperand()->getType();
-    A = SI->getAlign();
-  } else {
+  if (!isa<LoadInst, StoreInst>(I) || getLoadStorePointerOperand(I) != P ||
+      I->isVolatile() || I->isAtomic())
     return false;
-  }
-  return A.value() >= 4 && DL.getTypeStoreSize(Ty).getFixedValue() % 4 == 0;
+  return getLoadStoreAlignment(I) >= Align(4) &&
+         DL.getTypeStoreSize(getLoadStoreType(I)).getFixedValue() % 4 == 0;
 }
 
 /// The accesses that Add (base + offset) addresses, through an inttoptr to
@@ -177,35 +166,6 @@ static bool collectAccesses(Instruction *Add, PHINode *P, Value *Base,
   return true;
 }
 
-/// Versions L on Unsafe: L runs where it is false, a copy as L was where it
-/// is true (L in simplify form, one exit block, LCSSA form).
-static void versionOn(Loop *L, Value *Unsafe, LoopInfo &LI,
-                      DominatorTree &DT) {
-  BasicBlock *CheckBB = L->getLoopPreheader();
-  BasicBlock *PH = SplitBlock(CheckBB, CheckBB->getTerminator(), &DT, &LI,
-                              nullptr, L->getHeader()->getName() + ".words.ph");
-  ValueToValueMapTy VMap;
-  SmallVector<BasicBlock *, 8> Blocks;
-  Loop *Orig = cloneLoopWithPreheader(PH, CheckBB, L, VMap, ".words.orig",
-                                      &LI, &DT, Blocks);
-  remapInstructionsInBlocks(Blocks, VMap);
-  Instruction *Term = CheckBB->getTerminator();
-  IRBuilder<>(Term).CreateCondBr(Unsafe, Orig->getLoopPreheader(),
-                                 L->getLoopPreheader());
-  Term->eraseFromParent();
-  BasicBlock *Exit = L->getExitBlock();
-  DT.changeImmediateDominator(Exit, CheckBB);
-  BasicBlock *Exiting = L->getExitingBlock();
-  auto *OrigExiting = cast<BasicBlock>(VMap[Exiting]);
-  for (PHINode &PN : Exit->phis()) {
-    Value *V = PN.getIncomingValueForBlock(Exiting);
-    Value *Mapped = VMap.lookup(V);
-    PN.addIncoming(Mapped ? Mapped : V, OrigExiting);
-  }
-  formDedicatedExitBlocks(Orig, &DT, &LI, nullptr, true);
-  formDedicatedExitBlocks(L, &DT, &LI, nullptr, true);
-}
-
 bool AGXWordCounterVersioning::runOnFunction(Function &F) {
   if (!EnableWordCounterVersioning || skipFunction(F) ||
       F.getCallingConv() != CallingConv::AGX_KERNEL)
@@ -215,14 +175,10 @@ bool AGXWordCounterVersioning::runOnFunction(Function &F) {
   auto &SE = getAnalysis<ScalarEvolutionWrapperPass>().getSE();
   auto &AC = getAnalysis<AssumptionCacheTracker>().getAssumptionCache(F);
   const DataLayout &DL = F.getDataLayout();
-  SmallVector<Loop *, 8> Loops;
-  for (Loop *L : LI.getLoopsInPreorder())
-    if (L->isInnermost())
-      Loops.push_back(L);
   bool Changed = false;
   Type *I64 = Type::getInt64Ty(F.getContext());
   Type *I32 = Type::getInt32Ty(F.getContext());
-  for (Loop *L : Loops) {
+  for (Loop *L : AGX::innermostLoops(LI)) {
     BasicBlock *Latch = L->getLoopLatch();
     BasicBlock *PHB = L->getLoopPreheader();
     LLVM_DEBUG(dbgs() << "wcv: loop " << L->getHeader()->getName() << "\n");
@@ -344,10 +300,7 @@ bool AGXWordCounterVersioning::runOnFunction(Function &F) {
       }
     }
     bool Convergent = any_of(L->blocks(), [](BasicBlock *BB) {
-      return any_of(*BB, [](Instruction &I) {
-        auto *CB = dyn_cast<CallBase>(&I);
-        return CB && CB->isConvergent();
-      });
+      return any_of(*BB, AGX::isConvergentCall);
     });
     if (!L->isLoopSimplifyForm()) {
       Changed |= simplifyLoop(L, &DT, &LI, &SE, &AC, nullptr, false);
@@ -392,13 +345,10 @@ bool AGXWordCounterVersioning::runOnFunction(Function &F) {
       Safe = B.CreateAnd(Safe, B.CreateICmpULT(B.CreateMul(Span, A4),
                                                B.CreateShl(S64, 31)));
     }
-    if (Convergent) {
-      // (the whole SIMD-group takes one copy)
-      Value *Ballot = B.CreateIntrinsic(Intrinsic::agx_simd_ballot, {}, {Safe});
-      Safe = B.CreateICmpEQ(
-          Ballot, B.CreateIntrinsic(Intrinsic::agx_simd_ballot, {}, {B.getTrue()}));
-    }
-    versionOn(L, B.CreateNot(Safe), LI, DT);
+    // (the whole SIMD-group takes one copy)
+    if (Convergent)
+      Safe = AGX::createSimdGroupAll(B, Safe);
+    AGX::versionLoopOn(L, B.CreateNot(Safe), ".words", LI, DT);
     // the copy for counters that fit: one 32-bit counter of words from 0,
     // each access at its counter's start (plus its base and constant) and
     // that many words

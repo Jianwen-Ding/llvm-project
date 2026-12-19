@@ -24,13 +24,6 @@ public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
 };
 
-class AIRLowerFNegLegacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  AIRLowerFNegLegacy() : ModulePass(ID) {}
-  static char ID;
-};
-
 } // namespace llvm
 
 #endif // LLVM_LIB_TARGET_AIR_AIRLOWERFNEG_H

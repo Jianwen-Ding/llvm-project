@@ -17,7 +17,6 @@
 #define LLVM_LIB_TARGET_AIR_AIRNORMALIZEALLOCAS_H
 
 #include "llvm/IR/PassManager.h"
-#include "llvm/Pass.h"
 
 namespace llvm {
 
@@ -25,13 +24,6 @@ class AIRNormalizeAllocasPass
     : public RequiredPassInfoMixin<AIRNormalizeAllocasPass> {
 public:
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
-};
-
-class AIRNormalizeAllocasLegacy : public ModulePass {
-public:
-  bool runOnModule(Module &M) override;
-  AIRNormalizeAllocasLegacy() : ModulePass(ID) {}
-  static char ID;
 };
 
 } // namespace llvm

@@ -14,7 +14,28 @@
 #ifndef LLVM_LIB_TARGET_AIR_AIR_H
 #define LLVM_LIB_TARGET_AIR_AIR_H
 
+#include "llvm/IR/PassManager.h"
+#include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
+
+/// Defines the two entry points of the module pass NAME, both of which run
+/// `bool IMPL(Module &)`: NAME##Pass::run for the new pass manager, and the
+/// legacy pass (registered as ARG, described by DESCRIPTION) with its factory
+/// create##NAME##LegacyPass(). For file scope, outside any namespace.
+#define AIR_DEFINE_MODULE_PASS(NAME, IMPL, ARG, DESCRIPTION)                   \
+  PreservedAnalyses NAME##Pass::run(Module &M, ModuleAnalysisManager &) {      \
+    return IMPL(M) ? PreservedAnalyses::none() : PreservedAnalyses::all();     \
+  }                                                                            \
+  namespace {                                                                  \
+  struct NAME##Legacy : ModulePass {                                           \
+    static char ID;                                                            \
+    NAME##Legacy() : ModulePass(ID) {}                                         \
+    bool runOnModule(Module &M) override { return IMPL(M); }                   \
+  };                                                                           \
+  } /* namespace */                                                            \
+  char NAME##Legacy::ID = 0;                                                   \
+  INITIALIZE_PASS(NAME##Legacy, ARG, DESCRIPTION, false, false)                \
+  ModulePass *llvm::create##NAME##LegacyPass() { return new NAME##Legacy(); }
 
 namespace llvm {
 /// -air-buffer-per-argument: Metal's kernel ABI (a buffer per pointer, a
@@ -22,9 +43,6 @@ namespace llvm {
 /// host) instead of the Triton host's packed one.
 extern cl::opt<bool> AIRBufferPerArgument;
 
-class ModulePass;
-class FunctionPass;
-class PassRegistry;
 namespace legacy {
 class PassManagerBase;
 } // namespace legacy
@@ -140,8 +158,6 @@ void initializeAIRAsyncEventToAllocaLegacyPass(PassRegistry &);
 /// Pass to convert the `@__tg_async_events` threadgroup global to a stack
 /// alloca and insert no-op bitcasts before async-copy / wait-event calls.
 ModulePass *createAIRAsyncEventToAllocaLegacyPass();
-
-
 
 /// Initializer for the AIR normalize-allocas pass.
 void initializeAIRNormalizeAllocasLegacyPass(PassRegistry &);

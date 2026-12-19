@@ -49,34 +49,12 @@ def AIRFunctions : GenericTable {
 class AIRFloatFunction<string llvm, string air>
     : AIRFunction<llvm, air, 0, 1>;
 
-// Floating point, with relaxed variants.
-def : AIRFloatFunction<"llvm.fabs", "fabs">;
-def : AIRFloatFunction<"llvm.floor", "floor">;
-def : AIRFloatFunction<"llvm.ceil", "ceil">;
-def : AIRFloatFunction<"llvm.trunc", "trunc">;
-def : AIRFloatFunction<"llvm.rint", "rint">;
-def : AIRFloatFunction<"llvm.round", "round">;
-def : AIRFloatFunction<"llvm.sqrt", "sqrt">;
-def : AIRFloatFunction<"llvm.exp", "exp">;
-def : AIRFloatFunction<"llvm.exp2", "exp2">;
-def : AIRFloatFunction<"llvm.exp10", "exp10">;
-def : AIRFloatFunction<"llvm.log", "log">;
-def : AIRFloatFunction<"llvm.log2", "log2">;
-def : AIRFloatFunction<"llvm.log10", "log10">;
-def : AIRFloatFunction<"llvm.sin", "sin">;
-def : AIRFloatFunction<"llvm.cos", "cos">;
-def : AIRFloatFunction<"llvm.tan", "tan">;
-def : AIRFloatFunction<"llvm.asin", "asin">;
-def : AIRFloatFunction<"llvm.acos", "acos">;
-def : AIRFloatFunction<"llvm.atan", "atan">;
-def : AIRFloatFunction<"llvm.atan2", "atan2">;
-def : AIRFloatFunction<"llvm.sinh", "sinh">;
-def : AIRFloatFunction<"llvm.cosh", "cosh">;
-def : AIRFloatFunction<"llvm.tanh", "tanh">;
-def : AIRFloatFunction<"llvm.asinh", "asinh">;
-def : AIRFloatFunction<"llvm.acosh", "acosh">;
-def : AIRFloatFunction<"llvm.atanh", "atanh">;
-def : AIRFloatFunction<"llvm.pow", "pow">;
+// Floating point, with relaxed variants; first those AIR names as LLVM does.
+foreach Name = ["fabs", "floor", "ceil", "trunc", "rint", "round", "sqrt",
+                "exp", "exp2", "exp10", "log", "log2", "log10", "sin", "cos",
+                "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
+                "asinh", "acosh", "atanh", "pow"] in
+  def : AIRFloatFunction<"llvm." # Name, Name>;
 def : AIRFloatFunction<"llvm.minnum", "fmin">;
 def : AIRFloatFunction<"llvm.maxnum", "fmax">;
 // AIRNaNMinMax has already given these the NaN behaviour of LLVM; what is

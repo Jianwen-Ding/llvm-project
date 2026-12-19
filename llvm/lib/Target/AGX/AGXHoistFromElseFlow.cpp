@@ -73,11 +73,12 @@ FunctionPass *llvm::createAGXHoistFromElseFlowPass() {
   return new AGXHoistFromElseFlow();
 }
 
-static bool endsInOpcode(const MachineBasicBlock &MBB, unsigned Opcode) {
-  for (const MachineInstr &MI : MBB.terminators())
-    if (MI.getOpcode() == Opcode)
-      return true;
-  return false;
+/// Whether one of MBB's terminators has one of Opcodes.
+static bool endsInOpcode(const MachineBasicBlock &MBB,
+                         std::initializer_list<unsigned> Opcodes) {
+  return any_of(MBB.terminators(), [&](const MachineInstr &MI) {
+    return is_contained(Opcodes, MI.getOpcode());
+  });
 }
 
 bool AGXHoistFromElseFlow::runOnMachineFunction(MachineFunction &MF) {
@@ -89,7 +90,7 @@ bool AGXHoistFromElseFlow::runOnMachineFunction(MachineFunction &MF) {
   bool Changed = false;
 
   for (MachineBasicBlock &MBB : MF) {
-    if (!endsInOpcode(MBB, AGX::AGX_ELSE))
+    if (!endsInOpcode(MBB, {AGX::AGX_ELSE}))
       continue;
     MachineDomTreeNode *Node = MDT.getNode(&MBB);
     if (!Node || !Node->getIDom())
@@ -97,10 +98,8 @@ bool AGXHoistFromElseFlow::runOnMachineFunction(MachineFunction &MF) {
     MachineBasicBlock *If = Node->getIDom()->getBlock();
     // AGX_IF, or an if whose condition AGXFoldOperands made the comparison
     // itself (whose flow blocks AGXLowerControlFlow otherwise runs twice).
-    if (!endsInOpcode(*If, AGX::AGX_IF) &&
-        !endsInOpcode(*If, AGX::AGX_IF_ICMP) &&
-        !endsInOpcode(*If, AGX::AGX_IF_FCMP) &&
-        !endsInOpcode(*If, AGX::AGX_IF_ICMP16))
+    if (!endsInOpcode(*If, {AGX::AGX_IF, AGX::AGX_IF_ICMP, AGX::AGX_IF_FCMP,
+                            AGX::AGX_IF_ICMP16}))
       continue;
 
     for (MachineInstr &MI : llvm::make_early_inc_range(

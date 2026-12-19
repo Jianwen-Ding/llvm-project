@@ -40,6 +40,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
+#include "AGXIRUtils.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -313,9 +314,8 @@ static bool isDoubleArith(const Instruction &I) {
 static bool rerollLoop(Loop *L) {
   BasicBlock *BB = L->getHeader();
   // (no preheader needed: the inner loop starts from the block itself)
-  if (L->getLoopLatch() != BB || L->getNumBlocks() != 1)
-    return false;
-  if (!isa<CondBrInst>(BB->getTerminator()))
+  if (L->getLoopLatch() != BB || L->getNumBlocks() != 1 ||
+      !isa<CondBrInst>(BB->getTerminator()))
     return false;
   for (Instruction &I : *BB) {
     if (auto *CI = dyn_cast<CallInst>(&I)) {
@@ -392,11 +392,7 @@ static bool rerollLoop(Loop *L) {
       if (UI->getParent() != BB)
         return false;
       if (ChainOps.count(UI)) {
-        bool Ok = false;
-        for (Chain &C : Chains)
-          if (C.Ops[K] == UI)
-            Ok = true;
-        if (!Ok)
+        if (none_of(Chains, [&](const Chain &C) { return C.Ops[K] == UI; }))
           return false;
         continue;
       }
@@ -419,10 +415,9 @@ static bool rerollLoop(Loop *L) {
         return false;
       if (ChainOps.count(OI)) {
         // only a phi's latch value: the chain's last op
-        bool Last = false;
-        for (Chain &C : Chains)
-          Last |= (&I == C.Phi && OI == C.Ops.back());
-        if (!Last)
+        if (none_of(Chains, [&](const Chain &C) {
+              return &I == C.Phi && OI == C.Ops.back();
+            }))
           return false;
       }
     }
@@ -522,12 +517,8 @@ bool AGXRerollDoubleLoops::runOnFunction(Function &F) {
   if (!RerollDoubleLoops || skipFunction(F))
     return false;
   LoopInfo &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
-  SmallVector<Loop *, 8> Loops;
-  for (Loop *L : LI.getLoopsInPreorder())
-    if (L->isInnermost())
-      Loops.push_back(L);
   bool Changed = false;
-  for (Loop *L : Loops)
+  for (Loop *L : AGX::innermostLoops(LI))
     Changed |= rerollLoop(L);
   return Changed;
 }

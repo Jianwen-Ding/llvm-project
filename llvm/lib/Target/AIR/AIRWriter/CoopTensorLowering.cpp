@@ -45,11 +45,9 @@ Type *requiredTensorArgPointee(StringRef Name, unsigned ArgNo,
   }
   if (Name.starts_with("air.get_descriptor_size_tensor"))
     return I8;
-  if (Name.starts_with("__tensorops_impl_matmul2d")) {
-    if (ArgNo == 1 || ArgNo == 3 || ArgNo == 5)
-      return I8;
-    return nullptr;
-  }
+  if (Name.starts_with("__tensorops_impl_matmul2d") &&
+      (ArgNo == 1 || ArgNo == 3 || ArgNo == 5))
+    return I8;
   return nullptr;
 }
 
@@ -57,10 +55,9 @@ Type *tensorHandlePointee(StringRef CalleeName, unsigned ArgNo, Value *Ptr,
                           LLVMContext &Ctx) {
 
   if (CalleeName.starts_with("__tensorops_impl_matmul2d")) {
-    if (ArgNo == 0) {
+    if (ArgNo == 0)
       if (auto *AI = dyn_cast<AllocaInst>(Ptr->stripPointerCasts()))
         return AI->getAllocatedType();
-    }
     return Type::getInt8Ty(Ctx);
   }
   return requiredTensorArgPointee(CalleeName, ArgNo, Ctx);
@@ -68,12 +65,10 @@ Type *tensorHandlePointee(StringRef CalleeName, unsigned ArgNo, Value *Ptr,
 
 void fixTensorRuntimeArgTypes(Module &M, PointeeTypeMap &PTM) {
   auto &Ctx = M.getContext();
-  auto Calls = collectInsts<CallInst>(M, [](CallInst *) { return true; });
+  auto Calls = collectInsts<CallInst>(
+      M, [](CallInst *CI) { return CI->getCalledFunction() != nullptr; });
   for (auto *CI : Calls) {
-    Function *Callee = CI->getCalledFunction();
-    if (!Callee)
-      continue;
-    StringRef Name = Callee->getName();
+    StringRef Name = CI->getCalledFunction()->getName();
     for (unsigned J = 0; J < CI->arg_size(); ++J) {
       Type *Want = requiredTensorArgPointee(Name, J, Ctx);
       if (!Want)
@@ -81,11 +76,9 @@ void fixTensorRuntimeArgTypes(Module &M, PointeeTypeMap &PTM) {
       Value *Arg = CI->getArgOperand(J);
       if (!Arg->getType()->isPointerTy() || isa<BitCastInst>(Arg))
         continue;
-      Type *Pointee = nullptr;
-      if (auto *AI = dyn_cast<AllocaInst>(Arg->stripPointerCasts()))
-        Pointee = AI->getAllocatedType();
-      else
-        Pointee = effectivePointee(Arg, PTM);
+      auto *AI = dyn_cast<AllocaInst>(Arg->stripPointerCasts());
+      Type *Pointee =
+          AI ? AI->getAllocatedType() : effectivePointee(Arg, PTM);
       if (Pointee && Pointee != Want) {
         auto *BC = cast<BitCastInst>(CastInst::Create(
             Instruction::BitCast, Arg, Arg->getType(), "", CI->getIterator()));

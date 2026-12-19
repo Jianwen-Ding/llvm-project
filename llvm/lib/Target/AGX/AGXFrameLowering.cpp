@@ -76,6 +76,32 @@ static bool isMeasured(ArrayRef<uint64_t> V) {
   return V.size() == MaxCallDepth + 2 && V[1] == 0;
 }
 
+// The stack measured call frames may fill.
+static uint64_t measuredStackLimit() {
+  return MeasuredStackBytes ? MeasuredStackBytes.getValue()
+                            : AddressableStackBytes;
+}
+
+static bool isKernel(const MachineFunction &MF) {
+  return MF.getFunction().getCallingConv() == CallingConv::AGX_KERNEL;
+}
+
+static bool hasCall(const MachineFunction &MF) {
+  for (const MachineBasicBlock &MBB : MF)
+    for (const MachineInstr &MI : MBB)
+      if (MI.getOpcode() == AGX::AGX_CALL)
+        return true;
+  return false;
+}
+
+// The register a function with calls keeps its link in.
+static MCRegister getLinkSaveReg(const MachineFunction &MF) {
+  unsigned Depth = AGXFrameLowering::getCallDepth(MF);
+  if (Depth == 0 || Depth > MaxCallDepth)
+    report_fatal_error("unsupported AGX nested call depth");
+  return AGX::GPR32RegClass.getRegister(29 + Depth);
+}
+
 uint64_t AGXFrameLowering::getCalleeFrameOffset(const MachineFunction &MF) {
   unsigned Depth = getCallDepth(MF);
   if (!Depth)
@@ -94,40 +120,34 @@ uint64_t AGXFrameLowering::getCalleeFrameOffset(const MachineFunction &MF) {
 
 unsigned AGXFrameLowering::getStackAdjustUnits(const MachineFunction &MF) {
   uint64_t Bytes = MF.getFrameInfo().getStackSize();
-  if (agxExperimentalLeafCallsEnabled() &&
-      MF.getFunction().getCallingConv() == CallingConv::AGX_KERNEL) {
-    bool HasCall = false;
-    for (const MachineBasicBlock &MBB : MF)
-      for (const MachineInstr &MI : MBB)
-        HasCall |= MI.getOpcode() == AGX::AGX_CALL;
-    if (HasCall) {
-      unsigned MaxDepth = 1;
-      auto Attr = MF.getFunction().getFnAttribute("agx-max-call-depth");
-      if (Attr.isStringAttribute() &&
-          Attr.getValueAsString().getAsInteger(10, MaxDepth))
-        report_fatal_error("invalid AGX maximum call depth");
+  if (agxExperimentalLeafCallsEnabled() && isKernel(MF) && hasCall(MF)) {
+    unsigned MaxDepth = 1;
+    auto Attr = MF.getFunction().getFnAttribute("agx-max-call-depth");
+    if (Attr.isStringAttribute() &&
+        Attr.getValueAsString().getAsInteger(10, MaxDepth))
+      report_fatal_error("invalid AGX maximum call depth");
+    Module &M = *const_cast<Module *>(MF.getFunction().getParent());
+    unsigned Kernels = count_if(M, [](const Function &F) {
+      return !F.isDeclaration() &&
+             F.getCallingConv() == CallingConv::AGX_KERNEL;
+    });
+    if (MeasuredCallFrames && Kernels == 1) {
+      // Measured: the kernel's frame, then each depth's largest, which the
+      // functions record as they are compiled; all addressable bytes
+      // reserved, as their sizes are not known yet.
+      uint64_t KernelRegion = alignTo(Bytes, 16);
+      if (KernelRegion >= AddressableStackBytes)
+        report_fatal_error("AGX stack frame too large");
+      SmallVector<uint64_t, 9> V = readCallFrames(M);
+      if (!isMeasured(V)) {
+        V.assign(MaxCallDepth + 2, 0);
+        V[0] = KernelRegion;
+        writeCallFrames(M, V);
+      }
+      Bytes = measuredStackLimit();
+    } else {
       uint64_t Region = CallFrameRegionBytes, Depth = CallFrameRegionBytes;
-      Module &M = *const_cast<Module *>(MF.getFunction().getParent());
-      unsigned Kernels = count_if(M, [](const Function &F) {
-        return !F.isDeclaration() &&
-               F.getCallingConv() == CallingConv::AGX_KERNEL;
-      });
-      if (MeasuredCallFrames && Kernels == 1) {
-        // Measured: the kernel's frame, then each depth's largest, which the
-        // functions record as they are compiled; all addressable bytes
-        // reserved, as their sizes are not known yet.
-        uint64_t KernelRegion = alignTo(Bytes, 16);
-        if (KernelRegion >= AddressableStackBytes)
-          report_fatal_error("AGX stack frame too large");
-        SmallVector<uint64_t, 9> V = readCallFrames(M);
-        if (!isMeasured(V)) {
-          V.assign(MaxCallDepth + 2, 0);
-          V[0] = KernelRegion;
-          writeCallFrames(M, V);
-        }
-        Bytes = MeasuredStackBytes ? MeasuredStackBytes.getValue()
-                                   : AddressableStackBytes;
-      } else if (Bytes > CallFrameRegionBytes) {
+      if (Bytes > CallFrameRegionBytes) {
         // A larger kernel region, which the functions it calls must know:
         // only with one kernel in the module (they are compiled after it).
         if (Kernels != 1)
@@ -137,8 +157,8 @@ unsigned AGXFrameLowering::getStackAdjustUnits(const MachineFunction &MF) {
               " bytes) in a module of several kernels");
         Region = alignTo(Bytes, 16);
         if (Region + MaxDepth * Depth > AddressableStackBytes)
-          Depth = alignDown((AddressableStackBytes - std::min(Region,
-                                                              AddressableStackBytes)) /
+          Depth = alignDown((AddressableStackBytes -
+                             std::min(Region, AddressableStackBytes)) /
                                 std::max(MaxDepth, 1u),
                             16);
         if (Depth < 16)
@@ -146,10 +166,8 @@ unsigned AGXFrameLowering::getStackAdjustUnits(const MachineFunction &MF) {
                              "calls (" + MF.getName() + ": " + Twine(Bytes) +
                              " bytes)");
         writeCallFrames(M, {Region, Depth});
-        Bytes = Region + MaxDepth * Depth;
-      } else {
-        Bytes = Region + MaxDepth * Depth;
       }
+      Bytes = Region + MaxDepth * Depth;
     }
   }
   if (!Bytes)
@@ -161,82 +179,58 @@ unsigned AGXFrameLowering::getStackAdjustUnits(const MachineFunction &MF) {
 
 void AGXFrameLowering::emitPrologue(MachineFunction &MF,
                                     MachineBasicBlock &MBB) const {
-  unsigned Units = getStackAdjustUnits(MF);
-  if (agxExperimentalLeafCallsEnabled() &&
-      MF.getFunction().getCallingConv() != CallingConv::AGX_KERNEL) {
-    Module &M = *const_cast<Module *>(MF.getFunction().getParent());
-    uint64_t Frame = MF.getFrameInfo().getStackSize();
-    unsigned CallDepth = getCallDepth(MF);
-    SmallVector<uint64_t, 9> V = readCallFrames(M);
-    if (isMeasured(V) && CallDepth) {
-      // This depth's largest frame; deeper functions, compiled after every
-      // shallower one, are placed after it.
-      if (CallDepth > MaxCallDepth)
-        report_fatal_error("unsupported AGX nested call depth");
-      for (unsigned D = CallDepth + 1; D <= MaxCallDepth; ++D)
-        if (V[D + 1])
-          report_fatal_error("AGX called functions out of depth order (" +
-                             MF.getName() + ")");
-      V[CallDepth + 1] = std::max(V[CallDepth + 1], alignTo(Frame, 16));
-      writeCallFrames(M, V);
-      if (getCalleeFrameOffset(MF) + Frame >
-          (MeasuredStackBytes ? MeasuredStackBytes.getValue()
-                              : AddressableStackBytes))
-        report_fatal_error("experimental AGX call frames exceed " +
-                           Twine(MeasuredStackBytes
-                                     ? MeasuredStackBytes.getValue()
-                                     : uint64_t(AddressableStackBytes)) +
-                           " bytes (" +
-                           MF.getName() + ")");
-    } else {
-      uint64_t DepthBytes = V.size() == 2 ? V[1] : CallFrameRegionBytes;
-      if (Frame > DepthBytes)
-        report_fatal_error("experimental AGX callee frame exceeds its " +
-                           Twine(DepthBytes) + " bytes (" + MF.getName() +
-                           ": " + Twine(Frame) + " bytes)");
-    }
-    // The kernel owns stack_adjust. Save the incoming link only in functions
-    // that make another call; a leaf can return directly through r1.
-    bool HasCall = false;
-    for (const MachineBasicBlock &Block : MF)
-      for (const MachineInstr &MI : Block)
-        HasCall |= MI.getOpcode() == AGX::AGX_CALL;
-    if (HasCall) {
-      unsigned Depth = getCallDepth(MF);
-      if (Depth == 0 || Depth > 7)
-        report_fatal_error("unsupported AGX nested call depth");
-      const AGXInstrInfo *TII = MF.getSubtarget<AGXSubtarget>().getInstrInfo();
-      BuildMI(MBB, MBB.begin(), DebugLoc(), TII->get(TargetOpcode::COPY),
-              AGX::GPR32RegClass.getRegister(29 + Depth))
-          .addReg(AGX::R1);
-    }
+  const AGXInstrInfo *TII = MF.getSubtarget<AGXSubtarget>().getInstrInfo();
+  if (!agxExperimentalLeafCallsEnabled() || isKernel(MF)) {
+    unsigned Units = getStackAdjustUnits(MF);
+    if (!Units)
+      return;
+    if (Units > 0x7fff)
+      report_fatal_error("AGX stack frame too large");
+    BuildMI(MBB, MBB.begin(), DebugLoc(), TII->get(AGX::STACK_ADJUST))
+        .addImm(Units);
     return;
   }
-  if (!Units)
-    return;
-  if (Units > 0x7fff)
-    report_fatal_error("AGX stack frame too large");
-  const AGXInstrInfo *TII = MF.getSubtarget<AGXSubtarget>().getInstrInfo();
-  BuildMI(MBB, MBB.begin(), DebugLoc(), TII->get(AGX::STACK_ADJUST))
-      .addImm(Units);
+
+  Module &M = *const_cast<Module *>(MF.getFunction().getParent());
+  uint64_t Frame = MF.getFrameInfo().getStackSize();
+  unsigned CallDepth = getCallDepth(MF);
+  SmallVector<uint64_t, 9> V = readCallFrames(M);
+  if (isMeasured(V) && CallDepth) {
+    // This depth's largest frame; deeper functions, compiled after every
+    // shallower one, are placed after it.
+    if (CallDepth > MaxCallDepth)
+      report_fatal_error("unsupported AGX nested call depth");
+    for (unsigned D = CallDepth + 1; D <= MaxCallDepth; ++D)
+      if (V[D + 1])
+        report_fatal_error("AGX called functions out of depth order (" +
+                           MF.getName() + ")");
+    V[CallDepth + 1] = std::max(V[CallDepth + 1], alignTo(Frame, 16));
+    writeCallFrames(M, V);
+    if (getCalleeFrameOffset(MF) + Frame > measuredStackLimit())
+      report_fatal_error("experimental AGX call frames exceed " +
+                         Twine(measuredStackLimit()) + " bytes (" +
+                         MF.getName() + ")");
+  } else {
+    uint64_t DepthBytes = V.size() == 2 ? V[1] : CallFrameRegionBytes;
+    if (Frame > DepthBytes)
+      report_fatal_error("experimental AGX callee frame exceeds its " +
+                         Twine(DepthBytes) + " bytes (" + MF.getName() +
+                         ": " + Twine(Frame) + " bytes)");
+  }
+  // The kernel owns stack_adjust. Save the incoming link only in functions
+  // that make another call; a leaf can return directly through r1.
+  if (hasCall(MF))
+    BuildMI(MBB, MBB.begin(), DebugLoc(), TII->get(TargetOpcode::COPY),
+            getLinkSaveReg(MF))
+        .addReg(AGX::R1);
 }
 
 void AGXFrameLowering::emitEpilogue(MachineFunction &MF,
                                     MachineBasicBlock &MBB) const {
-  if (!agxExperimentalLeafCallsEnabled() ||
-      MF.getFunction().getCallingConv() == CallingConv::AGX_KERNEL)
+  if (!agxExperimentalLeafCallsEnabled() || isKernel(MF) || !hasCall(MF))
     return;
-  bool HasCall = false;
-  for (const MachineBasicBlock &Block : MF)
-    for (const MachineInstr &MI : Block)
-      HasCall |= MI.getOpcode() == AGX::AGX_CALL;
-  if (!HasCall)
-    return;
-  unsigned Depth = getCallDepth(MF);
-  if (Depth == 0 || Depth > 7)
-    report_fatal_error("unsupported AGX nested call depth");
   const AGXInstrInfo *TII = MF.getSubtarget<AGXSubtarget>().getInstrInfo();
   BuildMI(MBB, MBB.getFirstTerminator(), DebugLoc(),
           TII->get(TargetOpcode::COPY), AGX::R1)
-      .addReg(AGX::GPR32RegClass.getRegister(29 + Depth));
+      .addReg(getLinkSaveReg(MF));
 }

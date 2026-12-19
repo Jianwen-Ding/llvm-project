@@ -29,6 +29,7 @@
 
 #include "AIRInlineNonKernel.h"
 #include "AIR.h"
+#include "AIRKernelParams.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SCCIterator.h"
 #include "llvm/Analysis/CallGraph.h"
@@ -37,7 +38,6 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
-#include "llvm/InitializePasses.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -72,7 +72,7 @@ Count satMul(Count A, Count B) {
 }
 
 bool isKernel(const Function &F, bool HaveKernelAttr) {
-  return HaveKernelAttr ? F.hasFnAttribute("air-kernel") : false;
+  return HaveKernelAttr && F.hasFnAttribute("air-kernel");
 }
 
 // Whether a kept function may take or return a value of type T: not a
@@ -137,13 +137,6 @@ bool mayKeep(const Function &F) {
   }
   return true;
 }
-
-unsigned instructionCount(const Function &F) {
-  unsigned N = 0;
-  for (const BasicBlock &BB : F)
-    N += BB.size();
-  return N;
-}
 } // namespace
 
 static bool inlineNonKernel(Module &M) {
@@ -155,11 +148,8 @@ static bool inlineNonKernel(Module &M) {
     for (CallGraphNode *N : *I)
       if (Function *F = N->getFunction(); F && !F->isDeclaration()) {
         if (I.hasCycle())
-          reportFatalUsageError(
-              ("AIR has no call stack: recursive function '" + F->getName() +
-               "' cannot be compiled")
-                  .str()
-                  .c_str());
+          reportFatalUsageError("AIR has no call stack: recursive function '" +
+                                F->getName() + "' cannot be compiled");
         PostOrder.push_back(F);
       }
   }
@@ -168,9 +158,7 @@ static bool inlineNonKernel(Module &M) {
   // functions nothing calls are dead (the mid-end optimizer may inline a
   // helper's only call site itself, leaving it uncalled); without marks they
   // are the kernels.
-  bool HaveKernelAttr = any_of(M, [](const Function &F) {
-    return !F.isDeclaration() && F.hasFnAttribute("air-kernel");
-  });
+  bool HaveKernelAttr = marksKernels(M);
 
   // The direct calls of each defined function, by caller.
   DenseMap<Function *, SmallVector<CallInst *, 4>> CallsOf;
@@ -212,7 +200,7 @@ static bool inlineNonKernel(Module &M) {
   DenseMap<Function *, bool> Threadgroup;
   Copies(FullCopies);
   for (Function *F : PostOrder) {
-    Count S = instructionCount(*F);
+    Count S = F->getInstructionCount();
     bool TG = usesThreadgroupVariable(*F);
     for (Instruction &I : instructions(*F))
       if (auto *CI = dyn_cast<CallInst>(&I))
@@ -272,11 +260,9 @@ static bool inlineNonKernel(Module &M) {
       InlineFunctionInfo IFI;
       InlineResult Res = InlineFunction(*CI, IFI);
       if (!Res.isSuccess())
-        reportFatalUsageError(("AIR: cannot inline '" + Callee->getName() +
-                               "' into '" + F->getName() +
-                               "': " + Res.getFailureReason())
-                                  .str()
-                                  .c_str());
+        reportFatalUsageError("AIR: cannot inline '" + Callee->getName() +
+                              "' into '" + F->getName() +
+                              "': " + Res.getFailureReason());
       Changed = true;
     }
   }
@@ -310,21 +296,5 @@ static bool inlineNonKernel(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses AIRInlineNonKernelPass::run(Module &M,
-                                                ModuleAnalysisManager &AM) {
-  return inlineNonKernel(M) ? PreservedAnalyses::none()
-                            : PreservedAnalyses::all();
-}
-
-bool AIRInlineNonKernelLegacy::runOnModule(Module &M) {
-  return inlineNonKernel(M);
-}
-
-char AIRInlineNonKernelLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRInlineNonKernelLegacy, DEBUG_TYPE,
-                "AIR Inline Non-Kernel Functions", false, false)
-
-ModulePass *llvm::createAIRInlineNonKernelLegacyPass() {
-  return new AIRInlineNonKernelLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRInlineNonKernel, inlineNonKernel, DEBUG_TYPE,
+                       "AIR Inline Non-Kernel Functions")

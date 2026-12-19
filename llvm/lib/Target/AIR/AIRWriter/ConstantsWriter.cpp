@@ -6,7 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "ValueEnumerator.h"
+#include "MetadataWriter.h"
 #include "llvm/Bitcode/LLVMBitCodes.h"
 #include "llvm/Bitstream/BitstreamWriter.h"
 #include "llvm/IR/Constants.h"
@@ -20,7 +20,7 @@ namespace metal {
 void emitConstantsBlock(
     BitstreamWriter &W, ValueEnumerator &E,
     ArrayRef<const Constant *> Constants, unsigned CodeSize,
-    const DenseMap<const Constant *, unsigned> *PoisonPtrTypeIdx = nullptr) {
+    const DenseMap<const Constant *, unsigned> *PoisonPtrTypeIdx) {
   if (Constants.empty())
     return;
   W.EnterSubblock(bitc::CONSTANTS_BLOCK_ID, CodeSize);
@@ -50,17 +50,15 @@ void emitConstantsBlock(
     // scalar INTEGER/FLOAT records below would emit one element against a
     // vector SETTYPE, which the AIR reader decodes as undef. Emit these as a
     // replicated CST_CODE_DATA so the splat survives the round-trip.
-    if ((isa<ConstantInt>(C) || isa<ConstantFP>(C)) &&
-        isa<FixedVectorType>(C->getType())) {
-      auto *VT = cast<FixedVectorType>(C->getType());
+    if (auto *VT = dyn_cast<FixedVectorType>(C->getType());
+        VT && isa<ConstantInt, ConstantFP>(C)) {
       uint64_t Bits;
       if (auto *CI = dyn_cast<ConstantInt>(C))
         Bits = CI->getValue().getZExtValue();
       else
         Bits =
             cast<ConstantFP>(C)->getValueAPF().bitcastToAPInt().getZExtValue();
-      for (unsigned I = 0; I < VT->getNumElements(); I++)
-        V.push_back(Bits);
+      V.append(VT->getNumElements(), Bits);
       W.EmitRecord(bitc::CST_CODE_DATA, V);
     } else if (isa<PoisonValue>(C)) {
       W.EmitRecord(bitc::CST_CODE_POISON, V);
@@ -100,16 +98,14 @@ void emitConstantsBlock(
       for (unsigned I = 0; I < CDA->getNumElements(); I++)
         V.push_back(E.moduleConstIdx(CDA->getElementAsConstant(I)));
       W.EmitRecord(bitc::CST_CODE_AGGREGATE, V);
-    } else if (isa<ConstantArray>(C) || isa<ConstantStruct>(C) ||
-               isa<ConstantVector>(C)) {
+    } else if (isa<ConstantArray, ConstantStruct, ConstantVector>(C)) {
       // Aggregate: list element value IDs (elements already in table)
-      for (unsigned I = 0; I < C->getNumOperands(); I++)
-        V.push_back(E.moduleConstIdx(cast<Constant>(C->getOperand(I))));
+      for (const Use &Op : C->operands())
+        V.push_back(E.moduleConstIdx(cast<Constant>(Op)));
       W.EmitRecord(bitc::CST_CODE_AGGREGATE, V);
-    } else if (C->isNullValue()) {
-      // NULL for aggregate zero, pointer null, vector zero
-      W.EmitRecord(bitc::CST_CODE_NULL, V);
     } else {
+      // NULL for aggregate zero, pointer null, vector zero (and for any
+      // constant with no record of its own)
       W.EmitRecord(bitc::CST_CODE_NULL, V);
     }
   }

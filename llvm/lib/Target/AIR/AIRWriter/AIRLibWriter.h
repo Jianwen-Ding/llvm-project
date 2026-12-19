@@ -36,8 +36,6 @@ inline constexpr uint16_t DefaultAIRLangMinor = 2;
 struct AIRLibOptions {
   AIRPlatform Platform = AIRPlatform::macOS;
   uint16_t OSMajor = DefaultAIRLibOSMajor;
-  uint16_t OSMinor = 0;
-  uint16_t OSPatch = 0;
   uint16_t AIRMajor = DefaultAIRLangMajor;
   uint16_t AIRMinor = DefaultAIRLangMinor;
 };
@@ -57,8 +55,8 @@ struct AIRLibOptions {
 // → custom bitcode (typed POINTER records, not LLVM's BitcodeWriter)
 // → bitcode wrapper (0x0B17C0DE magic)
 // → metallib container (MTLB header + 4 sections)
-bool writeAIRLib(llvm::Module &M, PointeeTypeMap &PTM,
-                   llvm::raw_ostream &OS, const AIRLibOptions &Opts = {});
+void writeAIRLib(llvm::Module &M, PointeeTypeMap &PTM, llvm::raw_ostream &OS,
+                 const AIRLibOptions &Opts = {});
 
 /// Serialize the whole module as a single wrapped AIR bitcode object (the
 /// `.air` file a Metal front end produces and Apple's `metallib` tool links),
@@ -66,9 +64,14 @@ bool writeAIRLib(llvm::Module &M, PointeeTypeMap &PTM,
 std::vector<uint8_t> serializeAIRObject(llvm::Module &M, PointeeTypeMap &PTM);
 
 // Convenience: write to a byte vector.
-std::vector<uint8_t> serializeAIRLib(llvm::Module &M,
-                                       PointeeTypeMap &PTM,
-                                       const AIRLibOptions &Opts = {});
+std::vector<uint8_t> serializeAIRLib(llvm::Module &M, PointeeTypeMap &PTM,
+                                     const AIRLibOptions &Opts = {});
+
+/// What both passes that write AIR do first: lowers the constant expressions,
+/// reconstructs the typed-pointer side table (AIR v1 bitcode needs typed
+/// pointers; the module itself stays opaque) and reports the threadgroup
+/// memory the module uses as a remark.
+PointeeTypeMap prepareModuleForAIR(llvm::Module &M);
 
 } // namespace metal
 } // namespace llvm

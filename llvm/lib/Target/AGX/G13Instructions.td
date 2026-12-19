@@ -720,57 +720,44 @@ def POP_EXEC_g13 : AGXReal<"pop_exec", (outs),
   let Inst{47-13} = 0;
 }
 
-let isBranch = 1, isTerminator = 1 in {
-def JMP_EXEC_ANY_g13 : AGXReal<"jmp_exec_any", (outs),
-                               (ins AGXBrTarget:$target), "$target", 6> {
+// Jumps and calls to a block: a 16-bit opcode and the target.
+class G13Jump<string mn, bits<16> op>
+    : AGXReal<mn, (outs), (ins AGXBrTarget:$target), "$target", 6> {
   bits<32> target;
-  let Inst{15-0} = 0xC000;
+  let Inst{15-0} = op;
   let Inst{47-16} = target;
 }
-
-def JMP_EXEC_NONE_g13 : AGXReal<"jmp_exec_none", (outs),
-                                (ins AGXBrTarget:$target), "$target", 6> {
-  bits<32> target;
-  let Inst{15-0} = 0xC020;
-  let Inst{47-16} = target;
-}
-
-let isCall = 1, hasSideEffects = 1, Defs = [R1] in
-def CALL_g13 : AGXReal<"call", (outs),
-                         (ins AGXBrTarget:$target), "$target", 6> {
-  bits<32> target;
-  let Inst{15-0} = 0xC010;
-  let Inst{47-16} = target;
-}
-}
-
-let isCall = 1, hasSideEffects = 1, Defs = [R1] in
-def CALL_REG_g13 : AGXReal<"call_reg", (outs),
-                             (ins AGXCallReg:$target), "$target", 2> {
+// Calls and returns through a register.
+class G13RegJump<string mn, bits<7> op>
+    : AGXReal<mn, (outs), (ins AGXCallReg:$target), "$target", 2> {
   bits<7> target;
-  let Inst{6-0} = 0x04;
+  let Inst{6-0} = op;
   let Inst{8-7} = 0;
   let Inst{15-9} = target;
 }
+// Instructions without operands.
+class G13Fixed<string mn, bits<16> op> : AGXReal<mn, (outs), (ins), "", 2> {
+  let Inst{15-0} = op;
+}
+
+let isBranch = 1, isTerminator = 1 in {
+def JMP_EXEC_ANY_g13 : G13Jump<"jmp_exec_any", 0xC000>;
+def JMP_EXEC_NONE_g13 : G13Jump<"jmp_exec_none", 0xC020>;
+let isCall = 1, hasSideEffects = 1, Defs = [R1] in
+def CALL_g13 : G13Jump<"call", 0xC010>;
+}
+
+let isCall = 1, hasSideEffects = 1, Defs = [R1] in
+def CALL_REG_g13 : G13RegJump<"call_reg", 0x04>;
 
 let isTerminator = 1, isReturn = 1, hasSideEffects = 1 in
-def RET_g13 : AGXReal<"ret", (outs),
-                        (ins AGXCallReg:$target), "$target", 2> {
-  bits<7> target;
-  let Inst{6-0} = 0x14;
-  let Inst{8-7} = 0;
-  let Inst{15-9} = target;
-}
+def RET_g13 : G13RegJump<"ret", 0x14>;
 
 let isTerminator = 1, isReturn = 1, isBarrier = 1 in
-def STOP_g13 : AGXReal<"stop", (outs), (ins), "", 2> {
-  let Inst{15-0} = 0x0088;
-}
+def STOP_g13 : G13Fixed<"stop", 0x0088>;
 
 let isTrap = 1, isTerminator = 1, isBarrier = 1 in
-def TRAP_g13 : AGXReal<"trap", (outs), (ins), "", 2> {
-  let Inst{15-0} = 0x0008;
-}
+def TRAP_g13 : G13Fixed<"trap", 0x0008>;
 
 def WAIT_g13 : AGXReal<"wait", (outs), (ins AGXImm:$slot), "$slot", 2> {
   bits<1> slot;
@@ -778,14 +765,8 @@ def WAIT_g13 : AGXReal<"wait", (outs), (ins AGXImm:$slot), "$slot", 2> {
   let Inst{8} = slot;
 }
 
-def THREADGROUP_BARRIER_g13 : AGXReal<"threadgroup_barrier", (outs), (ins),
-                                      "", 2> {
-  let Inst{15-0} = 0x0068;
-}
-
-def BLOCK_BARRIER_g13 : AGXReal<"block_barrier", (outs), (ins), "", 2> {
-  let Inst{15-0} = 0x0978;
-}
+def THREADGROUP_BARRIER_g13 : G13Fixed<"threadgroup_barrier", 0x0068>;
+def BLOCK_BARRIER_g13 : G13Fixed<"block_barrier", 0x0978>;
 
 def MEMORY_BARRIER_g13 : AGXReal<"memory_barrier", (outs),
                                  (ins AGXImm:$a, AGXImm:$b, AGXImm:$c),

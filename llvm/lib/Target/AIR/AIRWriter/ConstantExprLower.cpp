@@ -7,8 +7,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "ConstantExprLower.h"
+#include "AIRAddressSpaces.h"
 #include "llvm/ADT/DenseMap.h"
-#include "AIRConstraints.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -19,12 +19,52 @@ using namespace llvm;
 namespace llvm {
 namespace metal {
 
-void lowerConstantExprs(Module &M) {
-  auto &Ctx = M.getContext();
-  Type *FloatTy = Type::getFloatTy(Ctx);
-  Type *I64Ty = Type::getInt64Ty(Ctx);
-  unsigned FloatSize = M.getDataLayout().getTypeAllocSize(FloatTy);
+// A constant byte offset into a threadgroup array of floats (GEP, the
+// instruction form of an i8 getelementptr expression used by I) at a whole
+// number of floats: the float GEP of the array's first element (one F already
+// has, or a new one at its entry) that replaces it before I. Null otherwise.
+static Instruction *lowerTGFloatByteGEP(GetElementPtrInst *GEP, Instruction *I,
+                                        Function &F) {
+  if (!GEP->getSourceElementType()->isIntegerTy(8) ||
+      GEP->getPointerAddressSpace() != metal::AS::Threadgroup ||
+      GEP->getNumIndices() != 1)
+    return nullptr;
+  auto *GV = dyn_cast<GlobalVariable>(GEP->getPointerOperand());
+  auto *AT = GV ? dyn_cast<ArrayType>(GV->getValueType()) : nullptr;
+  auto *CI = dyn_cast<ConstantInt>(GEP->idx_begin()->get());
+  if (!AT || !AT->getElementType()->isFloatTy() || !CI)
+    return nullptr;
+  Type *FloatTy = AT->getElementType();
+  Type *I64Ty = Type::getInt64Ty(F.getContext());
+  unsigned FloatSize = F.getDataLayout().getTypeAllocSize(FloatTy);
+  uint64_t ByteOff = CI->getZExtValue();
+  if (ByteOff % FloatSize != 0)
+    return nullptr;
 
+  Value *FloatBase = nullptr;
+  for (auto *U : GV->users()) {
+    auto *BaseGEP = dyn_cast<GetElementPtrInst>(U);
+    // (GEP itself is a user without a parent)
+    if (BaseGEP && BaseGEP->getParent() && BaseGEP->getFunction() == &F &&
+        BaseGEP->getSourceElementType() == AT &&
+        BaseGEP->getNumIndices() == 2) {
+      FloatBase = BaseGEP;
+      break;
+    }
+  }
+  if (!FloatBase) {
+    auto *NewBaseGEP = GetElementPtrInst::CreateInBounds(
+        AT, GV, {ConstantInt::get(I64Ty, 0), ConstantInt::get(I64Ty, 0)});
+    NewBaseGEP->insertBefore(F.getEntryBlock().getFirstInsertionPt());
+    FloatBase = NewBaseGEP;
+  }
+  auto *FloatGEP = GetElementPtrInst::CreateInBounds(
+      FloatTy, FloatBase, {ConstantInt::get(I64Ty, ByteOff / FloatSize)});
+  FloatGEP->insertBefore(I->getIterator());
+  return FloatGEP;
+}
+
+void lowerConstantExprs(Module &M) {
   for (auto &F : M) {
     if (F.isDeclaration())
       continue;
@@ -40,62 +80,16 @@ void lowerConstantExprs(Module &M) {
             if (isa<ConstantExpr>(I.getOperand(J)))
               Worklist.push_back({&I, J});
       for (auto &[I, OpIdx] : Worklist) {
+        Changed = true;
         auto *CE = cast<ConstantExpr>(I->getOperand(OpIdx));
         Instruction *NewI = CE->getAsInstruction();
 
-        if (auto *GEP = dyn_cast<GetElementPtrInst>(NewI)) {
-          if (GEP->getSourceElementType()->isIntegerTy(8) &&
-              GEP->getPointerAddressSpace() == metal::AS::Threadgroup &&
-              GEP->getNumIndices() == 1) {
-
-            Value *Base = GEP->getPointerOperand();
-            GlobalVariable *GV = dyn_cast<GlobalVariable>(Base);
-            if (GV) {
-              Type *ElemTy = nullptr;
-              if (auto *AT = dyn_cast<ArrayType>(GV->getValueType()))
-                ElemTy = AT->getElementType();
-              if (ElemTy && ElemTy->isFloatTy()) {
-                Value *ByteIdx = GEP->idx_begin()->get();
-                if (auto *CI = dyn_cast<ConstantInt>(ByteIdx)) {
-                  uint64_t ByteOff = CI->getZExtValue();
-                  if (ByteOff % FloatSize == 0) {
-
-                    Value *FloatBase = nullptr;
-                    for (auto *U : GV->users()) {
-                      auto *BaseGEP = dyn_cast<GetElementPtrInst>(U);
-                      if (!BaseGEP || !BaseGEP->getParent())
-                        continue;
-                      if (BaseGEP->getFunction() == &F &&
-                          BaseGEP->getSourceElementType() ==
-                              GV->getValueType() &&
-                          BaseGEP->getNumIndices() == 2) {
-                        FloatBase = BaseGEP;
-                        break;
-                      }
-                    }
-                    if (!FloatBase) {
-                      auto *NewBaseGEP = GetElementPtrInst::CreateInBounds(
-                          GV->getValueType(), GV,
-                          {ConstantInt::get(I64Ty, 0),
-                           ConstantInt::get(I64Ty, 0)});
-                      NewBaseGEP->insertBefore(
-                          F.getEntryBlock().getFirstInsertionPt());
-                      FloatBase = NewBaseGEP;
-                    }
-                    auto *FloatGEP = GetElementPtrInst::CreateInBounds(
-                        ElemTy, FloatBase,
-                        {ConstantInt::get(I64Ty, ByteOff / FloatSize)});
-                    FloatGEP->insertBefore(I->getIterator());
-                    I->setOperand(OpIdx, FloatGEP);
-                    NewI->deleteValue();
-                    Changed = true;
-                    continue;
-                  }
-                }
-              }
-            }
+        if (auto *GEP = dyn_cast<GetElementPtrInst>(NewI))
+          if (Instruction *FloatGEP = lowerTGFloatByteGEP(GEP, I, F)) {
+            I->setOperand(OpIdx, FloatGEP);
+            NewI->deleteValue();
+            continue;
           }
-        }
 
         // (before a phi it would break the grouping of phis, and not dominate
         // the edge: it goes at the end of the incoming block, once per block,
@@ -108,16 +102,14 @@ void lowerConstantExprs(Module &M) {
           else
             NewI->deleteValue();
           PN->setIncomingValue(OpIdx, It->second);
-          Changed = true;
           continue;
         }
         NewI->insertBefore(I->getIterator());
         I->setOperand(OpIdx, NewI);
-        Changed = true;
       }
     }
   }
 }
 
-}
-}
+} // namespace metal
+} // namespace llvm

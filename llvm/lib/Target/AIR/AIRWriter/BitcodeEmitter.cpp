@@ -13,6 +13,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "BitcodeEmitter.h"
+#include "AIRVerify.h"
+#include "AIRVersion.h"
 #include "AggregateScalarize.h"
 #include "BitcodeEncoding.h"
 #include "ConstantExprLower.h"
@@ -20,15 +22,8 @@
 #include "LowerPointerVectors.h"
 #include "LowerVectorSelect.h"
 #include "MetadataWriter.h"
-#include "AIRVerify.h"
-#include "llvm/Support/CommandLine.h"
-#include "llvm/Support/raw_ostream.h"
-#include "llvm/IR/Verifier.h"
-#include "AIRConstraints.h"
-#include "AIRVersion.h"
 #include "NormalizeGEPs.h"
 #include "PointerPointeeRepair.h"
-#include "PointerRepairUtil.h"
 #include "ValueEnumerator.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -43,6 +38,8 @@
 #include "llvm/MC/StringTableBuilder.h"
 #include "llvm/Object/IRSymtab.h"
 #include "llvm/Support/Allocator.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/raw_ostream.h"
 #include <functional>
 #include <map>
 
@@ -66,12 +63,30 @@ static bool isAtomicDeviceArg(Argument *Arg) {
           return true;
         continue;
       }
-      if (isa<BitCastInst>(U) || isa<GetElementPtrInst>(U) ||
-          isa<AddrSpaceCastInst>(U))
+      if (isa<BitCastInst, GetElementPtrInst, AddrSpaceCastInst>(U))
         Work.push_back(U);
     }
   }
   return false;
+}
+
+// The Metal name and the size (which is also the alignment) of a buffer's
+// element type, for the types !air.kernel describes buffers of.
+static std::optional<std::pair<StringRef, unsigned>>
+bufferElementInfo(Type *T) {
+  if (T->isBFloatTy())
+    return {{"bfloat", 2}};
+  if (T->isFloatTy())
+    return {{"float", 4}};
+  if (T->isHalfTy())
+    return {{"half", 2}};
+  if (T->isIntegerTy(8))
+    return {{"char", 1}};
+  if (T->isIntegerTy(16))
+    return {{"short", 2}};
+  if (T->isIntegerTy(32))
+    return {{"int", 4}};
+  return std::nullopt;
 }
 
 static void fixKernelArgMetadata(Module &M, const PointeeTypeMap &PTM) {
@@ -82,21 +97,17 @@ static void fixKernelArgMetadata(Module &M, const PointeeTypeMap &PTM) {
 
   bool AllowAtomicStruct =
       AIRVersion::fromTriple(M.getTargetTriple().str()).OSMajor >= 16;
+  auto *I32 = Type::getInt32Ty(Ctx);
+  auto Int = [&](unsigned V) {
+    return ValueAsMetadata::get(ConstantInt::get(I32, V));
+  };
 
-  for (unsigned K = 0; K < AirKernel->getNumOperands(); K++) {
-    auto *KernelMD = AirKernel->getOperand(K);
+  for (const MDNode *KernelMD : AirKernel->operands()) {
     if (KernelMD->getNumOperands() < 3)
       continue;
-
     auto *ArgDescs = dyn_cast_or_null<MDNode>(KernelMD->getOperand(2));
-    if (!ArgDescs)
-      continue;
-
-    auto *FnVAM = dyn_cast_or_null<ValueAsMetadata>(KernelMD->getOperand(0));
-    if (!FnVAM)
-      continue;
-    auto *Fn = dyn_cast<Function>(FnVAM->getValue());
-    if (!Fn)
+    auto *Fn = mdconst::dyn_extract_or_null<Function>(KernelMD->getOperand(0));
+    if (!ArgDescs || !Fn)
       continue;
 
     for (unsigned A = 0; A < ArgDescs->getNumOperands(); A++) {
@@ -104,21 +115,14 @@ static void fixKernelArgMetadata(Module &M, const PointeeTypeMap &PTM) {
       if (!ArgMD || ArgMD->getNumOperands() < 2)
         continue;
 
-      bool IsBuffer = false;
-      for (unsigned I = 1; I < ArgMD->getNumOperands(); I++)
-        if (auto *S = dyn_cast_or_null<MDString>(ArgMD->getOperand(I)))
-          if (S->getString() == "air.buffer") {
-            IsBuffer = true;
-            break;
-          }
-      if (!IsBuffer)
-        continue;
-
-      auto *IdxVAM = dyn_cast_or_null<ValueAsMetadata>(ArgMD->getOperand(0));
-      if (!IdxVAM)
-        continue;
-      auto *IdxCI = dyn_cast<ConstantInt>(IdxVAM->getValue());
-      if (!IdxCI)
+      bool IsBuffer =
+          any_of(drop_begin(ArgMD->operands()), [](const MDOperand &Op) {
+            auto *S = dyn_cast_or_null<MDString>(Op);
+            return S && S->getString() == "air.buffer";
+          });
+      auto *IdxCI =
+          mdconst::dyn_extract_or_null<ConstantInt>(ArgMD->getOperand(0));
+      if (!IsBuffer || !IdxCI)
         continue;
       unsigned ArgIdx = IdxCI->getZExtValue();
       if (ArgIdx >= Fn->arg_size())
@@ -127,146 +131,105 @@ static void fixKernelArgMetadata(Module &M, const PointeeTypeMap &PTM) {
       Argument *Arg = Fn->getArg(ArgIdx);
       if (!Arg->getType()->isPointerTy())
         continue;
-      Type *Pointee = nullptr;
-      if (auto *Ty = PTM.get(Arg))
-        Pointee = Ty;
+      Type *Pointee = PTM.get(Arg);
       if (!Pointee)
         Pointee = PointeeTypeMap::inferFromUsage(Arg);
 
       if (!Pointee || Pointee->isFloatTy()) {
         for (auto *U : Arg->users()) {
-          if (auto *BC = dyn_cast<BitCastInst>(U)) {
-            if (auto *Ty = PTM.get(BC)) {
-              if (!Ty->isFloatTy()) {
-                Pointee = Ty;
-                break;
-              }
-            }
-            Type *BcTy = PointeeTypeMap::inferFromUsage(BC);
-            if (BcTy && !BcTy->isFloatTy()) {
-              Pointee = BcTy;
-              break;
-            }
+          auto *BC = dyn_cast<BitCastInst>(U);
+          if (!BC)
+            continue;
+          Type *BcTy = PTM.get(BC);
+          if (!BcTy || BcTy->isFloatTy())
+            BcTy = PointeeTypeMap::inferFromUsage(BC);
+          if (BcTy && !BcTy->isFloatTy()) {
+            Pointee = BcTy;
+            break;
           }
         }
       }
       if (!Pointee)
         continue;
-
-      StringRef TypeName;
-      unsigned TypeSize = 0, TypeAlign = 0;
-      if (Pointee->isBFloatTy()) {
-        TypeName = "bfloat";
-        TypeSize = 2;
-        TypeAlign = 2;
-      } else if (Pointee->isFloatTy()) {
-        TypeName = "float";
-        TypeSize = 4;
-        TypeAlign = 4;
-      } else if (Pointee->isHalfTy()) {
-        TypeName = "half";
-        TypeSize = 2;
-        TypeAlign = 2;
-      } else if (Pointee->isIntegerTy(8)) {
-        TypeName = "char";
-        TypeSize = 1;
-        TypeAlign = 1;
-      } else if (Pointee->isIntegerTy(16)) {
-        TypeName = "short";
-        TypeSize = 2;
-        TypeAlign = 2;
-      } else if (Pointee->isIntegerTy(32)) {
-        TypeName = "int";
-        TypeSize = 4;
-        TypeAlign = 4;
-      } else {
+      auto Info = bufferElementInfo(Pointee);
+      if (!Info)
         continue;
-      }
+      auto [TypeName, TypeSize] = *Info;
 
-      bool IsAtomic = AllowAtomicStruct && Pointee->isIntegerTy(32) &&
-                      isAtomicDeviceArg(Arg);
       Metadata *StructTypeInfo = nullptr;
-      if (IsAtomic) {
+      if (AllowAtomicStruct && Pointee->isIntegerTy(32) &&
+          isAtomicDeviceArg(Arg)) {
         TypeName = "metal::_atomic";
-        auto *I32 = Type::getInt32Ty(Ctx);
-        StructTypeInfo = MDNode::get(
-            Ctx, {ValueAsMetadata::get(ConstantInt::get(I32, 0)),
-                  ValueAsMetadata::get(ConstantInt::get(I32, 4)),
-                  ValueAsMetadata::get(ConstantInt::get(I32, 0)),
-                  MDString::get(Ctx, "int"), MDString::get(Ctx, "__s")});
+        StructTypeInfo =
+            MDNode::get(Ctx, {Int(0), Int(4), Int(0), MDString::get(Ctx, "int"),
+                              MDString::get(Ctx, "__s")});
       }
 
+      // Rewrites the values of the keys that describe the element type.
       SmallVector<Metadata *, 16> NewOps;
-      for (unsigned I = 0; I < ArgMD->getNumOperands(); I++) {
+      for (unsigned I = 0, N = ArgMD->getNumOperands(); I < N; I++) {
         Metadata *Op = ArgMD->getOperand(I);
-        if (I + 1 < ArgMD->getNumOperands()) {
-          if (auto *PrevS = dyn_cast_or_null<MDString>(ArgMD->getOperand(I))) {
-            if (PrevS->getString() == "air.arg_type_name" &&
-                I + 1 < ArgMD->getNumOperands()) {
-              NewOps.push_back(Op);
-              NewOps.push_back(MDString::get(Ctx, TypeName));
-              I++;
-              continue;
-            }
-            if (PrevS->getString() == "air.struct_type_info" &&
-                I + 1 < ArgMD->getNumOperands()) {
-              I++;
-              continue;
-            }
-            if (PrevS->getString() == "air.arg_type_size" &&
-                I + 1 < ArgMD->getNumOperands()) {
-              if (StructTypeInfo) {
-                NewOps.push_back(MDString::get(Ctx, "air.struct_type_info"));
-                NewOps.push_back(StructTypeInfo);
-              }
-              NewOps.push_back(Op);
-              NewOps.push_back(ValueAsMetadata::get(
-                  ConstantInt::get(Type::getInt32Ty(Ctx), TypeSize)));
-              I++;
-              continue;
-            }
-            if (PrevS->getString() == "air.arg_type_align_size" &&
-                I + 1 < ArgMD->getNumOperands()) {
-              NewOps.push_back(Op);
-              NewOps.push_back(ValueAsMetadata::get(
-                  ConstantInt::get(Type::getInt32Ty(Ctx), TypeAlign)));
-              I++;
-              continue;
-            }
-          }
+        auto *Key = dyn_cast_or_null<MDString>(Op);
+        StringRef K = Key && I + 1 < N ? Key->getString() : "";
+        if (K == "air.struct_type_info") {
+          I++;
+          continue;
+        }
+        if (K == "air.arg_type_size" && StructTypeInfo) {
+          NewOps.push_back(MDString::get(Ctx, "air.struct_type_info"));
+          NewOps.push_back(StructTypeInfo);
         }
         NewOps.push_back(Op);
+        if (K == "air.arg_type_name")
+          NewOps.push_back(MDString::get(Ctx, TypeName));
+        else if (K == "air.arg_type_size" || K == "air.arg_type_align_size")
+          NewOps.push_back(Int(TypeSize));
+        else
+          continue;
+        I++;
       }
-      auto *NewArgMD = MDNode::get(Ctx, NewOps);
-      ArgDescs->replaceOperandWith(A, NewArgMD);
+      ArgDescs->replaceOperandWith(A, MDNode::get(Ctx, NewOps));
     }
   }
 }
+
+// The attribute kinds of the file, for those the writer makes itself (the rest
+// are in airEnumAttrKind and airIntAttrKind).
+enum : uint64_t {
+  BK_NO_CAPTURE = 11,
+  BK_NO_UNWIND = 18,
+  BK_READ_ONLY = 21,
+  BK_CONVERGENT = 43,
+  BK_WRITEONLY = 52,
+  BK_WILLRETURN = 61,
+  BK_NOFREE = 62,
+  BK_MUSTPROGRESS = 70,
+};
 
 static std::optional<uint64_t> airEnumAttrKind(Attribute::AttrKind K) {
   switch (K) {
   case Attribute::NoAlias:
     return 9;
   case Attribute::NoUnwind:
-    return 18;
+    return BK_NO_UNWIND;
   case Attribute::ReadNone:
     return 20;
   case Attribute::ReadOnly:
-    return 21;
+    return BK_READ_ONLY;
   case Attribute::NonNull:
     return 39;
   case Attribute::Convergent:
-    return 43;
+    return BK_CONVERGENT;
   case Attribute::WriteOnly:
-    return 52;
+    return BK_WRITEONLY;
   case Attribute::WillReturn:
-    return 61;
+    return BK_WILLRETURN;
   case Attribute::NoFree:
-    return 62;
+    return BK_NOFREE;
   case Attribute::NoSync:
     return 63;
   case Attribute::MustProgress:
-    return 70;
+    return BK_MUSTPROGRESS;
   default:
     return std::nullopt;
   }
@@ -285,76 +248,53 @@ static std::optional<uint64_t> airIntAttrKind(Attribute::AttrKind K) {
   }
 }
 
+// Appends Attr's encoding to Grp (if given): {0, kind} for an enum attribute,
+// {1, kind, value} for an integer one. False if the file has no such kind.
 static bool encodeAirAttr(const Attribute &Attr,
                           SmallVectorImpl<uint64_t> *Grp) {
+  SmallVector<uint64_t, 3> Enc;
   if (Attr.isEnumAttribute()) {
-    if (auto BK = airEnumAttrKind(Attr.getKindAsEnum())) {
-      if (Grp) {
-        Grp->push_back(0);
-        Grp->push_back(*BK);
-      }
-      return true;
-    }
-    return false;
-  }
-  if (Attr.isIntAttribute()) {
+    if (auto BK = airEnumAttrKind(Attr.getKindAsEnum()))
+      Enc = {0, *BK};
+  } else if (Attr.isIntAttribute()) {
     if (Attr.getKindAsEnum() == Attribute::Captures) {
-      if (!capturesNothing(Attr.getCaptureInfo()))
-        return false;
-      if (Grp) {
-        Grp->push_back(0);
-        Grp->push_back(11);
-      }
-      return true;
+      if (capturesNothing(Attr.getCaptureInfo()))
+        Enc = {0, BK_NO_CAPTURE};
+    } else if (auto BK = airIntAttrKind(Attr.getKindAsEnum())) {
+      Enc = {1, *BK, Attr.getValueAsInt()};
     }
-    if (auto BK = airIntAttrKind(Attr.getKindAsEnum())) {
-      if (Grp) {
-        Grp->push_back(1);
-        Grp->push_back(*BK);
-        Grp->push_back(Attr.getValueAsInt());
-      }
-      return true;
-    }
-    return false;
   }
-  return false;
+  if (Grp)
+    Grp->append(Enc);
+  return !Enc.empty();
 }
 
 static bool hasAirAttrs(const AttributeSet &AS) {
-  for (Attribute Attr : AS) {
-    if (Attr.isStringAttribute())
-      return true;
-    if (encodeAirAttr(Attr, nullptr))
-      return true;
-  }
-  return false;
+  return any_of(AS, [](Attribute Attr) {
+    return Attr.isStringAttribute() || encodeAirAttr(Attr, nullptr);
+  });
 }
 
-void emitTypeBlock(BitstreamWriter &W, ValueEnumerator &E);
-void emitConstantsBlock(
-    BitstreamWriter &W, ValueEnumerator &E,
-    ArrayRef<const Constant *> Constants, unsigned CodeSize,
-    const DenseMap<const Constant *, unsigned> *PoisonPtrTypeIdx = nullptr);
-void emitMetadataKindBlock(BitstreamWriter &W);
-void emitMetadataBlock(BitstreamWriter &W, Module &M, ValueEnumerator &E,
-                       MetadataEnumerator &MD);
-void emitOperandBundleTagsBlock(BitstreamWriter &W);
-void emitSinglethreadBlock(BitstreamWriter &W);
-void emitFunctionBlock(BitstreamWriter &W, const Function &F,
-                       ValueEnumerator &E, const MetadataEnumerator &MD);
+// SIMD-group and quad functions and barriers are convergent: the result
+// depends on which threads execute the call together. Without the
+// attribute Metal's compiler merged identical calls from both sides of a
+// divergent branch into one before it (air.simd_ballot of true gave the
+// whole SIMD-group's mask in each branch: PTX activemask and vote in
+// divergent code, found on an M2 Max).
+static bool isConvergentAIRFunction(StringRef Name) {
+  return Name.starts_with("air.simd_") || Name.starts_with("air.quad_") ||
+         Name == "air.wg.barrier" || Name == "air.simdgroup.barrier";
+}
 
 std::vector<uint8_t> emitAIRBitcode(Module &M, PointeeTypeMap &PTM) {
-  // Metal's reader takes a broken module for an unreadable file or, when it
-  // builds a pipeline, fails with "Failed to materializeAll".
   dropMetadataOutsideAIRKinds(M);
   // Metal's reader takes a broken module for an unreadable file or, when it
   // builds a pipeline, fails with "Failed to materializeAll".
   if (!AIRSkipDeviceChecks) {
-    auto Violations = verifyAIR(M, AIRForm::Metal, /*FullVerifier=*/AIRVerifyWritten);
+    auto Violations =
+        verifyAIR(M, AIRForm::Metal, /*FullVerifier=*/AIRVerifyWritten);
     if (!Violations.empty())
-      report_fatal_error(Twine("AIRWriter: the device would reject this library: ") +
-                             Violations.front(),
-                         /*gen_crash_diag=*/false);
+      reportDeviceRejection(Violations.front());
   }
 
   SmallVector<char, 0> Buf;
@@ -401,15 +341,16 @@ std::vector<uint8_t> emitAIRBitcode(Module &M, PointeeTypeMap &PTM) {
     }
     fixKernelArgMetadata(M, PTM);
 
-    if (const char *pw = getenv("METAL_DUMP_PREWRITE")) {
-
-      if (pw[0] && strcmp(pw, "1") != 0) {
-        std::error_code EC;
-        llvm::raw_fd_ostream os(pw, EC);
-        if (!EC)
-          M.print(os, nullptr);
+    // METAL_DUMP_PREWRITE=1 prints the module as it is written to stderr; any
+    // other value names the file to print it to.
+    if (const char *PW = getenv("METAL_DUMP_PREWRITE")) {
+      if (!PW[0] || !strcmp(PW, "1")) {
+        M.print(errs(), nullptr);
       } else {
-        M.print(llvm::errs(), nullptr);
+        std::error_code EC;
+        raw_fd_ostream OS(PW, EC);
+        if (!EC)
+          M.print(OS, nullptr);
       }
     }
 
@@ -425,9 +366,6 @@ std::vector<uint8_t> emitAIRBitcode(Module &M, PointeeTypeMap &PTM) {
     struct GroupKey {
       unsigned ListIdx;
       AttributeSet AS;
-      bool operator==(const GroupKey &O) const {
-        return ListIdx == O.ListIdx && AS == O.AS;
-      }
     };
     struct GroupKeyInfo {
       static unsigned getHashValue(const GroupKey &K) {
@@ -439,53 +377,45 @@ std::vector<uint8_t> emitAIRBitcode(Module &M, PointeeTypeMap &PTM) {
       }
     };
 
+    // The attribute groups of the module's own attributes, in the order of
+    // their IDs (from 1), ...
     DenseMap<GroupKey, unsigned, GroupKeyInfo> GroupID;
     SmallVector<GroupKey, 8> GroupOrder;
     auto getGroupID = [&](unsigned ListIdx, AttributeSet AS) -> unsigned {
       GroupKey K{ListIdx, AS};
-      auto It = GroupID.find(K);
-      if (It != GroupID.end())
-        return It->second;
-      unsigned ID = GroupID.size() + 1;
-      GroupID[K] = ID;
-      GroupOrder.push_back(K);
-      return ID;
+      auto [It, New] = GroupID.try_emplace(K, GroupID.size() + 1);
+      if (New)
+        GroupOrder.push_back(K);
+      return It->second;
     };
 
-    DenseMap<const Function *, unsigned> FnAttrListID;
-    SmallVector<SmallVector<unsigned, 4>, 8> AttrLists;
-
-    enum : uint64_t {
-      BK_NO_CAPTURE = 11,
-      BK_NO_UNWIND = 18,
-      BK_READ_ONLY = 21,
-      BK_CONVERGENT = 43,
-      BK_WRITEONLY = 52,
-      BK_WILLRETURN = 61,
-      BK_NOFREE = 62,
-      BK_MUSTPROGRESS = 70,
-    };
+    // ... and those the writer makes for AIR's functions: the enum attributes
+    // EnumKinds at Index (~0u: the function's own), with the IDs after them.
     struct SynthGroup {
       uint64_t Index;
       SmallVector<uint64_t, 6> EnumKinds;
     };
     SmallVector<std::pair<unsigned, SynthGroup>, 8> SynthGroups;
-    DenseSet<const Function *> LocalUnnamedFns;
     auto addSynthGroup = [&](SynthGroup G) -> unsigned {
       unsigned ID = GroupID.size() + 1 + SynthGroups.size();
       SynthGroups.push_back({ID, std::move(G)});
       return ID;
     };
 
-    bool HasMMALoad = false;
-    for (auto &F : M) {
-      if (F.getName().starts_with("air.simdgroup_matrix_8x8_load")) {
-        HasMMALoad = true;
-        break;
-      }
-    }
-    if (HasMMALoad) {
+    // The attribute lists (each the IDs of its groups) and the list of each
+    // function that has one, from 1.
+    DenseMap<const Function *, unsigned> FnAttrListID;
+    SmallVector<SmallVector<unsigned, 4>, 8> AttrLists;
+    auto addAttrList = [&](const Function &F, SmallVector<unsigned, 4> Groups) {
+      AttrLists.push_back(std::move(Groups));
+      FnAttrListID[&F] = AttrLists.size();
+    };
+    DenseSet<const Function *> LocalUnnamedFns;
 
+    bool HasMMALoad = any_of(M, [](const Function &F) {
+      return F.getName().starts_with("air.simdgroup_matrix_8x8_load");
+    });
+    if (HasMMALoad) {
       GroupKey K{1, AttributeSet()};
       GroupID[K] = 1;
       GroupOrder.push_back(K);
@@ -496,44 +426,20 @@ std::vector<uint8_t> emitAIRBitcode(Module &M, PointeeTypeMap &PTM) {
         continue;
       AttributeList AL = F.getAttributes();
       SmallVector<unsigned, 4> GroupIDs;
-      for (unsigned i = 0; i < F.arg_size(); i++) {
-        AttributeSet AS = AL.getParamAttrs(i);
-        if (!AS.hasAttributes() || !hasAirAttrs(AS))
-          continue;
-        GroupIDs.push_back(getGroupID(i + 1, AS));
-      }
-      AttributeSet RetAS = AL.getRetAttrs();
-      if (RetAS.hasAttributes() && hasAirAttrs(RetAS))
+      for (unsigned i = 0; i < F.arg_size(); i++)
+        if (AttributeSet AS = AL.getParamAttrs(i); hasAirAttrs(AS))
+          GroupIDs.push_back(getGroupID(i + 1, AS));
+      if (AttributeSet RetAS = AL.getRetAttrs(); hasAirAttrs(RetAS))
         GroupIDs.push_back(getGroupID(0, RetAS));
-      if (GroupIDs.empty())
-        continue;
-      unsigned ListID = AttrLists.size() + 1;
-      AttrLists.push_back(std::move(GroupIDs));
-      FnAttrListID[&F] = ListID;
+      if (!GroupIDs.empty())
+        addAttrList(F, std::move(GroupIDs));
     }
 
-    // SIMD-group and quad functions and barriers are convergent: the result
-    // depends on which threads execute the call together. Without the
-    // attribute Metal's compiler merged identical calls from both sides of a
-    // divergent branch into one before it (air.simd_ballot of true gave the
-    // whole SIMD-group's mask in each branch: PTX activemask and vote in
-    // divergent code, found on an M2 Max).
-    for (auto &F : M) {
-      if (!F.isDeclaration())
-        continue;
-      StringRef Name = F.getName();
-      if (!Name.starts_with("air.simd_") && !Name.starts_with("air.quad_") &&
-          Name != "air.wg.barrier" && Name != "air.simdgroup.barrier")
-        continue;
-      SynthGroup FnG;
-      FnG.Index = ~0u;
-      FnG.EnumKinds.push_back(BK_CONVERGENT);
-      FnG.EnumKinds.push_back(BK_NO_UNWIND);
-      FnG.EnumKinds.push_back(BK_WILLRETURN);
-      unsigned ListID = AttrLists.size() + 1;
-      AttrLists.push_back({addSynthGroup(std::move(FnG))});
-      FnAttrListID[&F] = ListID;
-    }
+    for (auto &F : M)
+      if (F.isDeclaration() && isConvergentAIRFunction(F.getName()))
+        addAttrList(F, {addSynthGroup({~0u,
+                                       {BK_CONVERGENT, BK_NO_UNWIND,
+                                        BK_WILLRETURN}})});
 
     for (auto &F : M) {
       if (!F.isDeclaration())
@@ -544,10 +450,7 @@ std::vector<uint8_t> emitAIRBitcode(Module &M, PointeeTypeMap &PTM) {
       bool IsLoad = Name.contains("_load");
       bool IsStore = Name.contains("_store");
 
-      SynthGroup FnG;
-      FnG.Index = ~0u;
-      FnG.EnumKinds.push_back(BK_CONVERGENT);
-      FnG.EnumKinds.push_back(BK_MUSTPROGRESS);
+      SynthGroup FnG{~0u, {BK_CONVERGENT, BK_MUSTPROGRESS}};
       if (IsLoad)
         FnG.EnumKinds.push_back(BK_NOFREE);
       FnG.EnumKinds.push_back(BK_NO_UNWIND);
@@ -556,22 +459,14 @@ std::vector<uint8_t> emitAIRBitcode(Module &M, PointeeTypeMap &PTM) {
       FnG.EnumKinds.push_back(BK_WILLRETURN);
       if (IsStore)
         FnG.EnumKinds.push_back(BK_WRITEONLY);
-      unsigned FnGID = addSynthGroup(std::move(FnG));
+      SmallVector<unsigned, 4> GroupIDs = {addSynthGroup(std::move(FnG))};
 
-      SmallVector<unsigned, 4> GroupIDs;
-      GroupIDs.push_back(FnGID);
+      if (IsLoad || IsStore)
+        GroupIDs.push_back(addSynthGroup(
+            {IsStore ? 2u : 1u,
+             {BK_NO_CAPTURE, IsStore ? BK_WRITEONLY : BK_READ_ONLY}}));
 
-      if (IsLoad || IsStore) {
-        SynthGroup PG;
-        PG.Index = IsStore ? 2u : 1u;
-        PG.EnumKinds.push_back(BK_NO_CAPTURE);
-        PG.EnumKinds.push_back(IsStore ? BK_WRITEONLY : BK_READ_ONLY);
-        GroupIDs.push_back(addSynthGroup(std::move(PG)));
-      }
-
-      unsigned ListID = AttrLists.size() + 1;
-      AttrLists.push_back(std::move(GroupIDs));
-      FnAttrListID[&F] = ListID;
+      addAttrList(F, std::move(GroupIDs));
       LocalUnnamedFns.insert(&F);
     }
 
@@ -582,13 +477,9 @@ std::vector<uint8_t> emitAIRBitcode(Module &M, PointeeTypeMap &PTM) {
       DenseMap<const Function *, bool> Convergent;
       std::function<bool(const Function &)> IsConvergent =
           [&](const Function &F) -> bool {
-        if (F.isDeclaration()) {
-          StringRef Name = F.getName();
-          return Name.starts_with("air.simd_") ||
-                 Name.starts_with("air.quad_") || Name == "air.wg.barrier" ||
-                 Name == "air.simdgroup.barrier" ||
-                 Name.starts_with("air.simdgroup_matrix_8x8_");
-        }
+        if (F.isDeclaration())
+          return isConvergentAIRFunction(F.getName()) ||
+                 F.getName().starts_with("air.simdgroup_matrix_8x8_");
         if (auto It = Convergent.find(&F); It != Convergent.end())
           return It->second;
         Convergent[&F] = false; // (no recursion in AIR)
@@ -606,17 +497,12 @@ std::vector<uint8_t> emitAIRBitcode(Module &M, PointeeTypeMap &PTM) {
         });
         if (F.isDeclaration() || !Called || !IsConvergent(F))
           continue;
-        SynthGroup FnG;
-        FnG.Index = ~0u;
-        FnG.EnumKinds.push_back(BK_CONVERGENT);
-        unsigned GID = addSynthGroup(std::move(FnG));
+        unsigned GID = addSynthGroup({~0u, {BK_CONVERGENT}});
         auto It = FnAttrListID.find(&F);
-        if (It != FnAttrListID.end()) {
+        if (It != FnAttrListID.end())
           AttrLists[It->second - 1].push_back(GID);
-        } else {
-          AttrLists.push_back({GID});
-          FnAttrListID[&F] = AttrLists.size();
-        }
+        else
+          addAttrList(F, {GID});
       }
     }
 
@@ -624,62 +510,44 @@ std::vector<uint8_t> emitAIRBitcode(Module &M, PointeeTypeMap &PTM) {
       W.EnterSubblock(bitc::PARAMATTR_GROUP_BLOCK_ID, 4);
       for (auto &K : GroupOrder) {
         unsigned ID = GroupID.lookup(K);
-        SmallVector<uint64_t, 16> Grp;
-        Grp.push_back(ID);
-        Grp.push_back(K.ListIdx);
-        if (HasMMALoad && ID == 1 && K.AS.getNumAttributes() == 0) {
-
+        SmallVector<uint64_t, 16> Grp = {ID, K.ListIdx};
+        auto AppendCStr = [&](StringRef Str) {
+          for (char C : Str)
+            Grp.push_back((unsigned char)C);
           Grp.push_back(0);
-          Grp.push_back(11);
-          Grp.push_back(0);
-          Grp.push_back(21);
-        } else {
-          for (Attribute Attr : K.AS) {
-            if (Attr.isStringAttribute()) {
-              StringRef Key = Attr.getKindAsString();
-              StringRef Val = Attr.getValueAsString();
-
-              Grp.push_back(Val.empty() ? 3 : 4);
-              for (char C : Key)
-                Grp.push_back((unsigned char)C);
-              Grp.push_back(0);
-              if (!Val.empty()) {
-                for (char C : Val)
-                  Grp.push_back((unsigned char)C);
-                Grp.push_back(0);
-              }
-            } else {
-              encodeAirAttr(Attr, &Grp);
-            }
+        };
+        if (HasMMALoad && ID == 1 && K.AS.getNumAttributes() == 0)
+          Grp.append({0, BK_NO_CAPTURE, 0, BK_READ_ONLY});
+        for (Attribute Attr : K.AS) {
+          if (!Attr.isStringAttribute()) {
+            encodeAirAttr(Attr, &Grp);
+            continue;
           }
+          // (3: a key alone, 4: a key and a value, each NUL-terminated)
+          StringRef Val = Attr.getValueAsString();
+          Grp.push_back(Val.empty() ? 3 : 4);
+          AppendCStr(Attr.getKindAsString());
+          if (!Val.empty())
+            AppendCStr(Val);
         }
         W.EmitRecord(bitc::PARAMATTR_GRP_CODE_ENTRY, Grp);
       }
 
-      for (auto &IDG : SynthGroups) {
-        SmallVector<uint64_t, 16> Grp;
-        Grp.push_back(IDG.first);
-        Grp.push_back(IDG.second.Index);
-        for (uint64_t Kind : IDG.second.EnumKinds) {
-          Grp.push_back(0);
-          Grp.push_back(Kind);
-        }
+      for (auto &[ID, G] : SynthGroups) {
+        SmallVector<uint64_t, 16> Grp = {ID, G.Index};
+        for (uint64_t Kind : G.EnumKinds)
+          Grp.append({0, Kind});
         W.EmitRecord(bitc::PARAMATTR_GRP_CODE_ENTRY, Grp);
       }
       W.ExitBlock();
 
       W.EnterSubblock(bitc::PARAMATTR_BLOCK_ID, 4);
       if (HasMMALoad) {
-        SmallVector<uint64_t, 2> List;
-        List.push_back(1);
-        W.EmitRecord(2, List);
+        SmallVector<uint64_t, 2> List = {1};
+        W.EmitRecord(bitc::PARAMATTR_CODE_ENTRY, List);
       }
-      for (auto &AL : AttrLists) {
-        SmallVector<uint64_t, 8> List;
-        for (unsigned ID : AL)
-          List.push_back(ID);
-        W.EmitRecord(2, List);
-      }
+      for (auto &AL : AttrLists)
+        W.EmitRecord(bitc::PARAMATTR_CODE_ENTRY, AL);
       W.ExitBlock();
     }
 
@@ -688,26 +556,26 @@ std::vector<uint8_t> emitAIRBitcode(Module &M, PointeeTypeMap &PTM) {
     {
       std::string T = M.getTargetTriple().str();
       if (T.empty() || T == "air")
-        T = AIRVersion::fromTriple(M.getTargetTriple().str()).tripleString();
+        T = AIRVersion::fromTriple(T).tripleString();
       emitString(W, bitc::MODULE_CODE_TRIPLE, T);
     }
     {
-      auto DLStr = M.getDataLayoutStr();
-      if (!DLStr.empty()) {
-        emitString(W, bitc::MODULE_CODE_DATALAYOUT, DLStr);
-      } else {
-        emitString(W, bitc::MODULE_CODE_DATALAYOUT,
-                   "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64"
-                   "-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32"
-                   "-v48:64:64-v64:64:64-v96:128:128-v128:128:128"
-                   "-v192:256:256-v256:256:256-v512:512:512"
-                   "-v1024:1024:1024-n8:16:32");
-      }
+      StringRef DLStr = M.getDataLayoutStr();
+      emitString(W, bitc::MODULE_CODE_DATALAYOUT,
+                 !DLStr.empty()
+                     ? DLStr
+                     : "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64"
+                       "-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32"
+                       "-v48:64:64-v64:64:64-v96:128:128-v128:128:128"
+                       "-v192:256:256-v256:256:256-v512:512:512"
+                       "-v1024:1024:1024-n8:16:32");
     }
 
     if (!M.getSourceFileName().empty())
       emitString(W, bitc::MODULE_CODE_SOURCE_FILENAME, M.getSourceFileName());
 
+    // Every section name, in the order of the first global of each; a
+    // global's section is its name's index from 1 (0: none).
     std::map<std::string, unsigned> SectionMap;
     auto sectionIndex = [&](StringRef Sec) -> unsigned {
       if (Sec.empty())
@@ -719,59 +587,47 @@ std::vector<uint8_t> emitAIRBitcode(Module &M, PointeeTypeMap &PTM) {
       }
       return Entry;
     };
-    for (auto *V : E.globalValues) {
-      if (auto *G = dyn_cast<GlobalVariable>(V)) {
-        if (G->hasSection())
-          sectionIndex(G->getSection());
-      } else if (auto *Fn = dyn_cast<Function>(V)) {
-        if (Fn->hasSection())
-          sectionIndex(Fn->getSection());
-      }
-    }
+    for (auto *V : E.globalValues)
+      sectionIndex(cast<GlobalObject>(V)->getSection());
 
     for (auto *V : E.globalValues) {
       if (auto *G = dyn_cast<GlobalVariable>(V)) {
-        SmallVector<uint64_t, 14> Ops;
-        Ops.push_back(E.globalPtrTypeIdx(G));
-        Ops.push_back(G->isConstant() ? 1 : 0);
         // (an initializer that is the address of a global is that global's value)
         const Constant *Init = G->hasInitializer() ? G->getInitializer() : nullptr;
-        Ops.push_back(!Init                       ? 0
-                      : isa<GlobalValue>(Init)   ? E.globalIdx(Init) + 1
-                                                 : E.moduleConstIdx(Init) + 1);
-        Ops.push_back(encodeLinkage(G->getLinkage()));
-        Ops.push_back(G->getAlign() ? Log2_32(G->getAlign()->value()) + 1 : 0);
-        Ops.push_back(G->hasSection() ? sectionIndex(G->getSection()) : 0);
-        for (int J = 0; J < 2; J++)
-          Ops.push_back(0);
-        Ops.push_back(G->hasGlobalUnnamedAddr() ? 1 : 0);
-        Ops.push_back(G->isExternallyInitialized() ? 1 : 0);
-        Ops.push_back(0);
-        Ops.push_back(0);
-        Ops.push_back(G->getAddressSpace());
-        Ops.push_back(0);
+        SmallVector<uint64_t, 14> Ops = {
+            E.globalPtrTypeIdx(G),
+            G->isConstant(),
+            !Init                     ? 0
+            : isa<GlobalValue>(Init) ? E.globalIdx(Init) + 1
+                                     : E.moduleConstIdx(Init) + 1,
+            encodeLinkage(G->getLinkage()),
+            G->getAlign() ? Log2_32(G->getAlign()->value()) + 1 : 0,
+            sectionIndex(G->getSection()),
+            0,
+            0,
+            G->hasGlobalUnnamedAddr(),
+            G->isExternallyInitialized(),
+            0,
+            0,
+            G->getAddressSpace(),
+            0};
         W.EmitRecord(bitc::MODULE_CODE_GLOBALVAR, Ops);
       } else if (auto *Fn = dyn_cast<Function>(V)) {
-        SmallVector<uint64_t, 17> Ops;
-        Ops.push_back(E.functionTypeIdx(Fn));
-        Ops.push_back(Fn->getCallingConv());
-        Ops.push_back(Fn->isDeclaration() ? 1 : 0);
-        Ops.push_back(encodeLinkage(Fn->getLinkage()));
-
-        unsigned ListID = 0;
         auto It = FnAttrListID.find(Fn);
-        if (It != FnAttrListID.end())
-          ListID = It->second + (HasMMALoad ? 1 : 0);
-        Ops.push_back(ListID);
-        Ops.push_back(0);
-
-        Ops.push_back(Fn->hasSection() ? sectionIndex(Fn->getSection()) : 0);
-        Ops.push_back(0);
-        Ops.push_back(0);
-        Ops.push_back(LocalUnnamedFns.contains(Fn) ? 2u
-                                                   : 0u);
-        for (int J = 10; J < 16; J++)
-          Ops.push_back(0);
+        unsigned ListID =
+            It != FnAttrListID.end() ? It->second + (HasMMALoad ? 1 : 0) : 0;
+        SmallVector<uint64_t, 17> Ops = {
+            E.functionTypeIdx(Fn),
+            Fn->getCallingConv(),
+            Fn->isDeclaration(),
+            encodeLinkage(Fn->getLinkage()),
+            ListID,
+            0,
+            sectionIndex(Fn->getSection()),
+            0,
+            0,
+            LocalUnnamedFns.contains(Fn) ? 2u : 0u};
+        Ops.append(6, 0);
         Ops.push_back(Fn->getAddressSpace());
         W.EmitRecord(bitc::MODULE_CODE_FUNCTION, Ops);
       }
@@ -792,25 +648,18 @@ std::vector<uint8_t> emitAIRBitcode(Module &M, PointeeTypeMap &PTM) {
           emitFunctionBlock(W, *F, E, MDEnum);
 
     W.EnterSubblock(bitc::VALUE_SYMTAB_BLOCK_ID, 4);
-    for (unsigned I = 0; I < E.globalValues.size(); I++) {
-      if (!E.globalValues[I]->hasName())
-        continue;
-      SmallVector<uint64_t, 32> NV;
-      NV.push_back(I);
-      for (char C : E.globalValues[I]->getName())
-        NV.push_back((uint64_t)(unsigned char)C);
-      W.EmitRecord(bitc::VST_CODE_ENTRY, NV);
-    }
+    for (unsigned I = 0; I < E.globalValues.size(); I++)
+      if (E.globalValues[I]->hasName())
+        emitString(W, bitc::VST_CODE_ENTRY, E.globalValues[I]->getName(),
+                   /*Prefix=*/I);
     W.ExitBlock();
 
     W.ExitBlock();
 
-    bool HasExternallyDefined = false;
-    for (auto &GO : M.global_objects())
-      if (GO.getSection() == kExternallyDefinedSection) {
-        HasExternallyDefined = true;
-        break;
-      }
+    bool HasExternallyDefined =
+        any_of(M.global_objects(), [](const GlobalObject &GO) {
+          return GO.getSection() == kExternallyDefinedSection;
+        });
     if (HasExternallyDefined) {
       SmallVector<char, 0> Symtab;
       StringTableBuilder StrtabBuilder(StringTableBuilder::RAW);
@@ -839,15 +688,11 @@ std::vector<uint8_t> emitAIRBitcode(Module &M, PointeeTypeMap &PTM) {
   }
 
   std::vector<uint8_t> Bytes(Buf.begin(), Buf.end());
-  if (AIRVerifyWritten) {
-    std::string Problem = verifyAIRBitcode(Bytes);
-    if (!Problem.empty())
-      report_fatal_error(Twine("AIRWriter: the device would reject this library: ") +
-                             Problem,
-                         /*gen_crash_diag=*/false);
-  }
+  if (AIRVerifyWritten)
+    if (std::string Problem = verifyAIRBitcode(Bytes); !Problem.empty())
+      reportDeviceRejection(Problem);
   return Bytes;
 }
 
-}
-}
+} // namespace metal
+} // namespace llvm

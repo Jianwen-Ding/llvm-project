@@ -133,27 +133,37 @@ threadgroupBounds(Intrinsic::ID ID, uint64_t N) {
   }
 }
 
+#define AGX_XYZ(Name)                                                          \
+  {Intrinsic::Name##_x, Intrinsic::Name##_y, Intrinsic::Name##_z}
+static const Intrinsic::ID ThreadPositionInThreadgroup[3] =
+    AGX_XYZ(agx_thread_position_in_threadgroup);
+static const Intrinsic::ID ThreadsPerThreadgroup[3] =
+    AGX_XYZ(agx_threads_per_threadgroup);
+static const Intrinsic::ID ThreadPositionInGrid[3] =
+    AGX_XYZ(agx_thread_position_in_grid);
+static const Intrinsic::ID ThreadgroupPositionInGrid[3] =
+    AGX_XYZ(agx_threadgroup_position_in_grid);
+#undef AGX_XYZ
+
+/// The dimension (0 to 2) ID reads, if it is one of the intrinsics XYZ.
+static std::optional<unsigned> dimension(Intrinsic::ID ID,
+                                         ArrayRef<Intrinsic::ID> XYZ) {
+  const Intrinsic::ID *It = find(XYZ, ID);
+  if (It == XYZ.end())
+    return std::nullopt;
+  return It - XYZ.begin();
+}
+
 /// The bounds of the threadgroup's registers for a launch of exactly the
 /// threadgroup shape E ("agx-threads-per-threadgroup", MLIR's
 /// known_block_size): each position below its extent, each size exactly it.
 static std::optional<std::pair<uint64_t, uint64_t>>
 shapeBounds(Intrinsic::ID ID, const std::array<uint64_t, 3> &E) {
-  switch (ID) {
-  case Intrinsic::agx_thread_position_in_threadgroup_x:
-    return std::pair(uint64_t(0), E[0]);
-  case Intrinsic::agx_thread_position_in_threadgroup_y:
-    return std::pair(uint64_t(0), E[1]);
-  case Intrinsic::agx_thread_position_in_threadgroup_z:
-    return std::pair(uint64_t(0), E[2]);
-  case Intrinsic::agx_threads_per_threadgroup_x:
-    return std::pair(E[0], E[0] + 1);
-  case Intrinsic::agx_threads_per_threadgroup_y:
-    return std::pair(E[1], E[1] + 1);
-  case Intrinsic::agx_threads_per_threadgroup_z:
-    return std::pair(E[2], E[2] + 1);
-  default:
-    return std::nullopt;
-  }
+  if (auto D = dimension(ID, ThreadPositionInThreadgroup))
+    return std::pair(uint64_t(0), E[*D]);
+  if (auto D = dimension(ID, ThreadsPerThreadgroup))
+    return std::pair(E[*D], E[*D] + 1);
+  return std::nullopt;
 }
 
 /// The extents "a,b,c" a kernel attribute gives (agx-threads-per-grid,
@@ -177,20 +187,16 @@ static std::optional<std::array<uint64_t, 3>> extents(const Function &F,
 /// [0, extent) of a grid position the kernel's known grid bounds.
 static std::optional<std::pair<uint64_t, uint64_t>>
 gridBounds(const Function &F, Intrinsic::ID ID) {
-  unsigned D;
+  std::optional<unsigned> D;
   StringRef Name;
-  switch (ID) {
-  case Intrinsic::agx_thread_position_in_grid_x: D = 0; Name = "agx-threads-per-grid"; break;
-  case Intrinsic::agx_thread_position_in_grid_y: D = 1; Name = "agx-threads-per-grid"; break;
-  case Intrinsic::agx_thread_position_in_grid_z: D = 2; Name = "agx-threads-per-grid"; break;
-  case Intrinsic::agx_threadgroup_position_in_grid_x: D = 0; Name = "agx-threadgroups-per-grid"; break;
-  case Intrinsic::agx_threadgroup_position_in_grid_y: D = 1; Name = "agx-threadgroups-per-grid"; break;
-  case Intrinsic::agx_threadgroup_position_in_grid_z: D = 2; Name = "agx-threadgroups-per-grid"; break;
-  default:
+  if ((D = dimension(ID, ThreadPositionInGrid)))
+    Name = "agx-threads-per-grid";
+  else if ((D = dimension(ID, ThreadgroupPositionInGrid)))
+    Name = "agx-threadgroups-per-grid";
+  else
     return std::nullopt;
-  }
   if (auto E = extents(F, Name))
-    return std::pair(uint64_t(0), (*E)[D]);
+    return std::pair(uint64_t(0), (*E)[*D]);
   return std::nullopt;
 }
 
@@ -207,28 +213,23 @@ static std::optional<std::pair<uint64_t, uint64_t>>
 upperBounds(const Function &F, Intrinsic::ID ID) {
   if (!AGXUpperBoundRanges)
     return std::nullopt;
-  unsigned D;
+  std::optional<unsigned> D;
   StringRef Role;
-  switch (ID) {
-  case Intrinsic::agx_thread_position_in_threadgroup_x: D = 0; Role = "air.thread_position_in_threadgroup"; break;
-  case Intrinsic::agx_thread_position_in_threadgroup_y: D = 1; Role = "air.thread_position_in_threadgroup"; break;
-  case Intrinsic::agx_thread_position_in_threadgroup_z: D = 2; Role = "air.thread_position_in_threadgroup"; break;
-  case Intrinsic::agx_threadgroup_position_in_grid_x: D = 0; Role = "air.threadgroup_position_in_grid"; break;
-  case Intrinsic::agx_threadgroup_position_in_grid_y: D = 1; Role = "air.threadgroup_position_in_grid"; break;
-  case Intrinsic::agx_threadgroup_position_in_grid_z: D = 2; Role = "air.threadgroup_position_in_grid"; break;
-  case Intrinsic::agx_thread_position_in_grid_x: D = 0; Role = "air.thread_position_in_grid"; break;
-  case Intrinsic::agx_thread_position_in_grid_y: D = 1; Role = "air.thread_position_in_grid"; break;
-  case Intrinsic::agx_thread_position_in_grid_z: D = 2; Role = "air.thread_position_in_grid"; break;
-  default:
+  if ((D = dimension(ID, ThreadPositionInThreadgroup)))
+    Role = "air.thread_position_in_threadgroup";
+  else if ((D = dimension(ID, ThreadgroupPositionInGrid)))
+    Role = "air.threadgroup_position_in_grid";
+  else if ((D = dimension(ID, ThreadPositionInGrid)))
+    Role = "air.thread_position_in_grid";
+  else
     return std::nullopt;
-  }
   Attribute A = F.getFnAttribute((Twine("agx-upper-bounds:") + Role).str());
   if (!A.isStringAttribute())
     return std::nullopt;
   SmallVector<StringRef, 3> Parts;
   A.getValueAsString().split(Parts, ',');
   uint64_t B;
-  if (Parts.size() != 3 || Parts[D].getAsInteger(10, B) || B == 0 ||
+  if (Parts.size() != 3 || Parts[*D].getAsInteger(10, B) || B == 0 ||
       B >= (1ull << 32))
     return std::nullopt;
   return std::pair(uint64_t(0), B);

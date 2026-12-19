@@ -31,11 +31,23 @@ void llvm::setAIRArgName(Argument &A, StringRef Name) {
 }
 
 bool llvm::isCalledFunction(const Function &F) {
-  for (const User *U : F.users())
-    if (auto *CB = dyn_cast<CallBase>(U))
-      if (CB->getCalledOperand() == &F)
-        return true;
-  return false;
+  return any_of(F.users(), [&](const User *U) {
+    auto *CB = dyn_cast<CallBase>(U);
+    return CB && CB->getCalledOperand() == &F;
+  });
+}
+
+bool llvm::isCalledDirectly(const Function &F) {
+  return any_of(F.users(), [&](const User *U) {
+    auto *CB = dyn_cast<CallBase>(U);
+    return CB && CB->getCalledFunction() == &F;
+  });
+}
+
+bool llvm::marksKernels(const Module &M) {
+  return any_of(M, [](const Function &F) {
+    return !F.isDeclaration() && F.hasFnAttribute("air-kernel");
+  });
 }
 
 AIRKernelParams llvm::addKernelParams(
@@ -76,11 +88,9 @@ AIRKernelParams llvm::addKernelParams(
     for (User *U : F->users()) {
       auto *CI = dyn_cast<CallInst>(U);
       if (!CI || CI->getCalledOperand() != F)
-        reportFatalUsageError(("AIR: function '" + F->getName() +
-                               "' needs its kernel's " + Keys[K].Name +
-                               " but is used other than by direct calls")
-                                  .str()
-                                  .c_str());
+        reportFatalUsageError("AIR: function '" + F->getName() +
+                              "' needs its kernel's " + Keys[K].Name +
+                              " but is used other than by direct calls");
       Add(CI->getFunction(), K);
     }
   }

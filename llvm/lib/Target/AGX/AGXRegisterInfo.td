@@ -40,32 +40,23 @@ def sub1_sub2_sub3 : SubRegIndex<96, 32>;
 }
 
 //===----------------------------------------------------------------------===//
-// General purpose registers
+// General purpose and uniform registers
 //===----------------------------------------------------------------------===//
 
-foreach Index = 0...127 in {
-  def R#Index#L : AGXReg<"r"#Index#"l", !mul(Index, 2)>;
-  def R#Index#H : AGXReg<"r"#Index#"h", !add(!mul(Index, 2), 1)>;
+// The 32-bit register `Index` of the bank `n` and its 16-bit halves.
+multiclass AGXReg32<string n, int Index> {
+  def L : AGXReg<n#Index#"l", !mul(Index, 2)>;
+  def H : AGXReg<n#Index#"h", !add(!mul(Index, 2), 1)>;
 
   let SubRegIndices = [lo16, hi16], CoveredBySubRegs = 1 in
-  def R#Index : AGXReg<"r"#Index, !mul(Index, 2),
-                       [!cast<Register>("R"#Index#"L"),
-                        !cast<Register>("R"#Index#"H")]>;
+  def "" : AGXReg<n#Index, !mul(Index, 2),
+                  [!cast<Register>(NAME#"L"), !cast<Register>(NAME#"H")]>;
 }
 
-//===----------------------------------------------------------------------===//
-// Uniform registers
-//===----------------------------------------------------------------------===//
-
-foreach Index = 0...255 in {
-  def U#Index#L : AGXReg<"u"#Index#"l", !mul(Index, 2)>;
-  def U#Index#H : AGXReg<"u"#Index#"h", !add(!mul(Index, 2), 1)>;
-
-  let SubRegIndices = [lo16, hi16], CoveredBySubRegs = 1 in
-  def U#Index : AGXReg<"u"#Index, !mul(Index, 2),
-                       [!cast<Register>("U"#Index#"L"),
-                        !cast<Register>("U"#Index#"H")]>;
-}
+foreach Index = 0...127 in
+defm R#Index : AGXReg32<"r", Index>;
+foreach Index = 0...255 in
+defm U#Index : AGXReg32<"u", Index>;
 
 //===----------------------------------------------------------------------===//
 // Register classes

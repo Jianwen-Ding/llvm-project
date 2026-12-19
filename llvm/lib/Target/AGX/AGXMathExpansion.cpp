@@ -306,7 +306,33 @@ public:
       P = fma(P, Z, k(V));
     return P;
   }
+  /// x + x z p(z): an odd function's polynomial, p's coefficients \p C.
+  Value *oddPoly(Value *X, Value *Z, ArrayRef<double> C) {
+    return fma(mul(poly(Z, C), Z), X, X);
+  }
   Value *abs(Value *X) { return call(Intrinsic::fabs, {X}); }
+  Value *neg(Value *X) { return B.CreateFNeg(X); }
+  /// The hardware's reciprocal.
+  Value *rcp(Value *X) { return call(Intrinsic::agx_rcp, {X}); }
+  /// The correctly rounded reciprocal of \p D from the hardware's \p Y0:
+  /// y0 + y0 (1 - d y0).
+  Value *rcpStep(Value *D, Value *Y0) {
+    return fma(fma(neg(D), Y0, k(1.0)), Y0, Y0);
+  }
+  /// Whether a division is a times the hardware's reciprocal: a half or
+  /// bfloat result (L15-E329, E331; scalars: the reciprocal intrinsic does
+  /// not split).
+  bool divisionByRcp() const {
+    return NarrowResult && HalfFastDivision && !PreciseDivision &&
+           !Ty->isVectorTy();
+  }
+  /// x c as the rounded product and its error (c's own rounding to float
+  /// included).
+  std::pair<Value *, Value *> mulWithError(Value *X, double C) {
+    Value *Hi = mul(X, k(C));
+    Value *Lo = fma(X, k(C), neg(Hi));
+    return {Hi, fma(X, k(C - (double)(float)C), Lo)};
+  }
   Value *copysign(Value *Mag, Value *Sign) {
     return call(Intrinsic::copysign, {Mag, Sign});
   }
@@ -317,7 +343,6 @@ public:
       return hw(Intrinsic::sqrt, X);
     return call(Intrinsic::sqrt, {X});
   }
-  Value *exp(Value *X) { return call(Intrinsic::exp, {X}); }
   Value *expPrecise(Value *X, bool NoOverflow = false) {
     return expHiLo(X, nullptr, /*Bounded=*/false,
                    (ExpMaxDifference && NoOverflow) || noExpOverflow(X));
@@ -365,12 +390,7 @@ public:
   Value *add(Value *A, Value *X) { return B.CreateFAdd(A, X); }
   Value *sub(Value *A, Value *X) { return B.CreateFSub(A, X); }
   Value *div(Value *A, Value *X) {
-    // A half or bfloat result: a times the hardware's reciprocal (L15-E329,
-    // E331; scalars: the reciprocal intrinsic does not split)
-    if (NarrowResult && HalfFastDivision && !PreciseDivision &&
-        !Ty->isVectorTy())
-      return mul(A, B.CreateIntrinsic(Intrinsic::agx_rcp, {Ty}, {X}));
-    return B.CreateFDiv(A, X);
+    return divisionByRcp() ? mul(A, rcp(X)) : B.CreateFDiv(A, X);
   }
 
   /// n / d where the result is used only for d at least 1 (+inf, a NaN)
@@ -381,18 +401,15 @@ public:
   /// (a - 1) / (a + 1): every float input's atan the same, L15-E501). The
   /// division otherwise (a half or bfloat result's reciprocal product).
   Value *quotientAboveOne(Value *N, Value *D) {
-    if ((NarrowResult && HalfFastDivision && !PreciseDivision &&
-         !Ty->isVectorTy()) ||
-        !AtanQuotientStep || !NoDenormals)
+    if (divisionByRcp() || !AtanQuotientStep || !NoDenormals)
       return div(N, D);
-    Value *Y0 = B.CreateIntrinsic(Intrinsic::agx_rcp, {Ty}, {D});
-    Value *Y = fma(fma(B.CreateFNeg(D), Y0, k(1.0)), Y0, Y0);
+    Value *Y = rcpStep(D, rcp(D));
     // (past 2^126, +inf included, the quotient flushes: q0 = n * +0, whose
     // correction's d q0 would be inf * 0 for an infinite d)
     Value *Huge = gt(D, 0x1p126);
     Y = sel(Huge, k(0.0), Y);
     Value *Q0 = mul(N, Y);
-    return sel(Huge, Q0, fma(fma(B.CreateFNeg(D), Q0, N), Y, Q0));
+    return sel(Huge, Q0, fma(fma(neg(D), Q0, N), Y, Q0));
   }
 
   /// atan of a value in [0, inf] or NaN: the argument reduced to
@@ -409,17 +426,16 @@ public:
     Value *X = sel(B.CreateOr(Big, Mid), Q, A);
     Value *Y0 = sel(Big, k(M_PI_2), sel(Mid, k(M_PI_4), k(0.0)));
     Value *Z = mul(X, X);
-    Value *P = poly(Z, {8.05374449538e-2, -1.38776856032e-1, 1.99777106478e-1,
-                        -3.33329491539e-1});
-    return add(Y0, fma(mul(P, Z), X, X));
+    return add(Y0, oddPoly(X, Z,
+                           {8.05374449538e-2, -1.38776856032e-1,
+                            1.99777106478e-1, -3.33329491539e-1}));
   }
 
   /// asin of a value in [0, 0.5].
   Value *asinSmall(Value *A) {
     Value *Z = mul(A, A);
-    Value *P = poly(Z, {4.2163199048e-2, 2.4181311049e-2, 4.5470025998e-2,
-                        7.4953002686e-2, 1.6666752422e-1});
-    return fma(mul(P, Z), A, A);
+    return oddPoly(A, Z, {4.2163199048e-2, 2.4181311049e-2, 4.5470025998e-2,
+                          7.4953002686e-2, 1.6666752422e-1});
   }
 
   /// (1 - a) / 2 for asin's and acos's square root, where it is read for a
@@ -520,11 +536,9 @@ public:
   /// above the flushed range, else 0 (h > 2^124, an infinite h too, whose
   /// reciprocal step would be a NaN), without the general division.
   Value *quarterOver(Value *H) {
-    Value *Y0 = B.CreateIntrinsic(Intrinsic::agx_rcp, {Ty}, {H});
+    Value *Y0 = rcp(H);
     // (a half or bfloat result: no Newton step, L15-E329, E338)
-    Value *Y = NarrowResult && HalfFastHyperbolic
-                   ? Y0
-                   : fma(fma(B.CreateFNeg(H), Y0, k(1.0)), Y0, Y0);
+    Value *Y = NarrowResult && HalfFastHyperbolic ? Y0 : rcpStep(H, Y0);
     // (a half result is infinite from h = 2^16: no select)
     if (HalfResult && HalfFastHyperbolic)
       return mul(k(0.25), Y);
@@ -536,10 +550,8 @@ public:
       PolyDrop = 2;
     Value *A = abs(X);
     Value *Z = mul(X, X);
-    Value *Small = fma(mul(poly(Z, {2.03721912945e-4, 8.33028376239e-3,
-                                    1.66667160211e-1}),
-                           Z),
-                       X, X);
+    Value *Small = oddPoly(
+        X, Z, {2.03721912945e-4, 8.33028376239e-3, 1.66667160211e-1});
     Value *H = halfExp(A);
     Value *Big = copysign(sub(H, quarterOver(H)), X);
     return sel(gt(A, 1.0), Big, Small);
@@ -558,11 +570,8 @@ public:
     Value *A = abs(X);
     Value *Z = mul(X, X);
     Value *Small =
-        fma(mul(poly(Z, {-5.70498872745e-3, 2.06390887954e-2,
-                         -5.37397155531e-2, 1.33314422036e-1,
-                         -3.33332819422e-1}),
-                Z),
-            X, X);
+        oddPoly(X, Z, {-5.70498872745e-3, 2.06390887954e-2, -5.37397155531e-2,
+                       1.33314422036e-1, -3.33332819422e-1});
     // 1 - 2 / (e^2a + 1), which is 1 in float from a = 9 on. 2a is in
     // [0, 18] (or a NaN, which the exponential keeps): its exponential needs
     // no clamp of the argument.
@@ -586,10 +595,8 @@ public:
     // infinite range), without the general division's exponent scaling and
     // special cases.
     Value *D = add(S, k(1.0));
-    Value *Y0 = B.CreateIntrinsic(Intrinsic::agx_rcp, {Ty}, {D});
-    Value *Y = NarrowResult && HalfFastHyperbolic
-                   ? Y0
-                   : fma(fma(B.CreateFNeg(D), Y0, k(1.0)), Y0, Y0);
+    Value *Y0 = rcp(D);
+    Value *Y = NarrowResult && HalfFastHyperbolic ? Y0 : rcpStep(D, Y0);
     // (2 y is exact: one fma, L15-E638)
     Value *Big = copysign(FusedExactScales ? fma(k(-2.0), Y, k(1.0))
                                            : sub(k(1.0), mul(k(2.0), Y)),
@@ -601,13 +608,9 @@ public:
     // A half or bfloat result: one sine-and-cosine expansion (its two-part
     // reduction, E350), every half and bfloat input's tangent the same
     // (L15-E353; the hardware's sin and cos were not)
-    if (NarrowResult && NarrowSinCosReduction) {
-      auto [S, C] = sinAndCos(X, TanQuotientSigns);
-      return div(S, C);
-    }
     // (float: the expansions sin and cos get, as one)
-    if (TanQuotientSigns && !NarrowResult) {
-      auto [S, C] = sinAndCos(X, true);
+    if (NarrowResult ? NarrowSinCosReduction : TanQuotientSigns) {
+      auto [S, C] = sinAndCos(X, TanQuotientSigns);
       return div(S, C);
     }
     return div(call(Intrinsic::sin, {X}), call(Intrinsic::cos, {X}));
@@ -618,11 +621,8 @@ public:
       PolyDrop = 1;
     Value *A = abs(X);
     Value *Z = mul(X, X);
-    Value *Small =
-        fma(mul(poly(Z, {2.0122003309e-2, -4.2699340972e-2, 7.4847586088e-2,
-                         -1.6666288134e-1}),
-                Z),
-            X, X);
+    Value *Small = oddPoly(X, Z, {2.0122003309e-2, -4.2699340972e-2,
+                                  7.4847586088e-2, -1.6666288134e-1});
     // log(2a) = log(a) + ln 2 once a * a + 1 is a * a in float (and before
     // it overflows): one log, of the argument the range picks.
     Value *H = gt(A, 1500.0);
@@ -652,10 +652,8 @@ public:
     Value *A = abs(X);
     Value *Z = mul(X, X);
     Value *Small =
-        fma(mul(poly(Z, {1.81740078349e-1, 8.24370301058e-2, 1.46691431730e-1,
-                         1.99782164500e-1, 3.33337300303e-1}),
-                Z),
-            X, X);
+        oddPoly(X, Z, {1.81740078349e-1, 8.24370301058e-2, 1.46691431730e-1,
+                       1.99782164500e-1, 3.33337300303e-1});
     // (bfloat: the correctly rounded division; the reciprocal of 1 - a
     // underflows for a beyond 2^126, which gave +-inf, not a NaN. half: the
     // same results either way, L15-E339)
@@ -674,12 +672,10 @@ public:
   /// sin(pi r) and cos(pi r) for |r| <= 1/4, with pi r as a rounded
   /// product and its error.
   std::pair<Value *, Value *> sinCosPi(Value *R) {
-    constexpr double PiLo = 3.14159265358979323846 - (double)(float)M_PI;
-    Value *Hi = mul(R, k(M_PI));
-    Value *Lo = fma(R, k(M_PI), B.CreateFNeg(Hi));
-    Lo = fma(R, k(PiLo), Lo);
+    auto [Hi, Lo] = mulWithError(R, M_PI);
     auto [S, C] = sinCosPolys(Hi);
-    return {fma(Lo, C, S), fma(B.CreateFNeg(Lo), S, C)};
+    Value *Sin = fma(Lo, C, S);
+    return {Sin, fma(neg(Lo), S, C)};
   }
 
   Value *sinpi(Value *X) {
@@ -706,7 +702,7 @@ public:
     Value *R3 = sel(UseSin, sub(k(0.5), R2), R2);
     auto [S, C] = sinCosPi(R3);
     Value *V = sel(UseSin, S, C);
-    return sel(Big, B.CreateFNeg(V), V);
+    return sel(Big, neg(V), V);
   }
 
   Value *tanpi(Value *X) {
@@ -736,6 +732,23 @@ public:
   std::pair<Value *, Value *> fastTwoSum(Value *A, Value *X) {
     Value *S = add(A, X);
     return {S, sub(X, sub(S, A))};
+  }
+
+  /// round(x c), ties to even. \p Magic: as x c + 1.5 2^23 - 1.5 2^23, the
+  /// sum's bits (0x4b400000 + the integer) in \p Bits; \p Fused: that sum
+  /// as one fma where the constants are uniforms (the fma reads x and two
+  /// uniforms; with the constants in registers it would read three, no
+  /// faster than the product and sum).
+  Value *roundProduct(Value *X, double C, bool Magic, bool Fused,
+                      Value *&Bits) {
+    if (!Magic)
+      return call(Intrinsic::roundeven, {mul(X, k(C))});
+    Value *M = Fused && AGX::uniformConstantsEnabled()
+                   ? fma(X, k(C), k(12582912.0))
+                   : add(mul(X, k(C)), k(12582912.0));
+    Value *N = sub(M, k(12582912.0));
+    Bits = B.CreateBitCast(M, intTy());
+    return N;
   }
 
   /// 2^i for an i32 i in [-126, 127].
@@ -860,7 +873,7 @@ public:
       // instruction of its own (a select's operand takes no modifier).
       double Bound = FlushedUnderflow ? 87.3365478515625 : 104.0;
       Value *AbsY = cast<Instruction>(Hi)->getOperand(0);
-      C = B.CreateFNeg(B.CreateUnaryIntrinsic(
+      C = neg(B.CreateUnaryIntrinsic(
           Intrinsic::fabs, sel(gt(AbsY, Bound), k(Bound), Y)));
     } else if (NoOverflow && !Bounded && !Lo && FlushedUnderflow) {
       // (E474's +0 bound as the clamp: there the scaled bits are 0x007fffxx,
@@ -874,7 +887,7 @@ public:
       // result, the same value (a NaN y stays a NaN), so that the negation
       // folds into the multiplication's constant and the fma's .neg instead
       // of being an xor (a select's operand takes no modifier).
-      C = B.CreateFNeg(sel(lt(Y, -89.0), k(-89.0),
+      C = neg(sel(lt(Y, -89.0), k(-89.0),
                            sel(gt(Y, 104.0), k(104.0), Y)));
     } else {
       C = Bounded       ? Hi
@@ -882,27 +895,17 @@ public:
                         : sel(gt(Hi, 89.0), k(89.0),
                               sel(lt(Hi, -104.0), k(-104.0), Hi));
     }
-    // (the fma reads x and two uniforms; with the constants in registers it
-    // would read three, no faster than the product and sum)
-    bool Fused = ExpMagicRound && ExpFusedRound && AGX::uniformConstantsEnabled();
-    Value *T = Fused ? nullptr : mul(C, k(M_LOG2E));
-    Value *N, *MagicBits = nullptr;
-    if (ExpMagicRound) {
-      // |t| <= 151: t + 1.5 2^23 rounds to the integer nearest t, ties to
-      // even (1.5 2^23 is even), on the FP pipe instead of the shared
-      // units' rint and convert (L15-E469); n = that - 1.5 2^23 exactly.
-      // (As one fma, the integer nearest x log2(e) unrounded: any n near
-      // it reduces x as well, r staying within a few ulps of ln(2) / 2,
-      // L15-E706.)
-      Value *M = Fused ? fma(C, k(M_LOG2E), k(12582912.0))
-                               : add(T, k(12582912.0));
-      N = sub(M, k(12582912.0));
-      MagicBits = B.CreateBitCast(M, intTy());
-    } else {
-      N = call(Intrinsic::roundeven, {T});
-    }
-    Value *R = fma(B.CreateFNeg(N), k(0.693359375), C);
-    R = fma(B.CreateFNeg(N), k(-2.12194440e-4), R);
+    // |t| <= 151: t + 1.5 2^23 rounds to the integer nearest t, ties to
+    // even (1.5 2^23 is even), on the FP pipe instead of the shared
+    // units' rint and convert (L15-E469); n = that - 1.5 2^23 exactly.
+    // (As one fma, the integer nearest x log2(e) unrounded: any n near
+    // it reduces x as well, r staying within a few ulps of ln(2) / 2,
+    // L15-E706.)
+    Value *MagicBits = nullptr;
+    Value *N =
+        roundProduct(C, M_LOG2E, ExpMagicRound, ExpFusedRound, MagicBits);
+    Value *R = fma(neg(N), k(0.693359375), C);
+    R = fma(neg(N), k(-2.12194440e-4), R);
     // e^(hi + lo) of an unbounded hi (pow): lo as 0 where |hi| >= 89 (or a
     // NaN). There the clamped hi alone overflows (e^89 > the largest float)
     // or flushes (below -89 the result is below 2^-126), so the result's
@@ -948,13 +951,13 @@ public:
     Value *Y;
     if (BelowMax) {
       if (NegatedClamp && match(X, m_FNeg(m_Value(Y))))
-        return B.CreateFNeg(sel(gt(Y, -Lo), k(-Lo), Y));
+        return neg(sel(gt(Y, -Lo), k(-Lo), Y));
       return sel(lt(X, Lo), k(Lo), X);
     }
     // -y: y clamped to the mirrored bounds, then negated (as in expHiLo),
     // so that the negation folds into the multiplications that follow.
     if (NegatedClamp && match(X, m_FNeg(m_Value(Y))))
-      return B.CreateFNeg(sel(lt(Y, -Hi), k(-Hi), sel(gt(Y, -Lo), k(-Lo), Y)));
+      return neg(sel(lt(Y, -Hi), k(-Hi), sel(gt(Y, -Lo), k(-Lo), Y)));
     return sel(gt(X, Hi), k(Hi), sel(lt(X, Lo), k(Lo), X));
   }
 
@@ -989,14 +992,10 @@ public:
       // f ln 2 as a rounded product and its error (L15-E340)
       Value *N = call(Intrinsic::roundeven, {X});
       Value *F = sub(X, N);
-      Value *H = mul(F, k(M_LN2));
-      Value *L = fma(F, k(M_LN2), B.CreateFNeg(H));
-      L = fma(F, k(M_LN2 - (double)(float)M_LN2), L);
+      auto [H, L] = mulWithError(F, M_LN2);
       return ldexp(expCore(add(H, L)), N);
     }
-    Value *Hi = mul(X, k(M_LN2));
-    Value *Lo = fma(X, k(M_LN2), B.CreateFNeg(Hi));
-    Lo = fma(X, k(M_LN2 - (double)(float)M_LN2), Lo);
+    auto [Hi, Lo] = mulWithError(X, M_LN2);
     return expHiLo(Hi, Lo, /*Bounded=*/true, BelowMax, false, AB);
   }
   Value *exp10Precise(Value *X, bool NoOverflow = false) {
@@ -1008,9 +1007,7 @@ public:
     ArgBounds AB = boundsByArg(X, 38.53184127807617, -37.92978286743164);
     if (!AB.Arg)
       X = clampArg(X, -46.0, 38.6, BelowMax);
-    Value *Hi = mul(X, k(LN10));
-    Value *Lo = fma(X, k(LN10), B.CreateFNeg(Hi));
-    Lo = fma(X, k(LN10 - (double)(float)LN10), Lo);
+    auto [Hi, Lo] = mulWithError(X, LN10);
     return expHiLo(Hi, Lo, /*Bounded=*/true, BelowMax, false, AB);
   }
 
@@ -1033,29 +1030,23 @@ public:
     // below give for every positive finite x (L15-E615).
     // Doubled, which shifts the sign out (no and of |x|'s, one iadd with its
     // shift): the exponent field from bit 24, the mantissa from bit 1.
-    Value *E;
+    Value *Field;
     if (LogOffsetSplit) {
       Bits = B.CreateAdd(B.CreateShl(Bits, ki(1)),
                          ki(2 * (0x3f800000 - 0x3f3504f4)));
-      Value *Field = B.CreateLShr(Bits, ki(24));
-      E = LogExponentByAdd
-              ? add(B.CreateBitCast(B.CreateOr(Field, ki(0x4b000000)), Ty),
-                    k(-8388735.0))
-              : B.CreateSIToFP(B.CreateSub(Field, ki(127)), Ty);
+      Field = B.CreateLShr(Bits, ki(24));
     } else {
+      Field = B.CreateLShr(Bits, ki(23));
+      if (LogExponentByAdd)
+        Field = B.CreateAnd(Field, ki(0xff));
+    }
     // (the biased exponent field under 2^23's bits is the float 2^23 + e;
     // less 2^23 + 127 exactly: L15-E614)
-    E =
+    Value *E =
         LogExponentByAdd
-            ? add(B.CreateBitCast(
-                      B.CreateOr(B.CreateAnd(B.CreateLShr(Bits, ki(23)),
-                                             ki(0xff)),
-                                 ki(0x4b000000)),
-                      Ty),
+            ? add(B.CreateBitCast(B.CreateOr(Field, ki(0x4b000000)), Ty),
                   k(-8388735.0))
-            : B.CreateSIToFP(
-                  B.CreateSub(B.CreateLShr(Bits, ki(23)), ki(127)), Ty);
-    }
+            : B.CreateSIToFP(B.CreateSub(Field, ki(127)), Ty);
     if (Tiny)
       E = sel(Tiny, sub(E, k(23.0)), E);
     Value *M;
@@ -1140,7 +1131,7 @@ public:
     Value *AX = abs(X);
     auto [LHi, LLo] = logHiLo(AX);
     Value *Hi = mul(Y, LHi);
-    Value *Lo = fma(Y, LHi, B.CreateFNeg(Hi));
+    Value *Lo = fma(Y, LHi, neg(Hi));
     Lo = fma(Y, LLo, Lo);
     Value *R = expHiLo(Hi, Lo);
     // log(0) = -inf and log(inf) = inf: the product is +-inf (or NaN for a
@@ -1175,7 +1166,7 @@ public:
         APFloat HT = H;
         HT.roundToIntegral(APFloat::rmTowardZero);
         if (HT.compare(H) != APFloat::cmpEqual)
-          R = sel(lt(copysign(k(1.0), X), 0.0), B.CreateFNeg(R), R);
+          R = sel(lt(copysign(k(1.0), X), 0.0), neg(R), R);
         return sel(B.CreateFCmpUNO(X, X), k(NAN), R);
       }
       return sel(B.CreateAnd(B.CreateFCmpULT(X, k(0.0)),
@@ -1189,7 +1180,7 @@ public:
     Value *YOdd = B.CreateAnd(
         YInt, B.CreateFCmpONE(call(Intrinsic::trunc, {Half}), Half));
     Value *Neg = lt(copysign(k(1.0), X), 0.0);
-    R = sel(B.CreateAnd(Neg, YOdd), B.CreateFNeg(R), R);
+    R = sel(B.CreateAnd(Neg, YOdd), neg(R), R);
     Value *YFinite = B.CreateFCmpOLT(abs(Y), k(INFINITY));
     Value *NegFinite = B.CreateAnd(lt(X, 0.0), gt(X, -INFINITY));
     R = sel(B.CreateAnd(B.CreateAnd(NegFinite, YFinite), B.CreateNot(YInt)),
@@ -1206,10 +1197,8 @@ public:
   /// sin(r) and cos(r) for |r| <= pi / 4 (Cephes sinf and cosf).
   std::pair<Value *, Value *> sinCosPolys(Value *R) {
     Value *Z = mul(R, R);
-    Value *S = fma(mul(poly(Z, {-1.9515295891e-4, 8.3321608736e-3,
-                                -1.6666654611e-1}),
-                       Z),
-                   R, R);
+    Value *S = oddPoly(
+        R, Z, {-1.9515295891e-4, 8.3321608736e-3, -1.6666654611e-1});
     // (fma(z, fma(z, p, -1/2), 1): two fmas of two registers and a
     // constant, where z^2, 1 - z / 2 and their fma of three registers took
     // four cycles; fewer results an ulp off, L15-E705)
@@ -1229,25 +1218,16 @@ public:
   /// -(c / s) there and s / c elsewhere, and (-c) / s is -(c / s) exactly
   /// (L15-E503).
   std::pair<Value *, Value *> sinAndCos(Value *X, bool ForQuotient = false) {
-    bool Fused = SinCosMagicRound && SinCosFusedRound &&
-                 AGX::uniformConstantsEnabled();
-    Value *T = Fused ? nullptr : mul(X, k(M_2_PI));
-    Value *J, *QBits = nullptr;
-    if (SinCosMagicRound) {
-      // Where |x| < 2^22 (the expansion's range; beyond, the hardware's is
-      // taken) |t| < 2^22: j = t + 1.5 2^23 - 1.5 2^23 rounds to even as
-      // rint does, and the sum's bits are 0x4b400000 + j, whose low two
-      // bits are the quadrant's (L15-E470).
-      // (as one fma, as expf's: j the integer nearest x 2 / pi unrounded,
-      // L15-E707)
-      Value *M = Fused ? fma(X, k(M_2_PI), k(12582912.0))
-                                  : add(T, k(12582912.0));
-      J = sub(M, k(12582912.0));
-      QBits = B.CreateBitCast(M, intTy());
-    } else {
-      J = call(Intrinsic::roundeven, {T});
-    }
-    Value *NJ = B.CreateFNeg(J);
+    // Where |x| < 2^22 (the expansion's range; beyond, the hardware's is
+    // taken) |t| < 2^22: j = t + 1.5 2^23 - 1.5 2^23 rounds to even as
+    // rint does, and the sum's bits are 0x4b400000 + j, whose low two
+    // bits are the quadrant's (L15-E470).
+    // (as one fma, as expf's: j the integer nearest x 2 / pi unrounded,
+    // L15-E707)
+    Value *QBits = nullptr;
+    Value *J =
+        roundProduct(X, M_2_PI, SinCosMagicRound, SinCosFusedRound, QBits);
+    Value *NJ = neg(J);
     Value *R = fma(NJ, k(1.57079637050628662109375), X);
     R = fma(NJ, k(-4.371139000189375e-8), R);
     // (a bfloat result: pi / 2 in two parts, every bfloat's sin and cos the
@@ -1271,11 +1251,10 @@ public:
               ? B.CreateICmpSLT(B.CreateShl(Q1, ki(30)), ki(0))
               : B.CreateICmpNE(B.CreateAnd(Q1, ki(2)), ki(0));
       Value *V = Swap ? sel(Odd, S, C) : sel(Odd, C, S);
-      return sel(Minus, B.CreateFNeg(V), V);
+      return sel(Minus, neg(V), V);
     };
     auto Hw = [&](Intrinsic::ID ID) {
-      Value *V = B.CreateIntrinsic(ID, {Ty}, {X});
-      cast<Instruction>(V)->setHasApproxFunc(true);
+      Value *V = hw(ID, X);
       // (for |x| from 2^22 only: AGXCodeGenPrepare branches around it)
       cast<Instruction>(V)->setMetadata("agx.rare",
                                         MDNode::get(B.getContext(), {}));
@@ -1285,7 +1264,7 @@ public:
       Value *Odd = B.CreateICmpNE(B.CreateAnd(Q, ki(1)), ki(0));
       // (both before the selects of the range: AGXRareFallbacks moves the
       // hardware's into one block)
-      Value *N = sel(Odd, B.CreateFNeg(C), S), *D = sel(Odd, S, C);
+      Value *N = sel(Odd, neg(C), S), *D = sel(Odd, S, C);
       Value *HwN = Hw(Intrinsic::sin), *HwD = Hw(Intrinsic::cos);
       return {sel(Small, N, HwN), sel(Small, D, HwD)};
     }

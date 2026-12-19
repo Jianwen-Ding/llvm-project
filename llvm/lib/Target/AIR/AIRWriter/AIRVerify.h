@@ -16,6 +16,7 @@
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/Twine.h"
 #include "llvm/IR/PassManager.h"
 #include <string>
 
@@ -40,6 +41,9 @@ SmallVector<std::string, 4> verifyAIR(const Module &M, AIRForm Form,
 /// Whether Bytes reads back as a module that LLVM's verifier accepts. Empty if
 /// so, else what is wrong.
 std::string verifyAIRBitcode(ArrayRef<uint8_t> Bytes);
+
+/// The writer's fatal error for a module the device would reject.
+[[noreturn]] void reportDeviceRejection(const Twine &Why);
 
 } // namespace metal
 

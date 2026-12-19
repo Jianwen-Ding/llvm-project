@@ -104,28 +104,20 @@ void AGXInstPrinter::printALUSrc(const MCInst *MI, unsigned OpNo, bool IsFloat,
   printFlag(O, Mods, AGX::SRC_MOD_SX, "sx");
 }
 
-#define AGX_INT_SRC_PRINTER(Kind)                                              \
+#define AGX_SRC_PRINTER(Kind, IsFloat)                                         \
   void AGXInstPrinter::print##Kind(const MCInst *MI, unsigned OpNo,            \
                                    const MCSubtargetInfo &, raw_ostream &O) {  \
-    printALUSrc(MI, OpNo, /*IsFloat=*/false, O);                               \
+    printALUSrc(MI, OpNo, IsFloat, O);                                         \
   }
-AGX_INT_SRC_PRINTER(Src)
-AGX_INT_SRC_PRINTER(Src64)
-AGX_INT_SRC_PRINTER(Src16)
-AGX_INT_SRC_PRINTER(SrcSX)
-AGX_INT_SRC_PRINTER(SrcSX64)
-AGX_INT_SRC_PRINTER(CmpselSrc)
-#undef AGX_INT_SRC_PRINTER
-
-void AGXInstPrinter::printSrcF(const MCInst *MI, unsigned OpNo,
-                               const MCSubtargetInfo &, raw_ostream &O) {
-  printALUSrc(MI, OpNo, /*IsFloat=*/true, O);
-}
-
-void AGXInstPrinter::printSrcF16(const MCInst *MI, unsigned OpNo,
-                                 const MCSubtargetInfo &, raw_ostream &O) {
-  printALUSrc(MI, OpNo, /*IsFloat=*/true, O);
-}
+AGX_SRC_PRINTER(Src, false)
+AGX_SRC_PRINTER(Src64, false)
+AGX_SRC_PRINTER(Src16, false)
+AGX_SRC_PRINTER(SrcSX, false)
+AGX_SRC_PRINTER(SrcSX64, false)
+AGX_SRC_PRINTER(CmpselSrc, false)
+AGX_SRC_PRINTER(SrcF, true)
+AGX_SRC_PRINTER(SrcF16, true)
+#undef AGX_SRC_PRINTER
 
 void AGXInstPrinter::printDst(const MCInst *MI, unsigned OpNo,
                               const MCSubtargetInfo &, raw_ostream &O) {
@@ -184,17 +176,21 @@ static void printEnum(raw_ostream &O, StringRef Name, int64_t Value) {
     O << Name;
 }
 
-void AGXInstPrinter::printICond(const MCInst *MI, unsigned OpNo,
-                                const MCSubtargetInfo &, raw_ostream &O) {
-  int64_t CC = MI->getOperand(OpNo).getImm();
-  printEnum(O, AGX::getICondName(CC), CC);
-}
-
-void AGXInstPrinter::printFCond(const MCInst *MI, unsigned OpNo,
-                                const MCSubtargetInfo &, raw_ostream &O) {
-  int64_t CC = MI->getOperand(OpNo).getImm();
-  printEnum(O, AGX::getFCondName(CC), CC);
-}
+// The value's name, or the number where it has none.
+#define AGX_ENUM_PRINTER(Kind)                                                 \
+  void AGXInstPrinter::print##Kind(const MCInst *MI, unsigned OpNo,            \
+                                   const MCSubtargetInfo &, raw_ostream &O) {  \
+    int64_t V = MI->getOperand(OpNo).getImm();                                 \
+    printEnum(O, AGX::get##Kind##Name(V), V);                                  \
+  }
+AGX_ENUM_PRINTER(ICond)
+AGX_ENUM_PRINTER(FCond)
+AGX_ENUM_PRINTER(ConvertMode)
+AGX_ENUM_PRINTER(RoundMode)
+AGX_ENUM_PRINTER(MemFormat)
+AGX_ENUM_PRINTER(MemMask)
+AGX_ENUM_PRINTER(AtomicOp)
+#undef AGX_ENUM_PRINTER
 
 void AGXInstPrinter::printICond3(const MCInst *MI, unsigned OpNo,
                                  const MCSubtargetInfo &STI, raw_ostream &O) {
@@ -206,40 +202,9 @@ void AGXInstPrinter::printFCond3(const MCInst *MI, unsigned OpNo,
   printFCond(MI, OpNo, STI, O);
 }
 
-void AGXInstPrinter::printConvertMode(const MCInst *MI, unsigned OpNo,
-                                      const MCSubtargetInfo &, raw_ostream &O) {
-  int64_t V = MI->getOperand(OpNo).getImm();
-  printEnum(O, AGX::getConvertModeName(V), V);
-}
-
-void AGXInstPrinter::printRoundMode(const MCInst *MI, unsigned OpNo,
-                                    const MCSubtargetInfo &, raw_ostream &O) {
-  int64_t V = MI->getOperand(OpNo).getImm();
-  printEnum(O, AGX::getRoundModeName(V), V);
-}
-
-void AGXInstPrinter::printMemFormat(const MCInst *MI, unsigned OpNo,
-                                    const MCSubtargetInfo &, raw_ostream &O) {
-  int64_t V = MI->getOperand(OpNo).getImm();
-  printEnum(O, AGX::getMemFormatName(V), V);
-}
-
-void AGXInstPrinter::printMemMask(const MCInst *MI, unsigned OpNo,
-                                  const MCSubtargetInfo &, raw_ostream &O) {
-  int64_t V = MI->getOperand(OpNo).getImm();
-  std::string Name = AGX::getMemMaskName(V);
-  printEnum(O, Name, V);
-}
-
 void AGXInstPrinter::printSignedness(const MCInst *MI, unsigned OpNo,
                                      const MCSubtargetInfo &, raw_ostream &O) {
   O << (MI->getOperand(OpNo).getImm() ? "unsigned" : "signed");
-}
-
-void AGXInstPrinter::printAtomicOp(const MCInst *MI, unsigned OpNo,
-                                   const MCSubtargetInfo &, raw_ostream &O) {
-  int64_t V = MI->getOperand(OpNo).getImm();
-  printEnum(O, AGX::getAtomicOpName(V), V);
 }
 
 void AGXInstPrinter::printSpecialReg(const MCInst *MI, unsigned OpNo,

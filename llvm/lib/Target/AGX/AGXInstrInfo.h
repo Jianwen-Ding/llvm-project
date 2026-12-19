@@ -28,10 +28,6 @@ class AGXInstrInfo final : public AGXGenInstrInfo {
   const AGXRegisterInfo RI;
   const AGXSubtarget &ST;
 
-  void copy32(MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
-              const DebugLoc &DL, MCRegister Dst, MCRegister Src,
-              bool KillSrc) const;
-
 public:
   explicit AGXInstrInfo(const AGXSubtarget &ST);
 

@@ -82,7 +82,8 @@ bool AGXSinkRemat::runOnMachineFunction(MachineFunction &MF) {
       for (MachineOperand &MO : MRI.use_nodbg_operands(Reg)) {
         MachineInstr &User = *MO.getParent();
         MachineBasicBlock *UB = User.getParent();
-        if (User.isPHI() || User.isTerminator() || UB == &MBB || MLI.getLoopDepth(UB) > Depth)
+        if (User.isPHI() || User.isTerminator() || UB == &MBB ||
+            MLI.getLoopDepth(UB) > Depth)
           continue;
         Uses[UB].push_back(&MO);
       }

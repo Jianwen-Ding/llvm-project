@@ -32,7 +32,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
-#include "Utils/AGXBaseInfo.h"
+#include "AGXIRUtils.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Dominators.h"
@@ -162,9 +162,8 @@ bool AGXHoistGuardedLoads::runOnLoop(
     if (!std::exchange(BeforeFound, true))
       for (DomTreeNode *N = DT.getNode(Header)->getIDom(); N; N = N->getIDom())
         for (Instruction &I : *N->getBlock())
-          if (auto *LI = dyn_cast<LoadInst>(&I))
-            if (LI->isSimple())
-              Before.push_back(LI);
+          if (auto *LI = dyn_cast<LoadInst>(&I); LI && LI->isSimple())
+            Before.push_back(LI);
     return Before;
   };
 
@@ -191,10 +190,8 @@ bool AGXHoistGuardedLoads::runOnLoop(
       continue;
     SmallVector<LoadInst *, 4> Loads;
     for (Instruction &I : *B)
-      if (auto *LI = dyn_cast<LoadInst>(&I))
-        if (LI->isSimple() &&
-            LI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS)
-          Loads.push_back(LI);
+      if (AGX::isSimpleDeviceLoad(I))
+        Loads.push_back(cast<LoadInst>(&I));
     for (LoadInst *LI : Loads) {
       Value *Ptr = LI->getPointerOperand();
       const DataLayout &DL = LI->getDataLayout();
@@ -276,9 +273,7 @@ static bool flattenHoistedGuard(BasicBlock *Body) {
   Value *InnerCond = Inner->getCondition();
   Value *Combined = B.CreateSelect(
       OuterSkips,
-      ConstantInt::get(Type::getInt1Ty(B.getContext()),
-                       Inner->getSuccessor(0) == Skip),
-      InnerCond, "agx.skip");
+      B.getInt1(Inner->getSuccessor(0) == Skip), InnerCond, "agx.skip");
   Inner->setCondition(Combined);
   UncondBrInst::Create(Body, Outer->getIterator());
   Outer->eraseFromParent();
@@ -294,9 +289,8 @@ bool AGXHoistGuardedLoads::runOnFunction(Function &F) {
   LoopInfo &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
   bool Changed = false;
   SmallPtrSet<BasicBlock *, 16> HoistedBodies;
-  for (Loop *L : LI.getLoopsInPreorder())
-    if (L->isInnermost())
-      Changed |= runOnLoop(L, DT, HoistedBodies);
+  for (Loop *L : AGX::innermostLoops(LI))
+    Changed |= runOnLoop(L, DT, HoistedBodies);
   for (BasicBlock *Body : HoistedBodies)
     Changed |= flattenHoistedGuard(Body);
   return Changed;

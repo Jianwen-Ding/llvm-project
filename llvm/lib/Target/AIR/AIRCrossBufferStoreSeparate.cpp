@@ -43,7 +43,7 @@
 #include "AIRCrossBufferStoreSeparate.h"
 #include "AIR.h"
 #include "AIRAddressSpaces.h"
-#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Function.h"
@@ -51,7 +51,6 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
-#include "llvm/InitializePasses.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include <functional>
 
@@ -61,9 +60,6 @@ using namespace llvm;
 
 namespace {
 
-// Device (AS1) address space, per the Metal address-space map.
-static constexpr unsigned kDeviceAS = metal::AS::Device;
-
 // Walk a store-pointer expression back through pointer-preserving ops to the
 // reaching base value (ideally an addrspace(1) Argument) and collect the SSA
 // offset that selects the per-thread element. Returns the base; OffsetOut is
@@ -71,44 +67,27 @@ static constexpr unsigned kDeviceAS = metal::AS::Device;
 static Value *traceBaseAndOffset(Value *Ptr, Value *&OffsetOut) {
   OffsetOut = nullptr;
   Value *Cur = Ptr;
-  while (Cur) {
-    if (auto *GEP = dyn_cast<GetElementPtrInst>(Cur)) {
+  while (true) {
+    if (auto *GEP = dyn_cast<GEPOperator>(Cur)) {
       // Capture the last (innermost) non-constant index as the per-thread
       // offset. Element-typed GEPs in this IR are single-index (i64/float/i8).
-      for (Value *Idx : GEP->indices()) {
+      // (Constant-expression GEPs, rare post-prepare, are peeled too.)
+      for (Value *Idx : GEP->indices())
         if (!isa<ConstantInt>(Idx))
           OffsetOut = Idx;
-      }
       Cur = GEP->getPointerOperand();
-      continue;
+    } else if (isa<BitCastInst, AddrSpaceCastInst>(Cur)) {
+      Cur = cast<Instruction>(Cur)->getOperand(0);
+    } else {
+      return Cur;
     }
-    if (auto *BC = dyn_cast<BitCastInst>(Cur)) {
-      Cur = BC->getOperand(0);
-      continue;
-    }
-    if (auto *ASC = dyn_cast<AddrSpaceCastInst>(Cur)) {
-      Cur = ASC->getOperand(0);
-      continue;
-    }
-    if (auto *GEPOp = dyn_cast<GEPOperator>(Cur)) {
-      // Constant-expression GEP (rare post-prepare); peel it too.
-      for (Value *Idx : GEPOp->indices())
-        if (!isa<ConstantInt>(Idx))
-          OffsetOut = Idx;
-      Cur = GEPOp->getPointerOperand();
-      continue;
-    }
-    break;
   }
-  return Cur;
 }
 
 // Is this a plain (non-volatile, non-atomic) store to device memory whose
 // pointer reaches a kernel Argument? Fills Base / Offset on success.
 static bool isDeviceArgStore(StoreInst *SI, Value *&Base, Value *&Offset) {
-  if (SI->isVolatile() || !SI->isSimple())
-    return false;
-  if (SI->getPointerAddressSpace() != kDeviceAS)
+  if (!SI->isSimple() || SI->getPointerAddressSpace() != metal::AS::Device)
     return false;
   Base = traceBaseAndOffset(SI->getPointerOperand(), Offset);
   return isa<Argument>(Base);
@@ -126,10 +105,8 @@ static Value *findMaskForOffset(Value *Offset, Instruction *InsertPt) {
   SmallVector<Value *, 3> Cands;
   if (Offset) {
     Cands.push_back(Offset);
-    if (auto *Ext = dyn_cast<CastInst>(Offset))
-      if (Ext->getOpcode() == Instruction::SExt ||
-          Ext->getOpcode() == Instruction::ZExt)
-        Cands.push_back(Ext->getOperand(0));
+    if (isa<SExtInst, ZExtInst>(Offset))
+      Cands.push_back(cast<CastInst>(Offset)->getOperand(0));
   }
   for (Value *Off : Cands) {
     // The offset SSA is typically an `or disjoint`/`shl` chain; the in-bounds
@@ -145,9 +122,9 @@ static Value *findMaskForOffset(Value *Offset, Instruction *InsertPt) {
         continue;
       // Defined before the store (entry-block icmp dominates everything; an
       // icmp in the same block must precede the store).
-      if (IC->getParent() == &IC->getFunction()->getEntryBlock())
-        return IC;
-      if (IC->getParent() == InsertPt->getParent() && IC->comesBefore(InsertPt))
+      if (IC->getParent() == &IC->getFunction()->getEntryBlock() ||
+          (IC->getParent() == InsertPt->getParent() &&
+           IC->comesBefore(InsertPt)))
         return IC;
     }
   }
@@ -175,12 +152,10 @@ static Value *findMaskForOffset(Value *Offset, Instruction *InsertPt) {
 static BasicBlock *guardStoreGroup(ArrayRef<StoreInst *> Group, Value *Guard) {
   assert(!Group.empty() && "empty store group");
   BasicBlock *Pre = Group.front()->getParent();
-  // Anchor the hoist at the EARLIEST store in program order (the safety check
-  // in the caller guarantees every store's value is defined before this point).
+  // Anchor the hoist at the EARLIEST store in program order, the group's first
+  // (the safety check in the caller guarantees every store's value is defined
+  // before this point).
   Instruction *At = Group.front();
-  for (StoreInst *SI : Group)
-    if (SI->comesBefore(At))
-      At = SI;
 
   // Split before the first store of the group: [At .. end) -> Tail. Then peel a
   // fresh empty StoreBB between Pre and Tail to hold exactly the group's
@@ -191,8 +166,7 @@ static BasicBlock *guardStoreGroup(ArrayRef<StoreInst *> Group, Value *Guard) {
 
   // Pre: replace the unconditional branch (to Tail) with a guarded branch.
   Instruction *PreTerm = Pre->getTerminator();
-  IRBuilder<> B(PreTerm);
-  B.CreateCondBr(Guard, StoreBB, Tail);
+  IRBuilder<>(PreTerm).CreateCondBr(Guard, StoreBB, Tail);
   PreTerm->eraseFromParent();
 
   // Move each conflicting store into StoreBB, preserving the group's relative
@@ -207,7 +181,6 @@ static BasicBlock *guardStoreGroup(ArrayRef<StoreInst *> Group, Value *Guard) {
   // Move shared instructions at most once across the whole group (a duplicated
   // output's value glue feeds several of the group's stores).
   SmallPtrSet<Instruction *, 16> Moved;
-  IRBuilder<> SB(StoreBB);
   for (StoreInst *SI : Group) {
     // Collect the pure operand chain (pointer + value) living in Tail by a
     // small DFS, then move it in dependency order (operands before users).
@@ -247,8 +220,7 @@ static BasicBlock *guardStoreGroup(ArrayRef<StoreInst *> Group, Value *Guard) {
     SI->moveBefore(*StoreBB, StoreBB->end());
   }
   // Terminate StoreBB into Tail.
-  SB.SetInsertPoint(StoreBB);
-  SB.CreateBr(Tail);
+  IRBuilder<>(StoreBB).CreateBr(Tail);
   return Tail;
 }
 
@@ -263,45 +235,38 @@ static bool separateInFunction(Function &F) {
   while (!Worklist.empty()) {
     BasicBlock *BB = Worklist.pop_back_val();
 
-    // Collect device-arg stores in this block, in program order, with their
-    // (base, offset).
-    struct Rec {
-      StoreInst *SI;
-      Value *Base;
-      Value *Offset;
+    // Group the device-arg stores of this block BY OFFSET SSA, in program
+    // order. Two device stores conflict when they share the same per-thread
+    // offset value but target DIFFERENT base args (the same per-thread slot in
+    // >=2 buffers — the AGX coalescing trigger). Each such offset group gets
+    // ITS OWN predicated block guarded by ITS OWN in-bounds mask, so a store
+    // under a different predicate is never forced under the wrong guard.
+    // Process one group per scan, then re-scan the continuation (which now
+    // holds the remaining stores) for the next group.
+    struct OffsetGroup {
+      SmallVector<StoreInst *, 4> Stores;
+      Value *Base = nullptr;
+      bool CrossBuffer = false;
     };
-    SmallVector<Rec, 8> Stores;
-    for (Instruction &I : *BB)
-      if (auto *SI = dyn_cast<StoreInst>(&I)) {
-        Value *Base, *Offset;
-        if (isDeviceArgStore(SI, Base, Offset))
-          Stores.push_back({SI, Base, Offset});
-      }
-    if (Stores.size() < 2)
-      continue;
-
-    // Group conflicting stores BY OFFSET SSA. Two device stores conflict when
-    // they share the same per-thread offset value but target DIFFERENT base
-    // args (the same per-thread slot in >=2 buffers — the AGX coalescing
-    // trigger). Each such offset group gets ITS OWN predicated block guarded by
-    // ITS OWN in-bounds mask, so a store under a different predicate is never
-    // forced under the wrong guard. Process one group per scan, then re-scan
-    // the continuation (which now holds the remaining stores) for the next
-    // group.
-    DenseMap<Value *, SmallVector<StoreInst *, 4>> ByOffset;
-    DenseMap<Value *, bool> CrossBuffer;
-    DenseMap<Value *, Value *> AnyBaseForOffset;
-    for (auto &R : Stores) {
-      if (!R.Offset)
+    MapVector<Value *, OffsetGroup> ByOffset;
+    unsigned NumStores = 0;
+    for (Instruction &I : *BB) {
+      auto *SI = dyn_cast<StoreInst>(&I);
+      Value *Base, *Offset;
+      if (!SI || !isDeviceArgStore(SI, Base, Offset))
         continue;
-      auto &Vec = ByOffset[R.Offset];
-      Vec.push_back(R.SI);
-      auto It = AnyBaseForOffset.find(R.Offset);
-      if (It == AnyBaseForOffset.end())
-        AnyBaseForOffset[R.Offset] = R.Base;
-      else if (It->second != R.Base)
-        CrossBuffer[R.Offset] = true;
+      ++NumStores;
+      if (!Offset)
+        continue;
+      OffsetGroup &G = ByOffset[Offset];
+      G.Stores.push_back(SI);
+      if (!G.Base)
+        G.Base = Base;
+      else if (G.Base != Base)
+        G.CrossBuffer = true;
     }
+    if (NumStores < 2)
+      continue;
 
     // Pick one offset group that is genuinely cross-buffer, has a real mask,
     // and is safe to hoist. Hoisting moves the whole group to the position of
@@ -311,26 +276,17 @@ static bool separateInFunction(Function &F) {
     // run) would become a use-before-def -> the AIR writer emits an invalid
     // forward record. Such a group is skipped (left un-separated) rather than
     // miscompiled.
-    SmallVector<Value *, 8> OffsetOrder;
-    for (auto &R : Stores)
-      if (R.Offset && ByOffset.count(R.Offset) &&
-          !llvm::is_contained(OffsetOrder, R.Offset))
-        OffsetOrder.push_back(R.Offset);
-
-    SmallVector<StoreInst *, 4> *Group = nullptr;
+    ArrayRef<StoreInst *> Group;
     Value *Guard = nullptr;
-    for (Value *Offset : OffsetOrder) {
-      auto &Vec = ByOffset[Offset];
-      if (!CrossBuffer.lookup(Offset))
+    for (auto &[Offset, G] : ByOffset) {
+      ArrayRef<StoreInst *> Vec = G.Stores;
+      if (!G.CrossBuffer)
         continue; // single-buffer offset: not the trigger, leave it.
-      Value *G = findMaskForOffset(Offset, Vec.front());
-      if (!G)
-        continue; // no real in-bounds mask: never emit a constant guard.
       // Hoist target = the group's first store (earliest in program order).
       StoreInst *FirstSI = Vec.front();
-      for (StoreInst *SI : Vec)
-        if (SI->comesBefore(FirstSI))
-          FirstSI = SI;
+      Value *Mask = findMaskForOffset(Offset, FirstSI);
+      if (!Mask)
+        continue; // no real in-bounds mask: never emit a constant guard.
       // guardStoreGroup relocates each store along with the pure single-use
       // glue feeding its pointer and value (e.g. a vectorized result's
       // `extractelement`). That keeps dominance EXCEPT when a store's value is
@@ -346,36 +302,30 @@ static bool separateInFunction(Function &F) {
       // multi-use, which is safe precisely because all those uses are hoisted.
       // An impure value, or one consumed by something outside the group (a
       // later non-store use, or a foreign store), cannot be relocated -> skip.
-      auto allUsersInGroup = [&](Instruction *V) {
-        for (User *U : V->users()) {
+      auto AllUsersInGroup = [&](Instruction *V) {
+        return all_of(V->users(), [&](User *U) {
           auto *SU = dyn_cast<StoreInst>(U);
-          if (!SU || !llvm::is_contained(Vec, SU))
-            return false;
-        }
-        return true;
+          return SU && is_contained(Vec, SU);
+        });
       };
-      bool Safe = true;
-      for (StoreInst *SI : Vec) {
+      bool Safe = all_of(Vec, [&](StoreInst *SI) {
         auto *V = dyn_cast<Instruction>(SI->getValueOperand());
-        if (!V || V->getParent() != BB || V->comesBefore(FirstSI))
-          continue; // defined before the hoist point (or non-instr) -> safe.
-        if (V->mayHaveSideEffects() || !allUsersInGroup(V)) {
-          Safe = false;
-          break;
-        }
-      }
+        // Defined before the hoist point (or non-instr) -> safe.
+        return !V || V->getParent() != BB || V->comesBefore(FirstSI) ||
+               (!V->mayHaveSideEffects() && AllUsersInGroup(V));
+      });
       if (!Safe)
         continue; // value-after-store would forward-reference; leave it.
-      Group = &Vec;
-      Guard = G;
+      Group = Vec;
+      Guard = Mask;
       break;
     }
-    if (!Group)
+    if (Group.empty())
       continue;
 
-    // The group's stores are in program order within BB (ByOffset preserves
-    // insertion order per key). Hoist them behind their shared guard.
-    BasicBlock *Cont = guardStoreGroup(*Group, Guard);
+    // Hoist the group's stores (in program order within BB) behind their
+    // shared guard.
+    BasicBlock *Cont = guardStoreGroup(Group, Guard);
     Changed = true;
     // Re-scan the continuation for further offset groups.
     Worklist.push_back(Cont);
@@ -383,32 +333,14 @@ static bool separateInFunction(Function &F) {
   return Changed;
 }
 
-static bool runImpl(Module &M) {
+static bool crossBufferStoreSeparate(Module &M) {
   bool Changed = false;
-  for (Function &F : M) {
-    if (F.isDeclaration())
-      continue;
+  for (Function &F : M)
     Changed |= separateInFunction(F);
-  }
   return Changed;
 }
 
 } // namespace
 
-PreservedAnalyses
-AIRCrossBufferStoreSeparatePass::run(Module &M, ModuleAnalysisManager &AM) {
-  return runImpl(M) ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
-
-bool AIRCrossBufferStoreSeparateLegacy::runOnModule(Module &M) {
-  return runImpl(M);
-}
-
-char AIRCrossBufferStoreSeparateLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRCrossBufferStoreSeparateLegacy, DEBUG_TYPE,
-                "AIR Cross-Buffer Store Separate", false, false)
-
-ModulePass *llvm::createAIRCrossBufferStoreSeparateLegacyPass() {
-  return new AIRCrossBufferStoreSeparateLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRCrossBufferStoreSeparate, crossBufferStoreSeparate,
+                       DEBUG_TYPE, "AIR Cross-Buffer Store Separate")

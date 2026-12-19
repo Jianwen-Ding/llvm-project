@@ -16,8 +16,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGXTargetMachine.h"
-#include "llvm/Transforms/Scalar.h"
-#include "llvm/Transforms/Utils/SimplifyCFGOptions.h"
 #include "AGX.h"
 #include "AGXAliasAnalysis.h"
 #include "AGXMachineFunctionInfo.h"
@@ -53,6 +51,7 @@
 #include "llvm/Transforms/Scalar/Scalarizer.h"
 #include "llvm/Transforms/Scalar/StraightLineStrengthReduce.h"
 #include "llvm/Transforms/Utils.h"
+#include "llvm/Transforms/Utils/SimplifyCFGOptions.h"
 #include "llvm/Transforms/Vectorize/LoadStoreVectorizer.h"
 
 using namespace llvm;
@@ -113,10 +112,6 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAGXTarget() {
   initializeAGXAsmPrinterPass(PR);
 }
 
-static Reloc::Model getEffectiveRelocModel(std::optional<Reloc::Model> RM) {
-  return RM.value_or(Reloc::PIC_);
-}
-
 AGXTargetMachine::AGXTargetMachine(const Target &T, const Triple &TT,
                                    StringRef CPU, StringRef FS,
                                    const TargetOptions &Options,
@@ -124,8 +119,7 @@ AGXTargetMachine::AGXTargetMachine(const Target &T, const Triple &TT,
                                    std::optional<CodeModel::Model> CM,
                                    CodeGenOptLevel OL, bool JIT)
     : CodeGenTargetMachineImpl(T, TT, CPU.empty() ? "generic" : CPU, FS,
-                               Options,
-                               getEffectiveRelocModel(RM),
+                               Options, RM.value_or(Reloc::PIC_),
                                getEffectiveCodeModel(CM, CodeModel::Small),
                                OL),
       TLOF(std::make_unique<TargetLoweringObjectFileELF>()) {
@@ -143,16 +137,13 @@ AGXTargetMachine::getSubtargetImpl(const Function &F) const {
       CPUAttr.isValid() ? CPUAttr.getValueAsString().str() : TargetCPU;
   std::string FS =
       FSAttr.isValid() ? FSAttr.getValueAsString().str() : TargetFS;
-  // The module flag "agx-strict" selects Mesa's instruction forms for every
-  // function of the module.
-  if (const auto *Flag = mdconst::extract_or_null<ConstantInt>(
-          F.getParent()->getModuleFlag("agx-strict")))
-    if (!Flag->isZero())
-      FS = FS.empty() ? "+agx-strict" : FS + ",+agx-strict";
-  if (const auto *Flag = mdconst::extract_or_null<ConstantInt>(
-          F.getParent()->getModuleFlag("agx-checked")))
-    if (!Flag->isZero())
-      FS = FS.empty() ? "+agx-checked" : FS + ",+agx-checked";
+  // The module flags "agx-strict" (Mesa's instruction forms) and
+  // "agx-checked" select their feature for every function of the module.
+  for (const char *Feature : {"agx-strict", "agx-checked"})
+    if (const auto *Flag = mdconst::extract_or_null<ConstantInt>(
+            F.getParent()->getModuleFlag(Feature)))
+      if (!Flag->isZero())
+        FS += (FS.empty() ? "+" : ",+") + std::string(Feature);
 
   auto &I = SubtargetMap[CPU + FS];
   if (!I)
@@ -255,30 +246,6 @@ void AGXTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
           FPM.addPass(AGXAliasVersioningLoopsPass());
         }
       });
-  PB.registerPipelineParsingCallback(
-      [](StringRef Name, FunctionPassManager &FPM,
-         ArrayRef<PassBuilder::PipelineElement>) {
-        if (Name != "agx-stride-loop-versioning")
-          return false;
-        FPM.addPass(AGXStrideLoopVersioningPass());
-        return true;
-      });
-  PB.registerPipelineParsingCallback(
-      [](StringRef Name, FunctionPassManager &FPM,
-         ArrayRef<PassBuilder::PipelineElement>) {
-        if (Name != "agx-wrap-exit-loops")
-          return false;
-        FPM.addPass(AGXWrapExitLoopsPass());
-        return true;
-      });
-  PB.registerPipelineParsingCallback(
-      [](StringRef Name, FunctionPassManager &FPM,
-         ArrayRef<PassBuilder::PipelineElement>) {
-        if (Name != "agx-mark-exps-below-max")
-          return false;
-        FPM.addPass(AGXMarkExpsBelowMaxPass());
-        return true;
-      });
   // Compare-exchange loops of native atomic operations as those operations,
   // where instcombine has cleaned them up.
   PB.registerPeepholeEPCallback(
@@ -289,17 +256,18 @@ void AGXTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
   PB.registerPipelineParsingCallback(
       [this](StringRef Name, FunctionPassManager &FPM,
              ArrayRef<PassBuilder::PipelineElement>) {
-        if (Name != "agx-cmpxchg-loops")
+        if (Name == "agx-stride-loop-versioning")
+          FPM.addPass(AGXStrideLoopVersioningPass());
+        else if (Name == "agx-wrap-exit-loops")
+          FPM.addPass(AGXWrapExitLoopsPass());
+        else if (Name == "agx-mark-exps-below-max")
+          FPM.addPass(AGXMarkExpsBelowMaxPass());
+        else if (Name == "agx-cmpxchg-loops")
+          FPM.addPass(AGXCmpXchgLoopsPass(*this));
+        else if (Name == "agx-alias-version")
+          FPM.addPass(AGXAliasVersioningPass());
+        else
           return false;
-        FPM.addPass(AGXCmpXchgLoopsPass(*this));
-        return true;
-      });
-  PB.registerPipelineParsingCallback(
-      [](StringRef Name, FunctionPassManager &FPM,
-         ArrayRef<PassBuilder::PipelineElement>) {
-        if (Name != "agx-alias-version")
-          return false;
-        FPM.addPass(AGXAliasVersioningPass());
         return true;
       });
   PB.registerPipelineParsingCallback(
@@ -426,6 +394,13 @@ static cl::opt<unsigned> AGXSchedKeepLoadsAhead(
              "original order with its loads first (as agx-sched-original-"
              "order-loads-first, with its occupancy checks)"));
 
+static cl::opt<bool> AGXSchedCoreOccupancyFinal(
+    "agx-sched-core-occupancy-final", cl::init(true), cl::Hidden,
+    cl::desc("A region agx-sched-core-occupancy put back in its original "
+             "order is scheduled freely again at the function's end where "
+             "its free order's SIMD-groups are no fewer than the function's "
+             "most pressed block leaves"));
+
 namespace {
 /// Picks the region's instructions in their order before the first
 /// scheduling (top-down; that order is a topological one of the DAG).
@@ -474,6 +449,13 @@ public:
   void releaseBottomNode(SUnit *) override {}
 };
 
+/// SIMD-groups a core holds for a register count in halves (the launch's
+/// unit of 8, AGX Performance Simulator dispatch.rs).
+static unsigned coreGroups(unsigned H) {
+  H = alignTo(std::max(16u, H), 8);
+  return std::min(96u, 2 * (3328 / (2 * H)));
+}
+
 /// The generic scheduler, but a region whose new order needs more registers
 /// than its original one, enough to cost resident threads (the hardware
 /// allocates registers per thread: AGXSubtarget::maxThreadsForHalves), is
@@ -482,20 +464,6 @@ public:
 /// pressure against the whole register file, not against the occupancy
 /// steps below it: on large straight-line blocks (emulated tensor-core and
 /// matrix operations) their latency ordering kept dozens more values live.
-static cl::opt<bool> AGXSchedCoreOccupancyFinal(
-    "agx-sched-core-occupancy-final", cl::init(true), cl::Hidden,
-    cl::desc("A region agx-sched-core-occupancy put back in its original "
-             "order is scheduled freely again at the function's end where "
-             "its free order's SIMD-groups are no fewer than the function's "
-             "most pressed block leaves"));
-
-/// SIMD-groups a core holds for a register count in halves (the launch's
-/// unit of 8, AGX Performance Simulator dispatch.rs).
-static unsigned coreGroupsForHalves(unsigned H) {
-  H = alignTo(std::max(16u, H), 8);
-  return std::min(96u, 2 * (3328 / (2 * H)));
-}
-
 class AGXScheduleDAGMILive : public ScheduleDAGMILive {
   int GPRSet = -1;
   /// Regions put back in their original order only for the core's
@@ -533,6 +501,14 @@ class AGXScheduleDAGMILive : public ScheduleDAGMILive {
   /// a kept one.
   IntervalPressure P;
   RegPressureTracker RPT{P};
+
+  /// The threads the kernel's threadgroups have: its known maximum, else
+  /// 1024.
+  unsigned threadsPerThreadgroup() const {
+    unsigned N = MF.getFunction().getFnAttributeAsParsedInteger(
+        "agx-max-threads-per-threadgroup", 1024);
+    return N == 0 || N > 1024 ? 1024 : N;
+  }
 
   /// The peak of the 16-bit GPR halves pressure set over the region, in its
   /// current order (live-through values included).
@@ -579,10 +555,6 @@ public:
     // (L15-E239; 1.8 times until a row loop of transcendentals, 48 -> 74
     // halves and 68 -> 40 groups, was seen slower than its original order:
     // row_exp, row_sigmoid, cond_compute, sincos_rows -5%, L15-E761).
-    auto CoreGroups = [](unsigned H) {
-      H = alignTo(std::max(16u, H), 8);
-      return std::min(96u, 2 * (3328 / (2 * H)));
-    };
     unsigned DeviceLoads = 0;
     for (MachineInstr &MI : make_range(RegionBegin, RegionEnd))
       DeviceLoads += isAGXDeviceLoad(MI);
@@ -604,16 +576,13 @@ public:
     // and 58 -> 26 groups; with stores, a row normalization's 58 -> 26 lost
     // 43%; bf16_dot_rows' 58 -> 12, 18%, L15-E753).
     if (Threads && AGXSchedKeepOccupancyNeed) {
-      unsigned Need = MF.getFunction().getFnAttributeAsParsedInteger(
-          "agx-max-threads-per-threadgroup", 1024);
-      if (Need == 0 || Need > 1024)
-        Need = 1024;
+      unsigned Need = threadsPerThreadgroup();
       bool Stores = false;
       for (MachineInstr &MI : make_range(RegionBegin, RegionEnd))
         Stores |= MI.mayStore();
       Threads = Stores || FewLoads ||
-                AGXSchedNeedCut * CoreGroups(After) <
-                    10 * CoreGroups(Before) ||
+                AGXSchedNeedCut * coreGroups(After) <
+                    10 * coreGroups(Before) ||
                 AGXSubtarget::maxThreadsForHalves(After + 16) < Need;
     }
     // (a short region at E761's 1.2 times: swiglu's and permute4d's of 28
@@ -625,7 +594,7 @@ public:
                            ? AGXSchedCoreShortCut
                            : AGXSchedCoreOccupancyCut;
     bool Core = AGXSchedCoreOccupancy && FewLoads &&
-                CoreCut * CoreGroups(After) < 10 * CoreGroups(Before);
+                CoreCut * coreGroups(After) < 10 * coreGroups(Before);
     // (and a region of little but word loads, at a cut of 2 times: a naive
     // matrix product's A and B columns, all issued ahead of their fmas by the
     // free order, 96 -> 40 groups; in order, 55 groups hide them,
@@ -653,13 +622,13 @@ public:
             DeviceStores && 2 * DeviceStores >= DeviceLoads &&
             Index.size() <=
                 AGXSchedCoreManyPerLoad * (DeviceLoads + DeviceStores) &&
-            AGXSchedCoreStoreCut * CoreGroups(After) <
-                10 * CoreGroups(Before) &&
+            AGXSchedCoreStoreCut * coreGroups(After) <
+                10 * coreGroups(Before) &&
             WordLoads();
     Core |= AGXSchedCoreOccupancy && !FewLoads && AGXSchedCoreManyCut &&
             Index.size() <= AGXSchedCoreManyPerLoad * DeviceLoads &&
-            AGXSchedCoreManyCut * CoreGroups(After) <
-                10 * CoreGroups(Before) &&
+            AGXSchedCoreManyCut * coreGroups(After) <
+                10 * coreGroups(Before) &&
             WordLoads();
     // A known grid whose SIMD-groups all reside on one core with the new
     // registers (and whose threadgroups still fit) loses no occupancy
@@ -667,7 +636,7 @@ public:
     // other (L15-E319).
     LLVM_DEBUG(dbgs() << "agx-occupancy decide: loads " << DeviceLoads
                       << " instrs " << Index.size() << " groups "
-                      << CoreGroups(Before) << " -> " << CoreGroups(After)
+                      << coreGroups(Before) << " -> " << coreGroups(After)
                       << " threads " << Threads << " core " << Core << "\n");
     if (AGXSchedKnownGrid && (Threads || Core)) {
       const Function &Fn = MF.getFunction();
@@ -691,7 +660,7 @@ public:
       if (TG && GridThreads &&
           AGXSubtarget::maxThreadsForHalves(After) >= TG &&
           divideCeil(GridThreads, TG) * divideCeil(TG, 32) <=
-              CoreGroups(After))
+              coreGroups(After))
         Threads = Core = false;
     }
     // (all the loads ahead of their readers in the original order, not in
@@ -764,24 +733,21 @@ public:
     Reschedule(LoadsFirst);
     if (LoadsFirst) {
       unsigned H = regionHalves();
-      unsigned Need = MF.getFunction().getFnAttributeAsParsedInteger(
-          "agx-max-threads-per-threadgroup", 1024);
-      if (Need == 0 || Need > 1024)
-        Need = 1024;
+      unsigned Need = threadsPerThreadgroup();
       // (or leaves the core fewer than 28 groups, fewer than before: too few
       // to hide the latency the loads ahead saved: attention decode's 40 ->
       // 26, whose loads ahead gained under E498 and lost once its per-key
       // work shrank, L15-E530; the online softmaxes keep 32 to 46)
       LLVM_DEBUG(dbgs() << "agx-occupancy loads first: halves " << H
-                        << " groups " << CoreGroups(H) << " vs "
-                        << CoreGroups(Before) << "\n");
+                        << " groups " << coreGroups(H) << " vs "
+                        << coreGroups(Before) << "\n");
       auto Bad = [&](unsigned H) {
         return H > Before &&
                (AGXSubtarget::maxThreadsForHalves(H + 16) < Need ||
-                AGXSchedLoadsFirstCut * CoreGroups(H) <
-                    10 * CoreGroups(Before) ||
-                (CoreGroups(H) < AGXSchedLoadsFirstMinGroups &&
-                 CoreGroups(H) < CoreGroups(Before)));
+                AGXSchedLoadsFirstCut * coreGroups(H) <
+                    10 * coreGroups(Before) ||
+                (coreGroups(H) < AGXSchedLoadsFirstMinGroups &&
+                 coreGroups(H) < coreGroups(Before)));
       };
       // (and dropped, the same order with at most 12 loads ahead of their
       // readers, where that one keeps the groups: attention decode's keys
@@ -793,7 +759,7 @@ public:
           Reschedule(true, AGXSchedLoadsFirstLimit);
           unsigned H2 = regionHalves();
           LLVM_DEBUG(dbgs() << "agx-occupancy loads first, limited: halves "
-                            << H2 << " groups " << CoreGroups(H2) << "\n");
+                            << H2 << " groups " << coreGroups(H2) << "\n");
           Done = !Bad(H2);
         }
         if (!Done)
@@ -816,7 +782,7 @@ public:
     if (!Reverts.empty()) {
       unsigned Final = functionHalves();
       for (Reverted &R : Reverts) {
-        if (coreGroupsForHalves(R.FreeHalves) < coreGroupsForHalves(Final))
+        if (coreGroups(R.FreeHalves) < coreGroups(Final))
           continue;
         LLVM_DEBUG(dbgs() << "agx-occupancy final: free again, halves "
                           << R.FreeHalves << " beside " << Final << "\n");
@@ -1011,74 +977,54 @@ public:
       Value *Ptr = getLoadStorePointerOperand(&I);
       if (!Ptr || Ptr->getType()->getPointerAddressSpace() != 1)
         continue;
-      // (index, scale in elements of T) along the chain
-      SmallVector<std::pair<Value *, uint64_t>, 4> Terms;
+      // the indices, in elements of T, along the chain
+      SmallVector<Value *, 4> Terms;
       Type *T = nullptr;
-      uint64_t S = 0;
-      int64_t ConstElems = 0;
+      int64_t S = 0, ConstElems = 0;
       Value *P = Ptr;
       unsigned Geps = 0;
-      bool Ok = true;
-      while (auto *G = dyn_cast<GetElementPtrInst>(P)) {
-        if (G->getNumIndices() != 1) {
-          Ok = false;
-          break;
-        }
-        Value *X = G->getOperand(1);
-        TypeSize GS = DL.getTypeAllocSize(G->getSourceElementType());
-        if (GS.isScalable()) {
-          Ok = false;
-          break;
-        }
-        if (auto *C = dyn_cast<ConstantInt>(X)) {
-          // a constant offset in bytes (or elements of another size)
-          int64_t Bytes = C->getSExtValue() * int64_t(GS.getFixedValue());
-          if (!T) {
-            // (the element type: from the next non-constant gep)
-            ConstElems += Bytes; // bytes until T is known
-          } else {
-            if (Bytes % int64_t(S)) {
-              Ok = false;
-              break;
-            }
-            ConstElems += Bytes / int64_t(S);
+      auto WalkChain = [&] {
+        for (; auto *G = dyn_cast<GetElementPtrInst>(P);
+             ++Geps, P = G->getPointerOperand()) {
+          TypeSize GS = DL.getTypeAllocSize(G->getSourceElementType());
+          if (G->getNumIndices() != 1 || GS.isScalable())
+            return false;
+          Value *X = G->getOperand(1);
+          if (auto *C = dyn_cast<ConstantInt>(X)) {
+            // a constant offset in bytes (or elements of another size):
+            // kept in bytes until T is known, from the next non-constant gep
+            int64_t Bytes = C->getSExtValue() * int64_t(GS.getFixedValue());
+            if (T && Bytes % S)
+              return false;
+            ConstElems += T ? Bytes / S : Bytes;
+            continue;
           }
-        } else {
           if (!T) {
             T = G->getSourceElementType();
             S = GS.getFixedValue();
-            if (!S || ConstElems % int64_t(S)) {
-              Ok = false;
-              break;
-            }
-            ConstElems /= int64_t(S);
-          } else if (GS.getFixedValue() != S) {
-            Ok = false;
-            break;
+            if (!S || ConstElems % S)
+              return false;
+            ConstElems /= S;
+          } else if (int64_t(GS.getFixedValue()) != S) {
+            return false;
           }
-          Terms.push_back({X, 1});
+          Terms.push_back(X);
         }
-        ++Geps;
-        P = G->getPointerOperand();
-      }
-      if (!Ok || !T || Geps < 2 || Terms.size() < 2 || ConstElems < 0)
+        return true;
+      };
+      if (!WalkChain() || !T || Geps < 2 || Terms.size() < 2 || ConstElems < 0)
         continue;
-      // every term non-negative, their sum below 2^32
+      // every term non-negative, their sum below 2^32 (known bits: through
+      // the shifts and additions of the bounded thread positions)
       SimplifyQuery SQ(DL, &I);
       uint64_t Max = uint64_t(ConstElems);
-      for (auto &[X, Sc] : Terms) {
-        // (known bits: through the shifts and additions of the bounded
-        // thread positions)
-        KnownBits K = computeKnownBits(X, SQ);
-        APInt KMax = K.getMaxValue();
-        if (KMax.ugt(UINT32_MAX))
-          Ok = false;
-        else
-          Max += KMax.getZExtValue();
-        if (!Ok || Max > UINT32_MAX)
-          break;
-      }
-      if (!Ok || Max > UINT32_MAX)
+      if (!all_of(Terms, [&](Value *X) {
+            APInt KMax = computeKnownBits(X, SQ).getMaxValue();
+            if (KMax.ugt(UINT32_MAX))
+              return false;
+            Max += KMax.getZExtValue();
+            return Max <= UINT32_MAX;
+          }))
         continue;
       IRBuilder<> B(&I);
       // The low 32 bits of a term, through the operations whose low bits
@@ -1092,13 +1038,10 @@ public:
           return B.getInt32(uint32_t(C->getZExtValue()));
         auto *BO = dyn_cast<BinaryOperator>(X);
         if (D < 6 && BO &&
-            (BO->getOpcode() == Instruction::Add ||
-             BO->getOpcode() == Instruction::Sub ||
-             BO->getOpcode() == Instruction::Mul ||
-             BO->getOpcode() == Instruction::Shl ||
-             BO->getOpcode() == Instruction::And ||
-             BO->getOpcode() == Instruction::Or ||
-             BO->getOpcode() == Instruction::Xor) &&
+            is_contained({Instruction::Add, Instruction::Sub, Instruction::Mul,
+                          Instruction::Shl, Instruction::And, Instruction::Or,
+                          Instruction::Xor},
+                         BO->getOpcode()) &&
             (BO->getOpcode() != Instruction::Shl ||
              (isa<ConstantInt>(BO->getOperand(1)) &&
               cast<ConstantInt>(BO->getOperand(1))->getZExtValue() < 32)))
@@ -1107,7 +1050,7 @@ public:
         return B.CreateTrunc(X, B.getInt32Ty());
       };
       Value *Sum = nullptr;
-      for (auto &[X, Sc] : Terms) {
+      for (Value *X : Terms) {
         Value *X32 = Low(X, 0);
         Sum = Sum ? B.CreateAdd(Sum, X32, "", /*HasNUW=*/true) : X32;
       }
@@ -1293,6 +1236,7 @@ static cl::opt<unsigned> AGXPreISelSimplifyCFG(
              "threshold (0: not run)"));
 
 bool AGXPassConfig::addPreISel() {
+  const bool Opt = getOptLevel() != CodeGenOptLevel::None;
   // The special registers' bounds after loop strength reduction, which
   // would form 64-bit offsets from the bounded indices (EXPERIMENTS.md
   // L14-E1), but before AGXNarrowInductions, which proves counters from
@@ -1300,37 +1244,35 @@ bool AGXPassConfig::addPreISel() {
   addPass(createAGXSpecialRegisterRangesPass());
   // After loop strength reduction, which makes 64-bit counters of PTX's
   // 64-bit address arithmetic.
-  if (getOptLevel() != CodeGenOptLevel::None)
+  if (Opt) {
     addPass(createAGXNarrowInductionsPass());
-  // 64-bit sums of zero-extended 32-bit values in 32-bit words (L15-E678).
-  if (getOptLevel() != CodeGenOptLevel::None)
+    // 64-bit sums of zero-extended 32-bit values in 32-bit words (L15-E678).
     addPass(createAGXSplitWideAccumulatorsPass());
-  // 64-bit byte offsets that remain, of word accesses: a copy with a 32-bit
-  // counter of words, the accesses' index register (L15-E674).
-  if (getOptLevel() != CodeGenOptLevel::None)
+    // 64-bit byte offsets that remain, of word accesses: a copy with a
+    // 32-bit counter of words, the accesses' index register (L15-E674).
     addPass(createAGXWordCounterVersioningPass());
-  // Word accesses at a counter of bytes or halves indexed by a counter of
-  // words, once the counters are 32 bits (L15-E594).
-  if (getOptLevel() != CodeGenOptLevel::None)
+    // Word accesses at a counter of bytes or halves indexed by a counter of
+    // words, once the counters are 32 bits (L15-E594).
     addPass(createAGXWordIndicesPass());
+  }
   // The phis of an if's empty side (left by AGXCodeGenPrepare's merging of
   // || and && conditions) become selects, as SimplifyCFG folds two-entry
   // phis: an if is execution mask operations, which cost more than the
   // speculated selects. Without SimplifyCFG's branch simplification, which
   // would make switches of comparison chains.
-  if (getOptLevel() != CodeGenOptLevel::None && AGXPreISelSimplifyCFG)
+  if (Opt && AGXPreISelSimplifyCFG) {
     addPass(createCFGSimplificationPass(
         SimplifyCFGOptions()
             .bonusInstThreshold(AGXPreISelSimplifyCFG)
             .setSimplifyCondBranch(false)));
-  // (SimplifyCFG ends the blocks of a llvm.trap, noreturn, with unreachable
-  // again: back to branches to the single return, as AGXCodeGenPrepare left
-  // them)
-  if (getOptLevel() != CodeGenOptLevel::None && AGXPreISelSimplifyCFG &&
-      AGXUnifyExitsAfterSimplifyCFG)
-    addPass(createAGXUnifyExitsPass());
+    // (SimplifyCFG ends the blocks of a llvm.trap, noreturn, with
+    // unreachable again: back to branches to the single return, as
+    // AGXCodeGenPrepare left them)
+    if (AGXUnifyExitsAfterSimplifyCFG)
+      addPass(createAGXUnifyExitsPass());
+  }
   // After that SimplifyCFG, which would speculate the fallbacks again.
-  if (getOptLevel() != CodeGenOptLevel::None)
+  if (Opt)
     addPass(createAGXRareFallbacksPass());
   // Bring the CFG into the structured form AGXAnnotateControlFlow expects.
   addPass(createLowerSwitchPass());
@@ -1343,7 +1285,7 @@ bool AGXPassConfig::addPreISel() {
   // Before LCSSA, which would put phis between addresses and their uses.
   addPass(createAGXSinkAddressesPass());
   // After it, which copies address arithmetic next to the accesses.
-  if (getOptLevel() != CodeGenOptLevel::None)
+  if (Opt)
     addPass(createAGXClusterLoopLoadsPass());
   addPass(createLCSSAPass());
   return false;

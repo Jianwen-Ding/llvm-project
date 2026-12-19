@@ -34,6 +34,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGX.h"
+#include "AGXIRUtils.h"
 #include "AGXSubtarget.h"
 #include "AGXTargetMachine.h"
 #include "llvm/ADT/GenericUniformityImpl.h"
@@ -130,31 +131,31 @@ static GlobalVariable *getLocks(Module &M) {
                             GlobalValue::NotThreadLocal, /*AddressSpace=*/1);
 }
 
+/// The type of the value in memory an atomic instruction accesses, or null
+/// if I is not atomic.
+static Type *atomicValueType(const Instruction &I) {
+  if (!I.isAtomic() || isa<FenceInst>(I))
+    return nullptr;
+  if (auto *SI = dyn_cast<StoreInst>(&I))
+    return SI->getValueOperand()->getType();
+  if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I))
+    return CX->getCompareOperand()->getType();
+  return I.getType(); // a load or a read-modify-write
+}
+
 /// The size in bits of the value of a wide atomic instruction, or 0.
 static unsigned wideAtomicSize(const Instruction &I, const DataLayout &DL) {
-  Type *Ty = nullptr;
-  if (auto *LI = dyn_cast<LoadInst>(&I); LI && LI->isAtomic())
-    Ty = LI->getType();
-  else if (auto *SI = dyn_cast<StoreInst>(&I); SI && SI->isAtomic())
-    Ty = SI->getValueOperand()->getType();
-  else if (auto *RMW = dyn_cast<AtomicRMWInst>(&I))
-    Ty = RMW->getType();
-  else if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I))
-    Ty = CX->getCompareOperand()->getType();
+  Type *Ty = atomicValueType(I);
   if (!Ty)
     return 0;
   unsigned Bits = DL.getTypeSizeInBits(Ty);
   return Bits == 64 || Bits == 128 ? Bits : 0;
 }
 
-static Value *getPointer(Instruction &I) {
-  if (auto *LI = dyn_cast<LoadInst>(&I))
-    return LI->getPointerOperand();
-  if (auto *SI = dyn_cast<StoreInst>(&I))
-    return SI->getPointerOperand();
-  if (auto *RMW = dyn_cast<AtomicRMWInst>(&I))
-    return RMW->getPointerOperand();
-  return cast<AtomicCmpXchgInst>(I).getPointerOperand();
+/// Ptr as an integer of its address space's pointer size.
+static Value *addressOf(IRBuilderBase &B, Value *Ptr) {
+  const DataLayout &DL = B.GetInsertBlock()->getDataLayout();
+  return B.CreatePtrToInt(Ptr, DL.getIntPtrType(Ptr->getType()));
 }
 
 /// V (of any type of Bits bits) as an integer, and back.
@@ -300,15 +301,11 @@ expandUniform(Instruction &I, unsigned Bits, Value *Ptr, Value *Lock, Type *ValT
 }
 
 static void expand(Instruction &I, unsigned Bits, GlobalVariable *Locks) {
-  const DataLayout &DL = I.getDataLayout();
   LLVMContext &Ctx = I.getContext();
-  Value *Ptr = getPointer(I);
+  Value *Ptr = AGX::memoryPointerOperand(&I);
   unsigned Words = Bits / 32;
   Type *I32 = Type::getInt32Ty(Ctx);
-  Type *ValTy = isa<StoreInst>(I) ? cast<StoreInst>(I).getValueOperand()->getType()
-                : isa<AtomicCmpXchgInst>(I)
-                    ? cast<AtomicCmpXchgInst>(I).getCompareOperand()->getType()
-                    : I.getType();
+  Type *ValTy = atomicValueType(I);
 
   BasicBlock *Pre = I.getParent();
   BasicBlock *Exit = Pre->splitBasicBlock(I.getIterator(), "wide.atomic.end");
@@ -319,15 +316,14 @@ static void expand(Instruction &I, unsigned Bits, GlobalVariable *Locks) {
   Pre->getTerminator()->setSuccessor(0, Head);
 
   IRBuilder<> B(Pre->getTerminator());
-  unsigned PtrBits = DL.getPointerSizeInBits(Ptr->getType()->getPointerAddressSpace());
-  Value *Addr = B.CreatePtrToInt(Ptr, B.getIntNTy(PtrBits));
+  Value *Addr = addressOf(B, Ptr);
   Value *Slot = B.CreateAnd(B.CreateLShr(Addr, 4), NumLocks - 1);
   Value *Lock = B.CreateInBoundsGEP(Locks->getValueType(), Locks,
                                     {B.getInt64(0), B.CreateZExtOrTrunc(Slot, B.getInt64Ty())});
 
   BasicBlock *UniEnd = nullptr;
   Value *UniResult = nullptr;
-  if (UniformBatch && (isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I))) {
+  if (UniformBatch && isa<AtomicRMWInst, AtomicCmpXchgInst>(I)) {
     // whether the group's active threads all access one address
     Value *Pending = B.CreateIntrinsic(B.getInt32Ty(), Intrinsic::agx_simd_ballot, {B.getTrue()});
     Value *First = B.CreateBinaryIntrinsic(Intrinsic::cttz, Pending, B.getTrue());
@@ -354,13 +350,7 @@ static void expand(Instruction &I, unsigned Bits, GlobalVariable *Locks) {
   auto Word = [&](unsigned K) {
     return B.CreateConstGEP1_32(B.getInt8Ty(), Ptr, 4 * K);
   };
-  Value *Loaded = ConstantInt::get(B.getIntNTy(Bits), 0);
-  for (unsigned K = 0; K < Words; ++K) {
-    Value *W = B.CreateAtomicRMW(AtomicRMWInst::Or, Word(K), B.getInt32(0),
-                                 MaybeAlign(4), AtomicOrdering::Monotonic);
-    W = B.CreateShl(B.CreateZExt(W, B.getIntNTy(Bits)), 32 * K);
-    Loaded = B.CreateOr(Loaded, W);
-  }
+  Value *Loaded = readWide(B, Ptr, Bits);
   Value *Old = fromInt(B, Loaded, ValTy);
   Value *Result = Old;
   Value *New = nullptr;     // the value to store
@@ -466,9 +456,7 @@ static void expandCASBatch(Instruction &I) {
   Value *Shift = nullptr, *WordPtr = Ptr;
   if (Bits == 16) {
     IRBuilder<> SB(Pre->getTerminator());
-    unsigned PB =
-        DL.getPointerSizeInBits(Ptr->getType()->getPointerAddressSpace());
-    Value *Low = SB.CreateAnd(SB.CreatePtrToInt(Ptr, SB.getIntNTy(PB)), 3);
+    Value *Low = SB.CreateAnd(addressOf(SB, Ptr), 3);
     WordPtr = SB.CreateGEP(SB.getInt8Ty(), Ptr, SB.CreateNeg(Low));
     Shift = SB.CreateShl(SB.CreateTrunc(Low, I32), 3);
     A = Align(4);
@@ -613,7 +601,6 @@ static void expandCASBatch(Instruction &I) {
   I.eraseFromParent();
 }
 
-/// An 8- or 16-bit atomic load as an atomic load of its aligned 32-bit word,
 /// Whether RMW is a native 32-bit addition worth aggregating across the SIMD
 /// group (device or generic memory: threadgroup atomics are cheap already).
 static bool isAggregatable(const AtomicRMWInst &RMW, bool FloatOk) {
@@ -660,7 +647,6 @@ static cl::opt<bool> AggregateRoundsUnlikely(
 
 static void expandAggregate(AtomicRMWInst &RMW, bool Uniform, unsigned Rounds) {
   LLVMContext &Ctx = RMW.getContext();
-  const DataLayout &DL = RMW.getDataLayout();
   Type *Ty = RMW.getType();
   Type *I32 = Type::getInt32Ty(Ctx);
   bool Float = Ty->isFloatTy();
@@ -693,10 +679,7 @@ static void expandAggregate(AtomicRMWInst &RMW, bool Uniform, unsigned Rounds) {
   if (!Uniform && AggregateNeighborTest) {
     Plain = BasicBlock::Create(Ctx, "atomic.agg.plain", F, Exit);
     IRBuilder<> PB(Pre->getTerminator());
-    unsigned PtrBits =
-        DL.getPointerSizeInBits(Ptr->getType()->getPointerAddressSpace());
-    Value *Addr = PB.CreateZExtOrTrunc(
-        PB.CreatePtrToInt(Ptr, PB.getIntNTy(PtrBits)), PB.getInt64Ty());
+    Value *Addr = PB.CreateZExtOrTrunc(addressOf(PB, Ptr), PB.getInt64Ty());
     Value *L = PB.CreateIntrinsic(I32,
                                   Intrinsic::agx_thread_index_in_simdgroup, {});
     Value *Before = PB.CreateAnd(PB.CreateAdd(L, PB.getInt32(31)), 31);
@@ -738,9 +721,7 @@ static void expandAggregate(AtomicRMWInst &RMW, bool Uniform, unsigned Rounds) {
   if (Uniform) {
     B.CreateBr(Group);
   } else {
-    unsigned PtrBits = DL.getPointerSizeInBits(Ptr->getType()->getPointerAddressSpace());
-    Value *Addr = B.CreateZExtOrTrunc(B.CreatePtrToInt(Ptr, B.getIntNTy(PtrBits)),
-                                      B.getInt64Ty());
+    Value *Addr = B.CreateZExtOrTrunc(addressOf(B, Ptr), B.getInt64Ty());
     Value *Same = B.CreateICmpEQ(Addr, shuffleWide(B, Addr, First, 64));
     Value *SameMask = B.CreateIntrinsic(I32, Intrinsic::agx_simd_ballot, {Same});
     Multi = B.CreateICmpUGE(B.CreateUnaryIntrinsic(Intrinsic::ctpop, SameMask),
@@ -826,17 +807,15 @@ static void expandAggregate(AtomicRMWInst &RMW, bool Uniform, unsigned Rounds) {
   RMW.eraseFromParent();
 }
 
+/// An 8- or 16-bit atomic load as an atomic load of its aligned 32-bit word,
 /// shifted and truncated: AtomicExpand makes atomic loads compare-and-swaps
 /// and does not widen the narrow ones it makes (instruction selection has no
 /// 8- or 16-bit compare-and-swap).
 static void widenNarrowAtomicLoad(LoadInst &LI) {
   IRBuilder<> B(&LI);
-  const DataLayout &DL = LI.getDataLayout();
   Value *Ptr = LI.getPointerOperand();
-  unsigned PtrBits =
-      DL.getPointerSizeInBits(Ptr->getType()->getPointerAddressSpace());
-  unsigned Bits = DL.getTypeStoreSizeInBits(LI.getType());
-  Value *Low = B.CreateAnd(B.CreatePtrToInt(Ptr, B.getIntNTy(PtrBits)), 3);
+  unsigned Bits = LI.getDataLayout().getTypeStoreSizeInBits(LI.getType());
+  Value *Low = B.CreateAnd(addressOf(B, Ptr), 3);
   Value *Word = B.CreateGEP(B.getInt8Ty(), Ptr, B.CreateNeg(Low));
   LoadInst *W =
       B.CreateAlignedLoad(B.getInt32Ty(), Word, Align(4), LI.isVolatile());
@@ -848,6 +827,28 @@ static void widenNarrowAtomicLoad(LoadInst &LI) {
   LI.replaceAllUsesWith(V);
   LI.eraseFromParent();
 }
+
+namespace {
+/// The uniformity of the values of F as it is when this is made.
+struct Uniformity {
+  DominatorTree DT;
+  CycleInfo CI;
+  TargetTransformInfo TTI;
+  std::optional<UniformityInfo> UI;
+
+  Uniformity(Function &F, const AGXTargetMachine &TM)
+      : DT(F), TTI(TM.getTargetTransformInfo(F)) {
+    CI.compute(F);
+    UI.emplace(DT, CI, &TTI);
+    UI->compute();
+  }
+  /// Whether the address of the read-modify-write or compare-and-swap I
+  /// (the first operand of both) is uniform.
+  bool hasUniformAddress(const Instruction *I) const {
+    return !UI->isDivergentAtUse(I->getOperandUse(0));
+  }
+};
+} // namespace
 
 bool AGXExpandWideAtomics::runOnFunction(Function &F) {
   if (skipFunction(F))
@@ -924,45 +925,30 @@ bool AGXExpandWideAtomics::runOnFunction(Function &F) {
   // (before the CAS loops' analysis: these change the CFG; the uniformity of
   // their addresses is found first)
   if (!Aggregates.empty()) {
-    DominatorTree DT(F);
-    CycleInfo CI;
-    CI.compute(F);
-    TargetTransformInfo TTI = TM->getTargetTransformInfo(F);
-    UniformityInfo UI(DT, CI, &TTI);
-    UI.compute();
+    Uniformity U(F, *TM);
     SmallVector<bool, 4> Uniform;
     for (AtomicRMWInst *RMW : Aggregates)
-      Uniform.push_back(!UI.isDivergentAtUse(
-          RMW->getOperandUse(AtomicRMWInst::getPointerOperandIndex())));
+      Uniform.push_back(U.hasUniformAddress(RMW));
     for (unsigned K = 0; K < Aggregates.size(); ++K)
       expandAggregate(*Aggregates[K], Uniform[K], AggregateRounds);
   }
   if (!CASLoops.empty()) {
-    DominatorTree DT(F);
-    CycleInfo CI;
-    CI.compute(F);
-    TargetTransformInfo TTI = TM->getTargetTransformInfo(F);
-    UniformityInfo UI(DT, CI, &TTI);
-    UI.compute();
+    Uniformity U(F, *TM);
     PostDominatorTree PDT(F);
     // Under a divergent branch (a dominating block whose terminator is
     // divergent and that the atomic's block does not post-dominate) usually
     // few threads are active, as in a block's or a SIMD group's one atomic
     // of a reduction (if (tid == 0)): the plain loop.
     auto UnderDivergentBranch = [&](BasicBlock *BB) {
-      for (DomTreeNode *N = DT.getNode(BB)->getIDom(); N; N = N->getIDom()) {
+      for (DomTreeNode *N = U.DT.getNode(BB)->getIDom(); N; N = N->getIDom()) {
         BasicBlock *D = N->getBlock();
-        if (UI.hasDivergentTerminator(*D) && !PDT.dominates(BB, D))
+        if (U.UI->hasDivergentTerminator(*D) && !PDT.dominates(BB, D))
           return true;
       }
       return false;
     };
     llvm::erase_if(CASLoops, [&](Instruction *I) {
-      unsigned PtrOp = isa<AtomicRMWInst>(I)
-                           ? AtomicRMWInst::getPointerOperandIndex()
-                           : AtomicCmpXchgInst::getPointerOperandIndex();
-      return UI.isDivergentAtUse(I->getOperandUse(PtrOp)) ||
-             UnderDivergentBranch(I->getParent());
+      return !U.hasUniformAddress(I) || UnderDivergentBranch(I->getParent());
     });
   }
   for (Instruction *CAS : CASLoops)

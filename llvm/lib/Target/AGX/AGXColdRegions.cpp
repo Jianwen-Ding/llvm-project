@@ -167,8 +167,7 @@ bool AGXColdRegions::runOnMachineFunction(MachineFunction &MF) {
     if (!H->isSuccessor(B) || !H->isSuccessor(T) || H->succ_size() != 2)
       continue;
     if (H->getSuccProbability(llvm::find(H->successors(), B)) > Cold &&
-        !(ColdElseBodies && elseOfLikelyThen(*H, Cold)) &&
-        !(ColdElseBodies && markedCold(*B)))
+        !(ColdElseBodies && (elseOfLikelyThen(*H, Cold) || markedCold(*B))))
       continue;
     // The body: the blocks from B up to T in layout, entered from H only and
     // left to T only.
