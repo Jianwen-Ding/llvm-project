@@ -315,6 +315,12 @@ static bool scalarBufferPacking(Module &M) {
       }
 
       if (SP.IsConstPtr) {
+        // A pointer is packed as its i64.
+        if (Type *LoadTy = inferConstPtrLoadType(OldArg);
+            LoadTy->isPointerTy()) {
+          Loaded->setName(Name + "_i64");
+          Loaded = Cast(Instruction::IntToPtr, Loaded, LoadTy, Name);
+        }
         for (User *U : make_early_inc_range(OldArg->users()))
           if (auto *LI = dyn_cast<LoadInst>(U)) {
             LI->replaceAllUsesWith(Loaded);

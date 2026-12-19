@@ -33,31 +33,36 @@ static bool isBufferArg(const Argument &A) {
   return AS == metal::AS::Device || AS == metal::AS::Threadgroup;
 }
 
-// Walk back through GEP / bitcast / addrspacecast / ptrtoint+inttoptr pairs.
-// Return the unique Argument the pointer reaches, or nullptr if ambiguous or
-// unknown (a pointer loaded from memory, ...).
-static const Argument *reachingBufferArg(const Value *V,
-                                         SmallPtrSetImpl<const Value *> &Seen) {
+// Walk back through GEP / bitcast / addrspacecast / ptrtoint+inttoptr pairs
+// and the inputs of selects and phis, accumulating in R the unique Argument
+// the pointer reaches. Return false if ambiguous or unknown (a pointer loaded
+// from memory, ...). An already-visited value (a loop phi's back edge, inputs
+// converging on one value) adds nothing: its sources are already accounted.
+static bool reachingBufferArg(const Value *V,
+                              SmallPtrSetImpl<const Value *> &Seen,
+                              const Argument *&R) {
   if (!Seen.insert(V).second)
-    return nullptr;
-  if (auto *A = dyn_cast<Argument>(V))
-    return isBufferArg(*A) ? A : nullptr;
+    return true;
+  if (auto *A = dyn_cast<Argument>(V)) {
+    if (!isBufferArg(*A) || (R && R != A))
+      return false;
+    R = A;
+    return true;
+  }
   if (const Value *Source = metal::pointerSource(V))
-    return reachingBufferArg(Source, Seen);
+    return reachingBufferArg(Source, Seen, R);
   // A select or a phi: the one argument that all its inputs reach.
   SmallVector<const Value *, 4> Inputs;
   if (auto *Sel = dyn_cast<SelectInst>(V))
     Inputs = {Sel->getTrueValue(), Sel->getFalseValue()};
   else if (auto *PN = dyn_cast<PHINode>(V))
     Inputs.append(PN->op_begin(), PN->op_end());
-  const Argument *R = nullptr;
-  for (const Value *In : Inputs) {
-    const Argument *A = reachingBufferArg(In, Seen);
-    if (!A || (R && R != A))
-      return nullptr;
-    R = A;
-  }
-  return R;
+  else
+    return false;
+  for (const Value *In : Inputs)
+    if (!reachingBufferArg(In, Seen, R))
+      return false;
+  return true;
 }
 
 static bool annotateFunction(Function &F) {
@@ -90,8 +95,8 @@ static bool annotateFunction(Function &F) {
     if (!Ptr)
       continue;
     SmallPtrSet<const Value *, 16> Seen;
-    const Argument *A = reachingBufferArg(Ptr, Seen);
-    if (!A)
+    const Argument *A = nullptr;
+    if (!reachingBufferArg(Ptr, Seen, A) || !A)
       continue;
     // (A is one of F's own arguments, so it is in BufArgs.)
     unsigned Idx = ArgIdx.lookup(A);
