@@ -105,12 +105,6 @@ static cl::opt<unsigned> AtomicLoadVersioningSlowWeight(
     "agx-atomic-load-versioning-slow-weight", cl::Hidden, cl::init(1),
     cl::desc("Branch weight of the original path against 1000 for the "
              "checked one (0: no weights)"));
-static bool isDeviceLoad(const Instruction &I) {
-  auto *LI = dyn_cast<LoadInst>(&I);
-  return LI && LI->isSimple() &&
-         LI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS;
-}
-
 /// Arithmetic that may run earlier or twice: no memory, no side effects, no
 /// convergence, no undefined behavior beyond poison.
 static bool isPure(const Instruction &I) {
@@ -171,7 +165,7 @@ static bool planBlock(BasicBlock &BB, Plan &P) {
       Atomics.push_back(RMW);
       continue;
     }
-    if (isDeviceLoad(*I)) {
+    if (AGX::isSimpleDeviceLoad(*I)) {
       auto *LI = cast<LoadInst>(I);
       // (an invariant load, ld.global.nc, needs no check: AGXClusterLoopLoads
       // moves it past the atomics; nothing writes its memory)

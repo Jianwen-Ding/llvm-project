@@ -1867,52 +1867,6 @@ static std::pair<Value *, int64_t> baseAndOffset(Value *P) {
   }
 }
 
-/// An integer min or max of A and B: the intrinsic, or a select of the
-/// operands of its compare (select (icmp ugt a, b), a, b is umax(a, b); with
-/// the operands swapped, umin).
-static std::optional<AtomicRMWInst::BinOp> matchIntMinMax(Value *N, Value *&A,
-                                                         Value *&B) {
-  using namespace PatternMatch;
-  if (match(N, m_SMax(m_Value(A), m_Value(B))))
-    return AtomicRMWInst::Max;
-  if (match(N, m_SMin(m_Value(A), m_Value(B))))
-    return AtomicRMWInst::Min;
-  if (match(N, m_UMax(m_Value(A), m_Value(B))))
-    return AtomicRMWInst::UMax;
-  if (match(N, m_UMin(m_Value(A), m_Value(B))))
-    return AtomicRMWInst::UMin;
-  CmpPredicate P;
-  Value *T, *F;
-  if (!match(N, m_Select(m_ICmp(P, m_Value(A), m_Value(B)), m_Value(T),
-                         m_Value(F))))
-    return std::nullopt;
-  bool Same = T == A && F == B, Swapped = T == B && F == A;
-  if (!Same && !Swapped)
-    return std::nullopt;
-  std::optional<AtomicRMWInst::BinOp> Op;
-  switch (ICmpInst::Predicate(P)) {
-  case ICmpInst::ICMP_UGT:
-  case ICmpInst::ICMP_UGE:
-    Op = Same ? AtomicRMWInst::UMax : AtomicRMWInst::UMin;
-    break;
-  case ICmpInst::ICMP_ULT:
-  case ICmpInst::ICMP_ULE:
-    Op = Same ? AtomicRMWInst::UMin : AtomicRMWInst::UMax;
-    break;
-  case ICmpInst::ICMP_SGT:
-  case ICmpInst::ICMP_SGE:
-    Op = Same ? AtomicRMWInst::Max : AtomicRMWInst::Min;
-    break;
-  case ICmpInst::ICMP_SLT:
-  case ICmpInst::ICMP_SLE:
-    Op = Same ? AtomicRMWInst::Min : AtomicRMWInst::Max;
-    break;
-  default:
-    return std::nullopt;
-  }
-  return Op;
-}
-
 // A 64-bit atomic operation the Metal pipeline emulates under a spin lock
 // (AIRLowerAtomicRMW: Metal's atomics are 32-bit), as it writes it:
 //
@@ -2011,7 +1965,7 @@ static bool recoverLockedAtomic(BasicBlock &Held) {
       (match(N, m_Xor(m_Value(A), m_Value(B))) &&
        Pick(AtomicRMWInst::Xor, true)) ||
       [&] {
-        std::optional<AtomicRMWInst::BinOp> MM = matchIntMinMax(N, A, B);
+        std::optional<AtomicRMWInst::BinOp> MM = AGX::matchIntMinMax(N, A, B);
         return MM && Pick(*MM, true);
       }();
   if (!Matched) {

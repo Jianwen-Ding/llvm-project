@@ -83,6 +83,28 @@ static cl::opt<bool> AGXWideHalfLoadsDivergent(
     cl::desc("-agx-wide-half-loads only for a thread's own row, in a block "
              "that stores nothing"));
 
+bool AGX::dependsOnThread(const Value *P) {
+  SmallPtrSet<const Value *, 32> Seen;
+  SmallVector<std::pair<const Value *, unsigned>, 16> Work{{P, 0}};
+  while (!Work.empty()) {
+    auto [V, Depth] = Work.pop_back_val();
+    if (!Seen.insert(V).second)
+      continue;
+    if (auto *C = dyn_cast<CallBase>(V)) {
+      if (const Function *F = C->getCalledFunction();
+          F && F->getName().starts_with("llvm.agx.thread."))
+        return true;
+      continue;
+    }
+    auto *I = dyn_cast<Instruction>(V);
+    if (!I || Depth >= 12)
+      continue;
+    for (const Value *Op : I->operands())
+      Work.push_back({Op, Depth + 1});
+  }
+  return false;
+}
+
 /// Whether a 16-byte load of 8 16-bit elements gains on two 8-byte ones: in
 /// a block that stores nothing to device memory and whose device loads are
 /// all of the thread's own (their addresses the thread's position's), a row
@@ -96,27 +118,6 @@ bool llvm::agxWideHalfLoadBlock(const BasicBlock &BB) {
     return false;
   if (!AGXWideHalfLoadsDivergent)
     return true;
-  auto ThreadDependent = [](const Value *P) {
-    SmallPtrSet<const Value *, 32> Seen;
-    SmallVector<std::pair<const Value *, unsigned>, 16> Work{{P, 0}};
-    while (!Work.empty()) {
-      auto [V, Depth] = Work.pop_back_val();
-      if (!Seen.insert(V).second)
-        continue;
-      if (auto *C = dyn_cast<CallBase>(V)) {
-        if (const Function *F = C->getCalledFunction();
-            F && F->getName().starts_with("llvm.agx.thread."))
-          return true;
-        continue;
-      }
-      auto *I = dyn_cast<Instruction>(V);
-      if (!I || Depth >= 12)
-        continue;
-      for (const Value *Op : I->operands())
-        Work.push_back({Op, Depth + 1});
-    }
-    return false;
-  };
   bool Loads = false;
   for (const Instruction &I : BB) {
     // (a row of halves stored as it is loaded, rowcopy_f16, once E589 kept
@@ -128,7 +129,7 @@ bool llvm::agxWideHalfLoadBlock(const BasicBlock &BB) {
       return false;
     if (auto *LI = dyn_cast<LoadInst>(&I);
         LI && LI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS) {
-      if (!ThreadDependent(LI->getPointerOperand()))
+      if (!AGX::dependsOnThread(LI->getPointerOperand()))
         return false;
       Loads = true;
     }

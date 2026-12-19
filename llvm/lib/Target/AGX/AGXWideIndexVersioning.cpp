@@ -144,37 +144,6 @@ static bool isUniform(Value *V, unsigned Depth = 0) {
                 [&](Value *Op) { return isUniform(Op, Depth + 1); });
 }
 
-/// Versions L on Unsafe: the original L runs where it is false, a copy as L
-/// was where it is true. L is in simplify form, with one exit block, in
-/// LCSSA form.
-static void versionOn(Loop *L, Value *Unsafe, LoopInfo &LI,
-                      DominatorTree &DT) {
-  BasicBlock *CheckBB = L->getLoopPreheader();
-  BasicBlock *PH = SplitBlock(CheckBB, CheckBB->getTerminator(), &DT, &LI,
-                              nullptr, L->getHeader()->getName() + ".wide.ph");
-  ValueToValueMapTy VMap;
-  SmallVector<BasicBlock *, 8> Blocks;
-  Loop *Orig = cloneLoopWithPreheader(PH, CheckBB, L, VMap, ".wide.orig", &LI,
-                                      &DT, Blocks);
-  remapInstructionsInBlocks(Blocks, VMap);
-  Instruction *Term = CheckBB->getTerminator();
-  IRBuilder<>(Term).CreateCondBr(Unsafe, Orig->getLoopPreheader(),
-                                 L->getLoopPreheader());
-  Term->eraseFromParent();
-  BasicBlock *Exit = L->getExitBlock();
-  DT.changeImmediateDominator(Exit, CheckBB);
-  // (LCSSA: the exit block's phis take the copy's values too)
-  BasicBlock *Exiting = L->getExitingBlock();
-  auto *OrigExiting = cast<BasicBlock>(VMap[Exiting]);
-  for (PHINode &PN : Exit->phis()) {
-    Value *V = PN.getIncomingValueForBlock(Exiting);
-    Value *Mapped = VMap.lookup(V);
-    PN.addIncoming(Mapped ? Mapped : V, OrigExiting);
-  }
-  formDedicatedExitBlocks(Orig, &DT, &LI, nullptr, true);
-  formDedicatedExitBlocks(L, &DT, &LI, nullptr, true);
-}
-
 bool AGXWideIndexVersioning::runOnFunction(Function &F) {
   if (!EnableWideIndexVersioning || skipFunction(F) ||
       F.getCallingConv() != CallingConv::AGX_KERNEL)
@@ -248,7 +217,7 @@ bool AGXWideIndexVersioning::runOnFunction(Function &F) {
       Value *Out = B.CreateICmpUGT(Off, B.getInt32(uint32_t(Hi - Lo)));
       Unsafe = Unsafe ? B.CreateOr(Unsafe, Out) : Out;
     }
-    versionOn(L, Unsafe, LI, DT);
+    AGX::versionLoopOn(L, Unsafe, ".wide", LI, DT);
     // in the copy for values that fit: each scaled value a 32-bit product
     // (no signed wrap) sign-extended
     B.SetInsertPoint(L->getLoopPreheader()->getTerminator());

@@ -74,8 +74,8 @@ static Value *stripBitCasts(Value *V) {
 /// An integer min or max of A and B: the intrinsic, or a select of the
 /// operands of its compare (select (icmp ugt a, b), a, b is umax(a, b); with
 /// the operands swapped, umin).
-static std::optional<AtomicRMWInst::BinOp> matchIntMinMax(Value *N, Value *&A,
-                                                         Value *&B) {
+std::optional<AtomicRMWInst::BinOp> AGX::matchIntMinMax(Value *N, Value *&A,
+                                                       Value *&B) {
   using namespace PatternMatch;
   if (match(N, m_SMax(m_Value(A), m_Value(B))))
     return AtomicRMWInst::Max;
@@ -154,7 +154,7 @@ matchOp(Value *New, PHINode *Old, BasicBlock *Loop) {
     return Pick(AtomicRMWInst::Or, true);
   if (match(I, m_Xor(m_Value(A), m_Value(B))))
     return Pick(AtomicRMWInst::Xor, true);
-  if (std::optional<AtomicRMWInst::BinOp> MM = matchIntMinMax(I, A, B))
+  if (std::optional<AtomicRMWInst::BinOp> MM = AGX::matchIntMinMax(I, A, B))
     return Pick(*MM, true);
   if (match(I, m_FAdd(m_Value(A), m_Value(B))))
     return Pick(AtomicRMWInst::FAdd, true);

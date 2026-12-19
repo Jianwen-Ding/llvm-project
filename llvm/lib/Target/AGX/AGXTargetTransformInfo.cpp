@@ -433,23 +433,9 @@ ValueUniformity AGXTTIImpl::getValueUniformity(const Value *V) const {
 // inactive lane is undefined, so the constant is a valid result there too.)
 std::optional<Instruction *>
 AGXTTIImpl::instCombineIntrinsic(InstCombiner &IC, IntrinsicInst &II) const {
-  switch (II.getIntrinsicID()) {
-  case Intrinsic::agx_simd_shuffle:
-  case Intrinsic::agx_simd_shuffle_xor:
-  case Intrinsic::agx_simd_shuffle_up:
-  case Intrinsic::agx_simd_shuffle_down:
-  case Intrinsic::agx_quad_shuffle:
-  case Intrinsic::agx_quad_shuffle_xor:
-  case Intrinsic::agx_quad_shuffle_up:
-  case Intrinsic::agx_quad_shuffle_down:
-  case Intrinsic::agx_simd_shuffle_rotate_up:
-  case Intrinsic::agx_quad_shuffle_rotate_up:
-    if (isa<Constant>(II.getArgOperand(0)))
-      return IC.replaceInstUsesWith(II, II.getArgOperand(0));
-    break;
-  default:
-    break;
-  }
+  if (AGX::isLaneShuffle(II.getIntrinsicID()) &&
+      isa<Constant>(II.getArgOperand(0)))
+    return IC.replaceInstUsesWith(II, II.getArgOperand(0));
   return std::nullopt;
 }
 
@@ -1042,27 +1028,6 @@ void AGXTTIImpl::getUnrollingPreferences(
         // vector every lane reads beside it lost, row_scale_dyn 453.9 ->
         // 611.5, L15-E609; 4 times since: iadd_i32_dyn 333.7 -> 318.1,
         // inplace_dyn 317.3 -> 300.2, L15-E717)
-        auto ThreadDependent = [](const Value *P) {
-          SmallPtrSet<const Value *, 32> Seen;
-          SmallVector<std::pair<const Value *, unsigned>, 16> Work{{P, 0}};
-          while (!Work.empty()) {
-            auto [V, Depth] = Work.pop_back_val();
-            if (!Seen.insert(V).second)
-              continue;
-            if (auto *C = dyn_cast<CallBase>(V)) {
-              if (const Function *F = C->getCalledFunction();
-                  F && F->getName().starts_with("llvm.agx.thread."))
-                return true;
-              continue;
-            }
-            auto *I = dyn_cast<Instruction>(V);
-            if (!I || Depth >= 12)
-              continue;
-            for (const Value *Op : I->operands())
-              Work.push_back({Op, Depth + 1});
-          }
-          return false;
-        };
         // (a loop that stores, of light work: a row's logarithms lost,
         // log_dyn +1.9%, and a reduction of them, entropy_dyn +2.4%)
         bool OwnRow =
@@ -1093,7 +1058,7 @@ void AGXTTIImpl::getUnrollingPreferences(
               auto *LI = dyn_cast<LoadInst>(&I);
               return !LI ||
                      LI->getPointerAddressSpace() != AGX::DEVICE_ADDRESS ||
-                     ThreadDependent(LI->getPointerOperand());
+                     AGX::dependsOnThread(LI->getPointerOperand());
             });
         // (twice, not E717's 4 times, with two stores an iteration:
         // split_dyn 858.4 at twice, 869.6 at 4 times)

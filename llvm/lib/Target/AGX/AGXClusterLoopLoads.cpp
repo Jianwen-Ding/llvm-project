@@ -97,7 +97,7 @@ FunctionPass *llvm::createAGXClusterLoopLoadsPass() {
   return new AGXClusterLoopLoads();
 }
 
-static bool isDeviceLoad(const Instruction &I) {
+bool AGX::isSimpleDeviceLoad(const Instruction &I) {
   auto *LI = dyn_cast<LoadInst>(&I);
   return LI && LI->isSimple() &&
          LI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS;
@@ -151,7 +151,7 @@ static bool clusterBlock(BasicBlock &BB) {
     SmallVector<Instruction *, 32> Work;
     Instruction *First = nullptr, *Last = nullptr;
     for (Instruction &I : BB)
-      if (isDeviceLoad(I)) {
+      if (AGX::isSimpleDeviceLoad(I)) {
         First = First ? First : &I;
         Last = &I;
         Work.push_back(&I);
@@ -166,7 +166,7 @@ static bool clusterBlock(BasicBlock &BB) {
     }
     bool Between = false;
     for (Instruction *I = First; I != Last && !Between; I = I->getNextNode())
-      Between = !isDeviceLoad(*I) && !Addr.contains(I);
+      Between = !AGX::isSimpleDeviceLoad(*I) && !Addr.contains(I);
     if (!Between)
       return false;
   }
@@ -187,7 +187,7 @@ static bool clusterBlock(BasicBlock &BB) {
         IP = I->getNextNode();
       continue;
     }
-    if (!isDeviceLoad(*I) || Moved >= ClusterLoopLoadsMax)
+    if (!AGX::isSimpleDeviceLoad(*I) || Moved >= ClusterLoopLoadsMax)
       continue;
     bool Inv = InvariantPastBarriers &&
                I->hasMetadata(LLVMContext::MD_invariant_load);
@@ -228,7 +228,7 @@ static bool clusterBlock(BasicBlock &BB) {
         for (User *U : X->users()) {
           auto *UI = dyn_cast<Instruction>(U);
           if (!UI || UI == I || Seen.contains(UI) || isa<CmpInst>(UI) ||
-              isa<GetElementPtrInst>(UI) || isDeviceLoad(*UI))
+              isa<GetElementPtrInst>(UI) || AGX::isSimpleDeviceLoad(*UI))
             continue;
           if (auto *Sel = dyn_cast<SelectInst>(UI); Sel && Sel->getCondition() == X)
             continue;
@@ -289,7 +289,7 @@ static bool hoistToHeader(Loop &L, DominatorTree &DT, PostDominatorTree &PDT) {
       continue;
     SmallVector<Instruction *, 16> Loads;
     for (Instruction &I : *BB)
-      if (isDeviceLoad(I) &&
+      if (AGX::isSimpleDeviceLoad(I) &&
           (!Writes || (InvariantPastBarriers &&
                        I.hasMetadata(LLVMContext::MD_invariant_load))))
         Loads.push_back(&I);

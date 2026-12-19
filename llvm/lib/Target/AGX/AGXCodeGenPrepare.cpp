@@ -3315,25 +3315,9 @@ bool AGXCodeGenPrepare::lowerDivergentShuffles(Function &F,
   SmallVector<IntrinsicInst *, 8> Worklist;
   for (Instruction &I : instructions(F)) {
     auto *II = dyn_cast<IntrinsicInst>(&I);
-    if (!II)
-      continue;
-    switch (II->getIntrinsicID()) {
-    case Intrinsic::agx_simd_shuffle:
-    case Intrinsic::agx_simd_shuffle_xor:
-    case Intrinsic::agx_simd_shuffle_up:
-    case Intrinsic::agx_simd_shuffle_down:
-    case Intrinsic::agx_quad_shuffle:
-    case Intrinsic::agx_quad_shuffle_xor:
-    case Intrinsic::agx_quad_shuffle_up:
-    case Intrinsic::agx_quad_shuffle_down:
-    case Intrinsic::agx_simd_shuffle_rotate_up:
-    case Intrinsic::agx_quad_shuffle_rotate_up:
-      if (!isa<Constant>(II->getArgOperand(1)))
-        Worklist.push_back(II);
-      break;
-    default:
-      break;
-    }
+    if (II && AGX::isLaneShuffle(II->getIntrinsicID()) &&
+        !isa<Constant>(II->getArgOperand(1)))
+      Worklist.push_back(II);
   }
 
   if (AGXUnsplitShuffles)
@@ -4766,24 +4750,6 @@ struct LanePermutation {
 
   explicit LanePermutation(const DataLayout &DL) : DL(DL) {}
 
-  static bool isShuffle(Intrinsic::ID ID) {
-    switch (ID) {
-    case Intrinsic::agx_simd_shuffle:
-    case Intrinsic::agx_simd_shuffle_xor:
-    case Intrinsic::agx_simd_shuffle_up:
-    case Intrinsic::agx_simd_shuffle_down:
-    case Intrinsic::agx_simd_shuffle_rotate_up:
-    case Intrinsic::agx_quad_shuffle:
-    case Intrinsic::agx_quad_shuffle_xor:
-    case Intrinsic::agx_quad_shuffle_up:
-    case Intrinsic::agx_quad_shuffle_down:
-    case Intrinsic::agx_quad_shuffle_rotate_up:
-      return true;
-    default:
-      return false;
-    }
-  }
-
   /// The lane read at lane L by shuffle ID with index K.
   static unsigned source(Intrinsic::ID ID, unsigned L, uint64_t K) {
     unsigned Q = L & ~3u, I = L & 3;
@@ -4835,7 +4801,7 @@ struct LanePermutation {
     while (isa<BitCastInst, TruncInst>(V))
       V = cast<Instruction>(V)->getOperand(0);
     auto *Sh = dyn_cast<IntrinsicInst>(V);
-    if (!Sh || !isShuffle(Sh->getIntrinsicID()))
+    if (!Sh || !AGX::isLaneShuffle(Sh->getIntrinsicID()))
       return nullptr;
     return Sh->getArgOperand(0);
   }
@@ -4887,7 +4853,7 @@ struct LanePermutation {
         return std::nullopt;
     }
     auto *Sh = dyn_cast<IntrinsicInst>(P);
-    if (!Sh || !isShuffle(Sh->getIntrinsicID())) {
+    if (!Sh || !AGX::isLaneShuffle(Sh->getIntrinsicID())) {
       // the own value: the shuffled value without its widening casts
       if (Root || !Arg || V->getType() != RootTy)
         return std::nullopt;
@@ -7143,24 +7109,6 @@ struct ZeroSignFree {
     return true;
   }
 
-  static bool isShuffle(Intrinsic::ID ID) {
-    switch (ID) {
-    case Intrinsic::agx_simd_shuffle:
-    case Intrinsic::agx_simd_shuffle_xor:
-    case Intrinsic::agx_simd_shuffle_up:
-    case Intrinsic::agx_simd_shuffle_down:
-    case Intrinsic::agx_simd_shuffle_rotate_up:
-    case Intrinsic::agx_quad_shuffle:
-    case Intrinsic::agx_quad_shuffle_xor:
-    case Intrinsic::agx_quad_shuffle_up:
-    case Intrinsic::agx_quad_shuffle_down:
-    case Intrinsic::agx_quad_shuffle_rotate_up:
-      return true;
-    default:
-      return false;
-    }
-  }
-
   /// The bits of a float as an integer that only moves between lanes
   /// (shuffles) and becomes a float again: those floats' values.
   bool movedBits(Instruction *I, unsigned Depth = 0) {
@@ -7174,7 +7122,7 @@ struct ZeroSignFree {
         continue;
       }
       auto *II = dyn_cast<IntrinsicInst>(UI);
-      if (!II || !isShuffle(II->getIntrinsicID()) || II->getArgOperand(0) != I ||
+      if (!II || !AGX::isLaneShuffle(II->getIntrinsicID()) || II->getArgOperand(0) != I ||
           II->getArgOperand(1) == I || !movedBits(II, Depth + 1))
         return false;
     }

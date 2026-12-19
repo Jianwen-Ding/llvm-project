@@ -18,13 +18,19 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/IntrinsicsAGX.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/ValueHandle.h"
 #include "llvm/Pass.h"
 
 namespace llvm {
 class BasicBlock;
+class DominatorTree;
+class Loop;
+class LoopInfo;
 class Function;
 class MachineInstr;
 class SCEV;
@@ -135,6 +141,40 @@ bool narrowBoundedI64(Function &F);
 bool boundedPositionFlags(Function &F);
 std::optional<APInt> scevUpperBound(const SCEV *S, ScalarEvolution &SE,
                                     const Function &F);
+
+/// Whether ID reads another lane's value of its first operand: a SIMD-group
+/// or quad-group shuffle.
+inline bool isLaneShuffle(Intrinsic::ID ID) {
+  switch (ID) {
+  case Intrinsic::agx_simd_shuffle:
+  case Intrinsic::agx_simd_shuffle_xor:
+  case Intrinsic::agx_simd_shuffle_up:
+  case Intrinsic::agx_simd_shuffle_down:
+  case Intrinsic::agx_simd_shuffle_rotate_up:
+  case Intrinsic::agx_quad_shuffle:
+  case Intrinsic::agx_quad_shuffle_xor:
+  case Intrinsic::agx_quad_shuffle_up:
+  case Intrinsic::agx_quad_shuffle_down:
+  case Intrinsic::agx_quad_shuffle_rotate_up:
+    return true;
+  default:
+    return false;
+  }
+}
+/// Whether I is a simple (not volatile, not atomic) load of device memory.
+bool isSimpleDeviceLoad(const Instruction &I);
+/// Whether P's value is computed (within 12 operands) from a read of the
+/// thread's position (llvm.agx.thread.*).
+bool dependsOnThread(const Value *P);
+/// An integer min or max of A and B: the intrinsic, or a select of the
+/// operands of its compare.
+std::optional<AtomicRMWInst::BinOp> matchIntMinMax(Value *N, Value *&A,
+                                                   Value *&B);
+/// Versions L on Unsafe: a copy of L (its blocks named with Tag) runs where
+/// it is true, L itself where it is false. L is in simplify form, with one
+/// exiting block, in LCSSA form.
+void versionLoopOn(Loop *L, Value *Unsafe, StringRef Tag, LoopInfo &LI,
+                   DominatorTree &DT);
 } // namespace AGX
 FunctionPass *createAGXVectorAccessesPass(bool BeforeVectorizer);
 FunctionPass *createAGXLowerGenericAddressesPass();

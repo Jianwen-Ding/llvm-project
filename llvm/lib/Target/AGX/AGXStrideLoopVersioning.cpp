@@ -100,16 +100,17 @@ static cl::opt<unsigned> StrideLoopMaxSize(
     "agx-stride-loop-max-size", cl::init(32), cl::Hidden,
     cl::desc("Largest loop (instructions) agx-stride-loop-versioning copies"));
 
-/// Versions L on Unsafe: a copy of L runs where it is true, L itself where it
-/// is false. L is in simplify form, with one exiting block, in LCSSA form.
-static void versionOn(Loop *L, Value *Unsafe, LoopInfo &LI,
-                      DominatorTree &DT) {
+/// Versions L on Unsafe: a copy of L (named with Tag) runs where it is true,
+/// L itself where it is false. L is in simplify form, with one exiting block,
+/// in LCSSA form.
+void AGX::versionLoopOn(Loop *L, Value *Unsafe, StringRef Tag, LoopInfo &LI,
+                        DominatorTree &DT) {
   BasicBlock *CheckBB = L->getLoopPreheader();
   BasicBlock *PH = SplitBlock(CheckBB, CheckBB->getTerminator(), &DT, &LI,
-                              nullptr, L->getHeader()->getName() + ".cnt.ph");
+                              nullptr, L->getHeader()->getName() + Tag + ".ph");
   ValueToValueMapTy VMap;
   SmallVector<BasicBlock *, 8> Blocks;
-  Loop *Orig = cloneLoopWithPreheader(PH, CheckBB, L, VMap, ".cnt.orig", &LI,
+  Loop *Orig = cloneLoopWithPreheader(PH, CheckBB, L, VMap, Tag + ".orig", &LI,
                                       &DT, Blocks);
   remapInstructionsInBlocks(Blocks, VMap);
   Instruction *Term = CheckBB->getTerminator();
@@ -713,7 +714,7 @@ static bool versionStrideLoops(Function &F, LoopInfo &LI, DominatorTree &DT,
     Value *Step = E->Signed
                       ? B.CreateBinaryIntrinsic(Intrinsic::smax, E->S, B.getInt32(1))
                       : B.CreateBinaryIntrinsic(Intrinsic::umax, E->S, B.getInt32(1));
-    versionOn(L, Unsafe, LI, DT);
+    AGX::versionLoopOn(L, Unsafe, ".cnt", LI, DT);
     E->Inc->replaceUsesOfWith(E->S, Step);
     if (E->Signed)
       E->Inc->setHasNoSignedWrap(true);

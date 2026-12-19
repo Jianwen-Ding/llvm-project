@@ -3880,24 +3880,6 @@ static cl::opt<bool> GranShuffles(
              "(through i32) has the float's (L16-E245; on with "
              "-agx-sched-keep-loads-ahead, L16-E246)"));
 
-static bool isLaneShuffle(Intrinsic::ID ID) {
-  switch (ID) {
-  case Intrinsic::agx_simd_shuffle:
-  case Intrinsic::agx_simd_shuffle_xor:
-  case Intrinsic::agx_simd_shuffle_up:
-  case Intrinsic::agx_simd_shuffle_down:
-  case Intrinsic::agx_quad_shuffle:
-  case Intrinsic::agx_quad_shuffle_xor:
-  case Intrinsic::agx_quad_shuffle_up:
-  case Intrinsic::agx_quad_shuffle_down:
-  case Intrinsic::agx_simd_shuffle_rotate_up:
-  case Intrinsic::agx_quad_shuffle_rotate_up:
-    return true;
-  default:
-    return false;
-  }
-}
-
 static void granularities(Function &F, bool Groups,
                           SmallPtrSetImpl<const Instruction *> &Out) {
   constexpr int Zero = 1 << 20, Any = -(1 << 20);
@@ -3959,7 +3941,7 @@ static void granularities(Function &F, bool Groups,
       // taint, another lane's taint would have to be clear too)
       if (!Groups && GranShuffles)
         if (auto *Sh = dyn_cast<IntrinsicInst>(I.getOperand(0));
-            Sh && isLaneShuffle(Sh->getIntrinsicID()))
+            Sh && AGX::isLaneShuffle(Sh->getIntrinsicID()))
           if (auto *BC = dyn_cast<BitCastInst>(Sh->getArgOperand(0));
               BC && BC->getSrcTy()->isFloatTy())
             return Of(BC->getOperand(0));
