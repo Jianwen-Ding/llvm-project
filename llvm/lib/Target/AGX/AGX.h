@@ -163,6 +163,46 @@ inline bool isLaneShuffle(Intrinsic::ID ID) {
 }
 /// Whether I is a simple (not volatile, not atomic) load of device memory.
 bool isSimpleDeviceLoad(const Instruction &I);
+/// A float fused or unfused multiply-add.
+inline bool isFMA(Intrinsic::ID ID) {
+  return ID == Intrinsic::fma || ID == Intrinsic::fmuladd;
+}
+/// A float minimum or maximum of any kind.
+inline bool isFloatMinMax(Intrinsic::ID ID) {
+  switch (ID) {
+  case Intrinsic::minnum:
+  case Intrinsic::maxnum:
+  case Intrinsic::minimum:
+  case Intrinsic::maximum:
+  case Intrinsic::minimumnum:
+  case Intrinsic::maximumnum:
+    return true;
+  default:
+    return false;
+  }
+}
+/// A rounding of a float to an integral value.
+inline bool isRoundingIntrinsic(Intrinsic::ID ID) {
+  switch (ID) {
+  case Intrinsic::floor:
+  case Intrinsic::ceil:
+  case Intrinsic::trunc:
+  case Intrinsic::rint:
+  case Intrinsic::nearbyint:
+  case Intrinsic::roundeven:
+  case Intrinsic::round:
+    return true;
+  default:
+    return false;
+  }
+}
+/// Replaces I by R, which takes its name.
+inline void replaceAndErase(Instruction *I, Value *R) {
+  R->takeName(I);
+  I->replaceAllUsesWith(R);
+  I->eraseFromParent();
+}
+inline void replaceAndErase(Instruction &I, Value *R) { replaceAndErase(&I, R); }
 /// Whether P's value is computed (within 12 operands) from a read of the
 /// thread's position (llvm.agx.thread.*).
 bool dependsOnThread(const Value *P);

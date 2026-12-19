@@ -43,13 +43,6 @@ using namespace llvm;
 
 namespace {
 
-// Replaces I with R, which takes its name.
-void replaceAndErase(Instruction *I, Value *R) {
-  R->takeName(I);
-  I->replaceAllUsesWith(R);
-  I->eraseFromParent();
-}
-
 // MI as a loop of loads and stores; false for a kind with no such expansion.
 bool expandMemIntrinsicAsLoop(MemIntrinsic *MI,
                               const TargetTransformInfo &TTI) {

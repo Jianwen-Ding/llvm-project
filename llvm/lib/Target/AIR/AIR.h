@@ -15,6 +15,7 @@
 #define LLVM_LIB_TARGET_AIR_AIR_H
 
 #include "llvm/ADT/StringRef.h"
+#include "llvm/IR/Instruction.h"
 #include "llvm/Support/CommandLine.h"
 
 namespace llvm {
@@ -214,6 +215,13 @@ void addAIRPortablePasses(legacy::PassManagerBase &PM);
 /// AIRBarrierRename renames to it.
 inline constexpr StringLiteral kAIRBarrier("air.wg.barrier");
 inline constexpr StringLiteral kAIRBarrierOld("air.threadgroup.barrier");
+
+/// Replaces I with R, which takes its name.
+inline void replaceAndErase(Instruction *I, Value *R) {
+  R->takeName(I);
+  I->replaceAllUsesWith(R);
+  I->eraseFromParent();
+}
 
 } // namespace llvm
 

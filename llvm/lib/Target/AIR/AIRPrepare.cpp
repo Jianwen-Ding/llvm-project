@@ -2165,16 +2165,4 @@ static bool airPrepare(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses AIRPreparePass::run(Module &M, ModuleAnalysisManager &AM) {
-  return airPrepare(M) ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
-
-bool AIRPrepareLegacy::runOnModule(Module &M) { return airPrepare(M); }
-
-char AIRPrepareLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRPrepareLegacy, DEBUG_TYPE, "AIR Prepare", false, false)
-
-ModulePass *llvm::createAIRPrepareLegacyPass() {
-  return new AIRPrepareLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRPrepare, airPrepare, "AIR Prepare")

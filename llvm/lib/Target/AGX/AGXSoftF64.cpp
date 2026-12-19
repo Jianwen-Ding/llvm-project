@@ -1982,13 +1982,6 @@ static Value *fmodBits(Instruction &I, IRBuilder<> &B, Value *X, Value *Y,
   return Result;
 }
 
-/// Replaces I by R, which takes its name.
-static void replaceWith(Instruction &I, Value *R) {
-  R->takeName(&I);
-  I.replaceAllUsesWith(R);
-  I.eraseFromParent();
-}
-
 static SoftDouble::Integral integralMode(Intrinsic::ID ID) {
   switch (ID) {
   case Intrinsic::floor:
@@ -2286,7 +2279,7 @@ Value *AGX::lowerDoubleArithmetic(Instruction &I, Value *Rounding,
     }
   }
   }
-  replaceWith(I, R);
+  AGX::replaceAndErase(I, R);
   return R;
 }
 
@@ -2586,7 +2579,7 @@ static void expandPowI(IntrinsicInst &II) {
   B.SetInsertPoint(&II);
   Value *Res = B.CreateSelect(B.CreateICmpSLT(N, ConstantInt::get(NT, 0)),
                               B.CreateFDiv(ConstantFP::get(Dbl, 1.0), RN), RN);
-  replaceWith(II, Res);
+  AGX::replaceAndErase(II, Res);
 }
 
 /// llvm.exp / llvm.log of a double as fdlibm's e_exp.c / e_log.c in double
@@ -2717,7 +2710,7 @@ bool AGXSoftF64::runOnFunction(Function &F) {
          })) {
       IRBuilder<> B(II);
       B.setFastMathFlags(II->getFastMathFlags());
-      replaceWith(*II, B.CreateFAdd(B.CreateFMul(II->getArgOperand(0),
+      AGX::replaceAndErase(*II, B.CreateFAdd(B.CreateFMul(II->getArgOperand(0),
                                                  II->getArgOperand(1)),
                                     II->getArgOperand(2)));
     }
@@ -2746,7 +2739,7 @@ bool AGXSoftF64::runOnFunction(Function &F) {
     bool Away = ID == Intrinsic::lround || ID == Intrinsic::llround;
     Value *R = B.CreateUnaryIntrinsic(Away ? Intrinsic::round : Intrinsic::rint,
                                       II->getArgOperand(0));
-    replaceWith(*II, B.CreateFreeze(B.CreateFPToSI(R, II->getType())));
+    AGX::replaceAndErase(*II, B.CreateFreeze(B.CreateFPToSI(R, II->getType())));
   }
   // modf of a double (SelectionDAG cannot soften it): the integral part
   // trunc(x), the fraction x - trunc(x) (exact) with x's sign, zero for an
@@ -2764,7 +2757,7 @@ bool AGXSoftF64::runOnFunction(Function &F) {
         B.CreateSelect(Inf, ConstantFP::get(X->getType(), 0.0),
                        B.CreateFSub(X, Int)),
         X);
-    replaceWith(*II, B.CreateInsertValue(
+    AGX::replaceAndErase(*II, B.CreateInsertValue(
                          B.CreateInsertValue(PoisonValue::get(II->getType()),
                                              Frac, 0),
                          Int, 1));
@@ -2775,7 +2768,7 @@ bool AGXSoftF64::runOnFunction(Function &F) {
                 isDouble(&II);
        })) {
     IRBuilder<> B(II);
-    replaceWith(*II, II->getIntrinsicID() == Intrinsic::exp
+    AGX::replaceAndErase(*II, II->getIntrinsicID() == Intrinsic::exp
                          ? expandExpF64(B, II->getArgOperand(0))
                          : expandLogF64(B, II->getArgOperand(0)));
   }

@@ -1010,39 +1010,6 @@ static Intrinsic::ID getIntrinsicID(const Instruction &I) {
   return Intrinsic::not_intrinsic;
 }
 
-static bool isFMA(Intrinsic::ID ID) {
-  return ID == Intrinsic::fma || ID == Intrinsic::fmuladd;
-}
-
-static bool isRoundingIntrinsic(Intrinsic::ID ID) {
-  switch (ID) {
-  case Intrinsic::floor:
-  case Intrinsic::ceil:
-  case Intrinsic::trunc:
-  case Intrinsic::rint:
-  case Intrinsic::nearbyint:
-  case Intrinsic::roundeven:
-  case Intrinsic::round:
-    return true;
-  default:
-    return false;
-  }
-}
-
-static bool isMinMaxIntrinsic(Intrinsic::ID ID) {
-  switch (ID) {
-  case Intrinsic::minnum:
-  case Intrinsic::maxnum:
-  case Intrinsic::minimum:
-  case Intrinsic::maximum:
-  case Intrinsic::minimumnum:
-  case Intrinsic::maximumnum:
-    return true;
-  default:
-    return false;
-  }
-}
-
 /// The uses of I as they are now (before a replacement that uses I is built).
 static SmallVector<Use *, 4> usesOf(Instruction &I) {
   SmallVector<Use *, 4> Uses;
@@ -1054,13 +1021,6 @@ static SmallVector<Use *, 4> usesOf(Instruction &I) {
 static void setUses(ArrayRef<Use *> Uses, Value *V) {
   for (Use *U : Uses)
     U->set(V);
-}
-
-/// Replaces I by R, which takes its name.
-static void replaceInst(Instruction &I, Value *R) {
-  R->takeName(&I);
-  I.replaceAllUsesWith(R);
-  I.eraseFromParent();
 }
 
 /// Floating point operations whose NaN results are canonicalized.
@@ -1083,7 +1043,7 @@ static bool producesArithmeticNaN(const Instruction &I) {
     break;
   }
   Intrinsic::ID ID = getIntrinsicID(I);
-  if (isFMA(ID) || isRoundingIntrinsic(ID) || isMinMaxIntrinsic(ID))
+  if (AGX::isFMA(ID) || AGX::isRoundingIntrinsic(ID) || AGX::isFloatMinMax(ID))
     return true;
   switch (ID) {
   case Intrinsic::sqrt:
@@ -1403,7 +1363,7 @@ static bool neverDenormal(const Value *V, SmallPtrSetImpl<const Value *> &Visiti
   if (FlushedResults && HardwareFlushes &&
       (I->getOpcode() == Instruction::FAdd ||
        I->getOpcode() == Instruction::FSub ||
-       I->getOpcode() == Instruction::FMul || isFMA(getIntrinsicID(*I))) &&
+       I->getOpcode() == Instruction::FMul || AGX::isFMA(getIntrinsicID(*I))) &&
       !I->hasMetadata("agx.keep-denormals") && !I->hasMetadata("agx.ieee") &&
       !I->hasMetadata("agx.exact"))
     return true;
@@ -1432,11 +1392,11 @@ static bool neverDenormal(const Value *V, SmallPtrSetImpl<const Value *> &Visiti
   }
   Intrinsic::ID ID = getIntrinsicID(*I);
   if (ID == Intrinsic::sqrt || ID == Intrinsic::agx_rsqrt ||
-      isRoundingIntrinsic(ID))
+      AGX::isRoundingIntrinsic(ID))
     return true;
   if (ID == Intrinsic::fabs || ID == Intrinsic::copysign)
     return neverDenormal(I->getOperand(0), Visiting, Depth + 1);
-  return isMinMaxIntrinsic(ID) &&
+  return AGX::isFloatMinMax(ID) &&
          neverDenormal(I->getOperand(0), Visiting, Depth + 1) &&
          neverDenormal(I->getOperand(1), Visiting, Depth + 1);
 }
@@ -1680,7 +1640,7 @@ static bool inOneProduct(const Value *V) {
     if (!UI || !UI->getParent())
       continue;
     Intrinsic::ID ID = getIntrinsicID(*UI);
-    if (UI->getOpcode() == Instruction::FMul || isFMA(ID))
+    if (UI->getOpcode() == Instruction::FMul || AGX::isFMA(ID))
       ++N;
   }
   return N <= 1;
@@ -1942,7 +1902,7 @@ static std::optional<Value *> phiDenormal(Value *V) {
       continue;
     Intrinsic::ID ID = getIntrinsicID(*UI);
     if (UI->getOpcode() == Instruction::FMul ||
-        (isFMA(ID) && U.getOperandNo() < 2))
+        (AGX::isFMA(ID) && U.getOperandNo() < 2))
       return std::nullopt;
   }
   BasicBlock *H = PN->getParent();
@@ -2205,13 +2165,13 @@ static void replaceWithSlowPath(Instruction &I, FastFn BuildFast,
   SoftFloat SF(B);
   if (SPMode == SlowPathMode::Exact) {
     Value *Slow = BuildSlow(SF, B);
-    replaceInst(I, Slow);
+    AGX::replaceAndErase(I, Slow);
     return;
   }
   auto [Fast, Valid] = BuildFast(SF, B);
   if (SPMode == SlowPathMode::Collect) {
     SPInvalid.push_back(B.CreateNot(Valid));
-    replaceInst(I, Fast);
+    AGX::replaceAndErase(I, Fast);
     return;
   }
   Instruction *ThenTerm =
@@ -2225,7 +2185,7 @@ static void replaceWithSlowPath(Instruction &I, FastFn BuildFast,
   PHINode *Phi = B.CreatePHI(I.getType(), 2);
   Phi->addIncoming(Fast, Head);
   Phi->addIncoming(Slow, Then);
-  replaceInst(I, Phi);
+  AGX::replaceAndErase(I, Phi);
 }
 
 /// Replace I by the value computed by Build right after it.
@@ -2233,7 +2193,7 @@ template <typename BuildFn> static void replace(Instruction &I, BuildFn Build) {
   IRBuilder<> B(I.getNextNode());
   SoftFloat SF(B);
   Value *R = Build(SF, B);
-  replaceInst(I, R);
+  AGX::replaceAndErase(I, R);
 }
 
 static cl::opt<bool> OneLog2Expansion(
@@ -2928,7 +2888,7 @@ static bool lowerIEEE(Instruction &I) {
         // so not for a result some fma adds)
         bool Addend = Exp2RunNormal && any_of(I.users(), [&](const User *U) {
           auto *F = dyn_cast<IntrinsicInst>(U);
-          return F && isFMA(F->getIntrinsicID()) && F->getArgOperand(2) == &I;
+          return F && AGX::isFMA(F->getIntrinsicID()) && F->getArgOperand(2) == &I;
         });
         SPInvalid.push_back(DenTest(Exp2RunNormal ? -125.0f : -126.0f,
                                     Exp2ZeroWindow && !Addend));
@@ -2972,7 +2932,7 @@ static bool lowerIEEE(Instruction &I) {
       Value *R = SF.flt(B.CreateAdd(SF.bits(P), B.CreateShl(NI, 23)));
       SPInvalid.push_back(B.CreateFCmpULT(X, SF.fconst(-126.0f)));
       SPInvalid.push_back(B.CreateFCmpUGE(X, SF.fconst(128.0f)));
-      replaceInst(I, R);
+      AGX::replaceAndErase(I, R);
       return true;
     }
     // Below -152 the result rounds to 0 anyway; clamp so that n fits.
@@ -2993,7 +2953,7 @@ static bool lowerIEEE(Instruction &I) {
       H->insertAfter(I.getIterator());
       Value *Special = B.CreateFCmpUEQ(
           B.CreateUnaryIntrinsic(Intrinsic::fabs, X), SF.fconst(INFINITY));
-      replaceInst(I, B.CreateSelect(Special, H, Fast));
+      AGX::replaceAndErase(I, B.CreateSelect(Special, H, Fast));
     };
     if (Absorbed) {
       Value *Fast = ExpAdd();
@@ -3243,22 +3203,22 @@ static bool promoteBFloat(Instruction &I, bool CanonicalNaN) {
       return false;
     if (isa<BinaryOperator>(I) && I.getOpcode() == Instruction::FRem)
       return false;
-  } else if (!isFMA(ID) && ID != Intrinsic::sqrt &&
-             ID != Intrinsic::canonicalize && !isMinMaxIntrinsic(ID) &&
-             !isRoundingIntrinsic(ID)) {
+  } else if (!AGX::isFMA(ID) && ID != Intrinsic::sqrt &&
+             ID != Intrinsic::canonicalize && !AGX::isFloatMinMax(ID) &&
+             !AGX::isRoundingIntrinsic(ID)) {
     return false;
   }
   IRBuilder<> B(&I);
-  if (isFMA(ID) && BF16FastFMA) {
+  if (AGX::isFMA(ID) && BF16FastFMA) {
     lowerBF16FMA(I, CanonicalNaN);
     return true;
   }
-  if (isFMA(ID)) {
+  if (AGX::isFMA(ID)) {
     // A float fma would round twice: compute it exactly.
     Value *R = AGX::buildSoftFMA(B, I.getOperand(0), I.getOperand(1),
                                  I.getOperand(2), B.getInt32(RoundNearestEven),
                                  CanonicalNaN);
-    replaceInst(I, R);
+    AGX::replaceAndErase(I, R);
     return true;
   }
   Type *F32 = B.getFloatTy();
@@ -3278,7 +3238,7 @@ static bool promoteBFloat(Instruction &I, bool CanonicalNaN) {
     NI->copyFastMathFlags(&I);
   NI->setMetadata(IEEETag, MDNode::get(I.getContext(), {}));
   Value *R = IsCmp ? New : B.CreateFPTrunc(New, I.getType());
-  replaceInst(I, R);
+  AGX::replaceAndErase(I, R);
   return true;
 }
 
@@ -3328,7 +3288,7 @@ static bool groupableIEEE(const Instruction &I) {
        ID == Intrinsic::maximumnum || ID == Intrinsic::minimumnum) &&
       GroupMinMax)
     return true;
-  return isFMA(ID);
+  return AGX::isFMA(ID);
 }
 
 /// Operations whose own IEEE lowering has a slow path or a long expansion:
@@ -3558,7 +3518,7 @@ static bool checksOperands(const Instruction &I) {
     return true;
   Intrinsic::ID ID = getIntrinsicID(I);
   return ID == Intrinsic::agx_rcp || ID == Intrinsic::agx_rsqrt ||
-         isRoundingIntrinsic(ID);
+         AGX::isRoundingIntrinsic(ID);
 }
 
 static cl::opt<bool> GroupTrailing(
@@ -3730,7 +3690,7 @@ static void cseFMAs(Function &F) {
     for (Instruction &I : make_early_inc_range(*BB)) {
       auto *II = dyn_cast<IntrinsicInst>(&I);
       if (!II || !II->getType()->isFloatTy() ||
-          !isFMA(II->getIntrinsicID()))
+          !AGX::isFMA(II->getIntrinsicID()))
         continue;
       auto &L = Seen[{II->getArgOperand(0), II->getArgOperand(1),
                       II->getArgOperand(2), II->getIntrinsicID()}];
@@ -3896,7 +3856,7 @@ static void granularities(Function &F, bool Groups,
     bool Mul = GranSafeMul && (I->getOpcode() == Instruction::FMul ||
                                I->getOpcode() == Instruction::FAdd ||
                                I->getOpcode() == Instruction::FSub);
-    if (!isFMA(getIntrinsicID(*I)) && !Mul)
+    if (!AGX::isFMA(getIntrinsicID(*I)) && !Mul)
       continue;
     bool Ok = Of(I) >= -126;
     for (unsigned K = 0; K < (Mul ? 2u : 3u) && Ok; ++K)
@@ -4406,7 +4366,7 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
   for (Instruction *I : Worklist)
     if (I->hasMetadata(KeepDenormalsTag) && isF32(I) &&
         (I->getOpcode() == Instruction::FMul ||
-         isFMA(getIntrinsicID(*I)) ||
+         AGX::isFMA(getIntrinsicID(*I)) ||
          (LoadGroupAddUses && (I->getOpcode() == Instruction::FAdd ||
                                I->getOpcode() == Instruction::FSub))))
       Ops.insert(I);
@@ -4622,7 +4582,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
   if (!ST.hasIEEEFP32() && BF16FMA) {
     SmallVector<Instruction *, 4> FMAs;
     for (Instruction &I : instructions(F))
-      if (I.getType()->isBFloatTy() && isFMA(getIntrinsicID(I)))
+      if (I.getType()->isBFloatTy() && AGX::isFMA(getIntrinsicID(I)))
         FMAs.push_back(&I);
     for (Instruction *I : FMAs) {
       if (getIntrinsicID(*I) == Intrinsic::fmuladd) {
@@ -4632,7 +4592,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
         Mul->copyFastMathFlags(I);
         auto *Add = cast<Instruction>(B.CreateFAdd(Mul, I->getOperand(2)));
         Add->copyFastMathFlags(I);
-        replaceInst(*I, Add);
+        AGX::replaceAndErase(*I, Add);
       } else {
         lowerBF16FMA(*I, CanonicalNaN);
       }
@@ -5280,7 +5240,7 @@ bool AGXLowerFPEnv::runOnFunction(Function &F) {
     else
       Rounding = B.CreateAnd(ResHalf ? B.CreateLShr(Env, ModeHalfShift) : Env, 3);
     if (Value *R = lowerRoundf(*CI, Rounding, B)) {
-      replaceInst(*CI, R);
+      AGX::replaceAndErase(*CI, R);
       continue;
     }
     bool HasFPOperand = OpTy->isFloatingPointTy();
@@ -5341,7 +5301,7 @@ bool AGXLowerFPEnv::runOnFunction(Function &F) {
         R = B.CreateSelect(Flush, SF.flushDenormal(R), R);
       }
     }
-    replaceInst(*CI, R);
+    AGX::replaceAndErase(*CI, R);
   }
   for (auto &[CI, Fr] : ModeAt) {
     Fr->replaceAllUsesWith(Fr->getOperand(0));

@@ -126,13 +126,6 @@ struct AnalysisRanges {
 };
 } // end anonymous namespace
 
-/// Replaces I by R, which takes its name.
-static void replaceAndErase(Instruction *I, Value *R) {
-  R->takeName(I);
-  I->replaceAllUsesWith(R);
-  I->eraseFromParent();
-}
-
 //===----------------------------------------------------------------------===//
 // AGXAlwaysInline
 //===----------------------------------------------------------------------===//
@@ -625,7 +618,7 @@ bool AGXGlobalDataArgs::runOnModule(Module &M) {
       NC->setAttributes(CB->getAttributes());
       NC->setTailCallKind(CB->getTailCallKind());
       NC->setDebugLoc(CB->getDebugLoc());
-      replaceAndErase(CB, NC);
+      AGX::replaceAndErase(CB, NC);
     }
     F->eraseFromParent();
   }
@@ -1659,7 +1652,7 @@ bool AGXCodeGenPrepare::pow2DivisorVersions(Function &F) {
       R = IB.CreateShl(X, K);
       break;
     }
-    replaceAndErase(I, R);
+    AGX::replaceAndErase(I, R);
   };
   for (BinaryOperator *Div : Divs)
     Rewrite(Div, 1);
@@ -1785,11 +1778,11 @@ bool AGXCodeGenPrepare::expandDivisions(Function &F) {
             B.CreateTrunc(B.CreateBinOp(BO->getOpcode(), Ext(BO->getOperand(0)),
                                         Ext(BO->getOperand(1))),
                           BO->getType());
-        replaceAndErase(BO, R);
+        AGX::replaceAndErase(BO, R);
         continue;
       }
       Value *R = expandDivRem16(*BO);
-      replaceAndErase(BO, R);
+      AGX::replaceAndErase(BO, R);
       continue;
     }
     if (!BO->getType()->isIntegerTy(32)) {
@@ -1806,14 +1799,14 @@ bool AGXCodeGenPrepare::expandDivisions(Function &F) {
         if (!Known)
           LaunchDivisors.push_back(*Src);
         Value *R = expandLaunchDivRem32(*BO, Src->first, Src->second);
-        replaceAndErase(BO, R);
+        AGX::replaceAndErase(BO, R);
         continue;
       }
     }
     if (!Divisors)
       Divisors.emplace(F, Pow2Test);
     Value *R = expandDivRem32(*BO, *Divisors);
-    replaceAndErase(BO, R);
+    AGX::replaceAndErase(BO, R);
   }
   std::map<std::tuple<BasicBlock *, Value *, Value *, bool>,
            std::pair<Value *, Value *>>
@@ -1892,7 +1885,7 @@ bool AGXCodeGenPrepare::expandDivisions(Function &F) {
           It != Expanded64.end() ? It->second : expandDivRem64(*BO);
       Expanded64[Key] = QR;
       Value *R = IsRem ? QR.second : QR.first;
-      replaceAndErase(BO, R);
+      AGX::replaceAndErase(BO, R);
       continue;
     }
     if (IsRem)
@@ -1981,7 +1974,7 @@ bool AGXCodeGenPrepare::lowerConstrainedFP(Function &F) {
     }
     if (!Res)
       continue;
-    replaceAndErase(CI, Res);
+    AGX::replaceAndErase(CI, Res);
   }
   return !Worklist.empty();
 }
@@ -3288,7 +3281,7 @@ static bool shuffleSelectedLanes(SmallVectorImpl<IntrinsicInst *> &Worklist,
         Out.push_back(S);
     }
     Value *Sel = LaneIfTrue ? B.CreateSelect(C, V, R) : B.CreateSelect(C, R, V);
-    replaceAndErase(II, Sel);
+    AGX::replaceAndErase(II, Sel);
     Changed = true;
   }
   Worklist.assign(Out.begin(), Out.end());
@@ -3392,24 +3385,9 @@ bool AGXCodeGenPrepare::lowerDivergentShuffles(Function &F,
       Value *R = B.CreateIntrinsic(Shuffle, {Ty}, {V, Position(K)});
       Result = B.CreateSelect(B.CreateICmpEQ(Low, B.getInt32(K)), R, Result);
     }
-    replaceAndErase(II, Result);
+    AGX::replaceAndErase(II, Result);
   }
   return Changed || !Worklist.empty();
-}
-
-/// A float minimum or maximum of any kind.
-static bool isFloatMinMax(Intrinsic::ID ID) {
-  switch (ID) {
-  case Intrinsic::minnum:
-  case Intrinsic::maxnum:
-  case Intrinsic::minimum:
-  case Intrinsic::maximum:
-  case Intrinsic::minimumnum:
-  case Intrinsic::maximumnum:
-    return true;
-  default:
-    return false;
-  }
 }
 
 /// Whether I computes a floating point value from its operands (and so
@@ -3428,7 +3406,7 @@ static bool isFPArithmetic(const Instruction &I) {
   const auto *II = dyn_cast<IntrinsicInst>(&I);
   if (!II)
     return false;
-  if (isFloatMinMax(II->getIntrinsicID()))
+  if (AGX::isFloatMinMax(II->getIntrinsicID()))
     return true;
   switch (II->getIntrinsicID()) {
   case Intrinsic::fma:
@@ -3552,7 +3530,7 @@ bool AGXCodeGenPrepare::flushFloatMinMax(Function &F) {
   for (Instruction &I : instructions(F)) {
     auto *II = dyn_cast<IntrinsicInst>(&I);
     if (II && II->getType()->isFloatTy() && !II->hasMetadata("agx.ieee") &&
-        !II->hasMetadata("agx.exact") && isFloatMinMax(II->getIntrinsicID()))
+        !II->hasMetadata("agx.exact") && AGX::isFloatMinMax(II->getIntrinsicID()))
       MinMax.push_back(II);
   }
   for (IntrinsicInst *II : MinMax) {
@@ -4262,7 +4240,7 @@ static bool nonNegXorDivisions(Function &F) {
     IRBuilder<> B(&I);
     Value *M = B.CreateAnd(V, APInt::getSignedMaxValue(W));
     Value *R = B.CreateUDiv(M, I.getOperand(1));
-    replaceAndErase(&I, R);
+    AGX::replaceAndErase(&I, R);
     Changed = true;
   }
   return Changed;
@@ -4302,7 +4280,7 @@ static bool floorModulos(Function &F) {
         ConstantInt::get(I.getType(), *C));
     Value *M = B.CreateSub(
         Xf, B.CreateMul(B.CreateXor(Q, S), ConstantInt::get(I.getType(), *C)));
-    replaceAndErase(&I, M);
+    AGX::replaceAndErase(&I, M);
     RecursivelyDeleteTriviallyDeadInstructions(R);
     Changed = true;
   }
@@ -5023,7 +5001,7 @@ static bool convertedMinMaxNum(Function &F) {
       auto *R = cast<Instruction>(B.CreateBinaryIntrinsic(
           ID == Intrinsic::maximum ? Intrinsic::maxnum : Intrinsic::minnum,
           II->getArgOperand(0), II->getArgOperand(1)));
-      replaceAndErase(II, R);
+      AGX::replaceAndErase(II, R);
       Work.push_back(R);
       Changed = true;
     }
@@ -5795,7 +5773,7 @@ static bool bfloatSqrts(Function &F, const AGXSubtarget &ST) {
     Value *Y = B.CreateIntrinsic(Intrinsic::agx_rsqrt_special,
                                  {B.getFloatTy()}, {X});
     Value *R = B.CreateFPTrunc(B.CreateFMul(X, Y), II->getType());
-    replaceAndErase(II, R);
+    AGX::replaceAndErase(II, R);
   }
   return !Sqrts.empty();
 }
@@ -6152,7 +6130,7 @@ static bool reluZeroSelects(Function &F) {
     Value *FA = IB.CreateFreeze(A);
     Value *Gt = IB.CreateFCmpOGT(FA, B);
     Value *NewMax = IB.CreateSelect(Gt, FA, B);
-    replaceAndErase(MaxI, NewMax);
+    AGX::replaceAndErase(MaxI, NewMax);
     Sel->replaceAllUsesWith(Sel->getFalseValue());
     Sel->eraseFromParent();
     Changed = true;
@@ -7192,7 +7170,7 @@ struct ZeroSignFree {
     // The value moved to another lane (a float shuffle).
     if (AGX::isLaneShuffle(ID))
       return U.getOperandNo() == 0 && value(II);
-    if (isFloatMinMax(ID))
+    if (AGX::isFloatMinMax(ID))
       return value(II);
     switch (ID) {
     case Intrinsic::exp:
@@ -7230,7 +7208,7 @@ static bool zeroSignFreeMinMax(Function &F) {
   for (Instruction &I : instructions(F)) {
     auto *II = dyn_cast<IntrinsicInst>(&I);
     if (!II || !II->getType()->isFloatingPointTy() ||
-        II->hasNoSignedZeros() || !isFloatMinMax(II->getIntrinsicID()))
+        II->hasNoSignedZeros() || !AGX::isFloatMinMax(II->getIntrinsicID()))
       continue;
     ZeroSignFree Z(TG);
     if (!Z.value(II))
@@ -7477,7 +7455,7 @@ static bool halfFromFloat(Function &F) {
     if (auto *II = dyn_cast<IntrinsicInst>(I)) {
       if (II->getIntrinsicID() == Intrinsic::fabs)
         return Can(II->getArgOperand(0), D + 1);
-      if (isFloatMinMax(II->getIntrinsicID()))
+      if (AGX::isFloatMinMax(II->getIntrinsicID()))
         return Can(II->getArgOperand(0), D + 1) &&
                Can(II->getArgOperand(1), D + 1);
     }
@@ -9271,7 +9249,7 @@ static bool byteFloatsALU(Function &F) {
       S = B.CreateFSub(H, ConstantFP::get(B.getHalfTy(), 1152.0));
     }
     Value *R = C->getType()->isHalfTy() ? S : B.CreateFPExt(S, C->getType());
-    replaceAndErase(C, R);
+    AGX::replaceAndErase(C, R);
     Changed = true;
   }
   return Changed;
@@ -9841,7 +9819,7 @@ static bool expandPowI(Function &F) {
     Value *R = B.CreateCopySign(
         Mag, B.CreateSelect(Odd, X, ConstantFP::get(F32, 1.0)));
     R = B.CreateFPTrunc(R, II->getType());
-    replaceAndErase(II, R);
+    AGX::replaceAndErase(II, R);
   }
   return !Calls.empty();
 }
@@ -9929,7 +9907,7 @@ static bool expandFRem(Function &F, const AGXSubtarget &ST) {
     R = B.CreateSelect(YInf, X, R);
     R = B.CreateSelect(NaN, K(NAN), R);
     R = B.CreateFPTrunc(R, Rem->getType());
-    replaceAndErase(Rem, R);
+    AGX::replaceAndErase(Rem, R);
   }
   return !Rems.empty();
 }
@@ -9983,7 +9961,7 @@ static bool convertIntsToBFloatOnce(Function &F) {
           B.CreateLShr(B.CreateAdd(Odd, B.CreateAdd(Lsb, K(0x7fff))), 16),
           B.getInt16Ty());
       Value *R = B.CreateBitCast(R16, C->getType());
-      replaceAndErase(C, R);
+      AGX::replaceAndErase(C, R);
       continue;
     }
     Value *A = Signed ? B.CreateBinaryIntrinsic(Intrinsic::abs, X, B.getFalse())
@@ -10003,7 +9981,7 @@ static bool convertIntsToBFloatOnce(Function &F) {
                                C->getType());
     if (Signed)
       R = B.CreateSelect(B.CreateICmpSLT(X, K(0)), B.CreateFNeg(R), R);
-    replaceAndErase(C, R);
+    AGX::replaceAndErase(C, R);
   }
   return !Casts.empty();
 }
@@ -10033,7 +10011,7 @@ static bool expandRoundToInt(Function &F) {
     Value *X = II->getArgOperand(0);
     Value *R = B.CreateUnaryIntrinsic(Away ? Intrinsic::round : Intrinsic::rint, X);
     R = B.CreateFreeze(B.CreateFPToSI(R, II->getType()));
-    replaceAndErase(II, R);
+    AGX::replaceAndErase(II, R);
   }
   return !Calls.empty();
 }
@@ -10537,7 +10515,7 @@ static bool tanhPlusOnes(Function &F) {
     Value *D = B.CreateFAdd(E, ConstantFP::get(Ty, 1.0));
     Value *R = B.CreateFDiv(ConstantFP::get(Ty, 1.0), D);
     Value *U = B.CreateFMul(R, ConstantFP::get(Ty, 2.0));
-    replaceAndErase(I, U);
+    AGX::replaceAndErase(I, U);
     T->eraseFromParent();
   }
   return !Work.empty();
@@ -10686,7 +10664,7 @@ static bool reciprocalsAboveOne(Function &F) {
                                  {B.CreateFNeg(R), Y, Q0});
     Value *RN = AGXQuotientNaNSelect ? Q : R;
     Q = B.CreateSelect(B.CreateFCmpUNO(RN, RN), Q0, Q);
-    replaceAndErase(I, Q);
+    AGX::replaceAndErase(I, Q);
   }
   for (Instruction *I : Quots) {
     IRBuilder<> B(I);
@@ -10700,7 +10678,7 @@ static bool reciprocalsAboveOne(Function &F) {
     Value *Q0 = B.CreateFMul(N, Y);
     Value *R = B.CreateIntrinsic(Intrinsic::fma, {Ty}, {ND, Q0, N});
     Value *Q = B.CreateIntrinsic(Intrinsic::fma, {Ty}, {R, Y, Q0});
-    replaceAndErase(I, Q);
+    AGX::replaceAndErase(I, Q);
   }
   for (auto [I, Sqrt] : Divs) {
     IRBuilder<> B(I);
@@ -10733,7 +10711,7 @@ static bool reciprocalsAboveOne(Function &F) {
                        : B.CreateSelect(
                              B.CreateFCmpOGT(D, ConstantFP::get(Ty, 0x1p126)),
                              ConstantFP::get(Ty, 0.0), Y);
-    replaceAndErase(I, R);
+    AGX::replaceAndErase(I, R);
   }
   return !Divs.empty() || !Quots.empty() || !Silus.empty();
 }

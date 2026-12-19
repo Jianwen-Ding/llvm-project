@@ -415,17 +415,4 @@ static bool demoteF64(Module &M) {
 
 } // namespace
 
-PreservedAnalyses AIRDemoteF64Pass::run(Module &M, ModuleAnalysisManager &AM) {
-  return demoteF64(M) ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
-
-bool AIRDemoteF64Legacy::runOnModule(Module &M) { return demoteF64(M); }
-
-char AIRDemoteF64Legacy::ID = 0;
-
-INITIALIZE_PASS(AIRDemoteF64Legacy, DEBUG_TYPE, "AIR Demote f64 to f32", false,
-                false)
-
-ModulePass *llvm::createAIRDemoteF64LegacyPass() {
-  return new AIRDemoteF64Legacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRDemoteF64, demoteF64, "AIR Demote f64 to f32")

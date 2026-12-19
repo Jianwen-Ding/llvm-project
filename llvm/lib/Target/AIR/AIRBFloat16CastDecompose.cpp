@@ -93,13 +93,6 @@ static bool strictSubnormals(Module &M) {
   return !Calls.empty();
 }
 
-/// Replaces I with R, which takes its name.
-static void replaceWith(Instruction *I, Value *R) {
-  R->takeName(I);
-  I->replaceAllUsesWith(R);
-  I->eraseFromParent();
-}
-
 static bool bfloat16CastDecompose(Module &M) {
   bool Changed = false;
   Type *BF16 = Type::getBFloatTy(M.getContext());
@@ -133,7 +126,7 @@ static bool bfloat16CastDecompose(Module &M) {
         Value *Wide = B.CreateFPExt(Src, matchShape(F32, Src->getType()), "to_f32");
         Value *R = isa<FPToSIInst>(I) ? B.CreateFPToSI(Wide, I->getType())
                                       : B.CreateFPToUI(Wide, I->getType());
-        replaceWith(I, R);
+        replaceAndErase(I, R);
         Changed = true;
       }
     }
@@ -164,7 +157,7 @@ static bool bfloat16CastDecompose(Module &M) {
           Value *R = B.CreateFCmp(Cmp->getPredicate(),
                                   B.CreateFPExt(Cmp->getOperand(0), F32T),
                                   B.CreateFPExt(Cmp->getOperand(1), F32T));
-          replaceWith(I, R);
+          replaceAndErase(I, R);
           Changed = true;
           continue;
         }
@@ -196,7 +189,7 @@ static bool bfloat16CastDecompose(Module &M) {
         Value *R = B.CreateCall(Fn, Args);
         if (RetTy != CI->getType())
           R = B.CreateFPTrunc(R, CI->getType());
-        replaceWith(I, R);
+        replaceAndErase(I, R);
         if (!is_contained(BF16Fns, Callee))
           BF16Fns.push_back(Callee);
         Changed = true;

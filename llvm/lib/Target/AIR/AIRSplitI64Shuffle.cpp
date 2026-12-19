@@ -182,21 +182,5 @@ static bool splitI64Shuffle(Module &M) {
   return Changed || !Calls.empty();
 }
 
-PreservedAnalyses AIRSplitI64ShufflePass::run(Module &M,
-                                                ModuleAnalysisManager &AM) {
-  return splitI64Shuffle(M) ? PreservedAnalyses::none()
-                            : PreservedAnalyses::all();
-}
-
-bool AIRSplitI64ShuffleLegacy::runOnModule(Module &M) {
-  return splitI64Shuffle(M);
-}
-
-char AIRSplitI64ShuffleLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRSplitI64ShuffleLegacy, DEBUG_TYPE,
-                "AIR rewrite i64 simd shuffle to v2i32", false, false)
-
-ModulePass *llvm::createAIRSplitI64ShuffleLegacyPass() {
-  return new AIRSplitI64ShuffleLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRSplitI64Shuffle, splitI64Shuffle,
+                       "AIR rewrite i64 simd shuffle to v2i32")

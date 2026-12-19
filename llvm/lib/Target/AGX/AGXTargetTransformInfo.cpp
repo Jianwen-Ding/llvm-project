@@ -447,15 +447,13 @@ static const Value *extendedIndex(const GetElementPtrInst *G) {
   return Idx;
 }
 
-static bool isFMulAdd(Intrinsic::ID ID) {
-  return ID == Intrinsic::fma || ID == Intrinsic::fmuladd;
-}
-
 static bool isNaNMinMax(Intrinsic::ID ID) {
   return ID == Intrinsic::maximum || ID == Intrinsic::minimum;
 }
 
-static bool isFloatMinMax(Intrinsic::ID ID) {
+/// maxnum / minnum / maximum / minimum (not the minimumnum / maximumnum that
+/// AGX::isFloatMinMax also takes).
+static bool isClassicMinMax(Intrinsic::ID ID) {
   return ID == Intrinsic::maxnum || ID == Intrinsic::minnum || isNaNMinMax(ID);
 }
 
@@ -598,7 +596,7 @@ static unsigned deviceUnrollFactor(const Loop *L, ScalarEvolution &SE,
       if (auto *CB = dyn_cast<CallBase>(&I)) {
         auto *II = dyn_cast<IntrinsicInst>(CB);
         Intrinsic::ID ID = II ? II->getIntrinsicID() : Intrinsic::not_intrinsic;
-        Light &= isFMulAdd(ID) || isFloatMinMax(ID) || ID == Intrinsic::fabs;
+        Light &= AGX::isFMA(ID) || isClassicMinMax(ID) || ID == Intrinsic::fabs;
       }
       const LoadInst *LI = deviceLoad(I);
       if (!LI)
@@ -782,7 +780,7 @@ void AGXTTIImpl::getUnrollingPreferences(
     // same data, also whole, takes its loads' and exponentials' values:
     // L15-E545, softmax_f32v's third pass)
     // (not a running maxnum / minnum either: online_softmax_exp2_maxnum lost)
-    bool NumMinMax = hasCarriedIntrinsic(L, isFloatMinMax);
+    bool NumMinMax = hasCarriedIntrinsic(L, isClassicMinMax);
     // (and not past -agx-device-unroll-full-max-size instructions whole:
     // a thread's 64-float row softmax, 64 trips, took 2521 machine
     // instructions, L15-E551)
@@ -951,8 +949,8 @@ void AGXTTIImpl::getUnrollingPreferences(
             if (auto *LI = dyn_cast<LoadInst>(&I))
               return LI->isSimple() && Size(LI->getType());
             if (auto *II = dyn_cast<IntrinsicInst>(&I))
-              return isFMulAdd(II->getIntrinsicID()) ||
-                     isFloatMinMax(II->getIntrinsicID()) ||
+              return AGX::isFMA(II->getIntrinsicID()) ||
+                     isClassicMinMax(II->getIntrinsicID()) ||
                      II->getIntrinsicID() == Intrinsic::fabs ||
                      (AGXDeviceUnrollRuntimeStoresNarrow &&
                       II->getIntrinsicID() == Intrinsic::roundeven) ||
@@ -1162,8 +1160,8 @@ void AGXTTIImpl::getUnrollingPreferences(
                 I.getOpcode() == Instruction::FDiv)
               return false;
             if (auto *II = dyn_cast<IntrinsicInst>(&I))
-              return isFMulAdd(II->getIntrinsicID()) ||
-                     isFloatMinMax(II->getIntrinsicID());
+              return AGX::isFMA(II->getIntrinsicID()) ||
+                     isClassicMinMax(II->getIntrinsicID());
             return !isa<CallBase>(I);
           });
       LightOrExp |= LightMax && Insts <= 24;

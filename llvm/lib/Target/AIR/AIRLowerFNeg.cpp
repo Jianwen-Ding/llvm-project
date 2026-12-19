@@ -49,18 +49,4 @@ static bool lowerFNeg(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses AIRLowerFNegPass::run(Module &M,
-                                          ModuleAnalysisManager &AM) {
-  return lowerFNeg(M) ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
-
-bool AIRLowerFNegLegacy::runOnModule(Module &M) { return lowerFNeg(M); }
-
-char AIRLowerFNegLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRLowerFNegLegacy, DEBUG_TYPE, "AIR Lower FNeg", false,
-                false)
-
-ModulePass *llvm::createAIRLowerFNegLegacyPass() {
-  return new AIRLowerFNegLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRLowerFNeg, lowerFNeg, "AIR Lower FNeg")
