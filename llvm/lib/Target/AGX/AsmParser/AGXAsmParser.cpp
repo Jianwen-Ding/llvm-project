@@ -146,8 +146,9 @@ public:
   bool isRegKind(std::initializer_list<AGX::RegKind> Kinds) const {
     return Kind == Register && is_contained(Kinds, RegKind);
   }
-  bool isIntImm8() const {
-    return Kind == Immediate && ImmKind == IK_Int && isUInt<8>(Imm);
+  bool isIntImm8() const { return isImm() && isUInt<8>(Imm); }
+  bool isIntImm16() const {
+    return isImm() && (isInt<16>(Imm) || isUInt<16>(Imm));
   }
   bool hasOnlyMods(unsigned Allowed) const { return (Mods & ~Allowed) == 0; }
 
@@ -155,38 +156,31 @@ public:
       AGX::SRC_MOD_CACHE | AGX::SRC_MOD_DISCARD;
   static constexpr unsigned FPMods = AGX::SRC_MOD_ABS | AGX::SRC_MOD_NEG;
 
-  bool isSrcImpl(std::initializer_list<AGX::RegKind> Kinds,
-                 unsigned AllowedMods) const {
-    if (Kind == Immediate)
-      return isIntImm8();
-    return isRegKind(Kinds) && hasOnlyMods(HintMods | AllowedMods);
+  // The registers of a 16- or 32-bit source, and of a 16-bit one.
+  bool isWordReg() const {
+    return isRegKind({AGX::RegKind::GPR16, AGX::RegKind::GPR32,
+                      AGX::RegKind::UGPR16, AGX::RegKind::UGPR32});
+  }
+  bool isWordOrPairReg() const {
+    return isWordReg() || isRegKind({AGX::RegKind::GPR64});
+  }
+  bool isHalfReg() const {
+    return isRegKind(
+        {AGX::RegKind::GPR16, AGX::RegKind::UGPR16, AGX::RegKind::UGPR32});
   }
 
-  bool isSrc() const {
-    return isSrcImpl({AGX::RegKind::GPR16, AGX::RegKind::GPR32,
-                      AGX::RegKind::UGPR16, AGX::RegKind::UGPR32},
-                     0);
+  bool isSrcImpl(bool IsSrcReg, unsigned AllowedMods) const {
+    if (Kind == Immediate)
+      return isIntImm8();
+    return IsSrcReg && hasOnlyMods(HintMods | AllowedMods);
   }
-  bool isSrc64() const {
-    return isSrcImpl({AGX::RegKind::GPR16, AGX::RegKind::GPR32,
-                      AGX::RegKind::GPR64, AGX::RegKind::UGPR16,
-                      AGX::RegKind::UGPR32},
-                     0);
-  }
-  bool isSrc16() const {
-    return isSrcImpl(
-        {AGX::RegKind::GPR16, AGX::RegKind::UGPR16, AGX::RegKind::UGPR32}, 0);
-  }
-  bool isSrcSX() const {
-    return isSrcImpl({AGX::RegKind::GPR16, AGX::RegKind::GPR32,
-                      AGX::RegKind::UGPR16, AGX::RegKind::UGPR32},
-                     AGX::SRC_MOD_SX);
-  }
+
+  bool isSrc() const { return isSrcImpl(isWordReg(), 0); }
+  bool isSrc64() const { return isSrcImpl(isWordOrPairReg(), 0); }
+  bool isSrc16() const { return isSrcImpl(isHalfReg(), 0); }
+  bool isSrcSX() const { return isSrcImpl(isWordReg(), AGX::SRC_MOD_SX); }
   bool isSrcSX64() const {
-    return isSrcImpl({AGX::RegKind::GPR16, AGX::RegKind::GPR32,
-                      AGX::RegKind::GPR64, AGX::RegKind::UGPR16,
-                      AGX::RegKind::UGPR32},
-                     AGX::SRC_MOD_SX);
+    return isSrcImpl(isWordOrPairReg(), AGX::SRC_MOD_SX);
   }
   bool isFPImm() const {
     if (Kind != Immediate)
@@ -195,29 +189,20 @@ public:
       return AGX::encodeFPImm8(FPImm).has_value();
     return isIntImm8();
   }
-  bool isSrcF() const {
+  bool isSrcFImpl(bool IsSrcReg) const {
     if (Kind == Immediate)
       return isFPImm();
-    return isRegKind({AGX::RegKind::GPR16, AGX::RegKind::GPR32,
-                      AGX::RegKind::UGPR16, AGX::RegKind::UGPR32}) &&
-           hasOnlyMods(HintMods | FPMods);
+    return IsSrcReg && hasOnlyMods(HintMods | FPMods);
   }
+  bool isSrcF() const { return isSrcFImpl(isWordReg()); }
   // A SIMD-group matrix fragment: SrcF, or a 64-bit pair (the two float
   // elements simd_matrix_fmadd32 takes in each operand, as code generation
   // writes them).
   bool isSrcFPair() const {
-    if (isSrcF())
-      return true;
-    return Kind != Immediate && isRegKind({AGX::RegKind::GPR64}) &&
-           hasOnlyMods(HintMods | FPMods);
+    return isSrcF() || (isRegKind({AGX::RegKind::GPR64}) &&
+                        hasOnlyMods(HintMods | FPMods));
   }
-  bool isSrcF16() const {
-    if (Kind == Immediate)
-      return isFPImm();
-    return isRegKind({AGX::RegKind::GPR16, AGX::RegKind::UGPR16,
-                      AGX::RegKind::UGPR32}) &&
-           hasOnlyMods(HintMods | FPMods);
-  }
+  bool isSrcF16() const { return isSrcFImpl(isHalfReg()); }
   bool isCmpselSrc() const { return isSrc(); }
 
   bool isDstImpl(std::initializer_list<AGX::RegKind> Kinds) const {
@@ -265,9 +250,7 @@ public:
     return (Kind == Register && !Reg) ||
            isRegKind({AGX::RegKind::GPR16, AGX::RegKind::GPR32});
   }
-  bool isStoreFlag() const {
-    return Kind == Immediate && ImmKind == IK_Int && Imm >= 0 && Imm <= 3;
-  }
+  bool isStoreFlag() const { return isImm() && Imm >= 0 && Imm <= 3; }
   bool isAtomicSrc() const {
     return isRegKind({AGX::RegKind::GPR32, AGX::RegKind::GPR64});
   }
@@ -275,22 +258,16 @@ public:
     return isRegKind({AGX::RegKind::GPR64, AGX::RegKind::UGPR64});
   }
   bool isMemIndex() const {
-    return (Kind == Immediate && ImmKind == IK_Int &&
-            (isInt<16>(Imm) || isUInt<16>(Imm))) ||
-           isRegKind({AGX::RegKind::GPR32});
+    return isIntImm16() || isRegKind({AGX::RegKind::GPR32});
   }
   bool isLocalBase() const {
-    return (Kind == Immediate && ImmKind == IK_Int && Imm == 0) ||
+    return (isImm() && Imm == 0) ||
            isRegKind({AGX::RegKind::GPR16, AGX::RegKind::UGPR16});
   }
   bool isLocalIndex() const {
-    return (Kind == Immediate && ImmKind == IK_Int &&
-            (isInt<16>(Imm) || isUInt<16>(Imm))) ||
-           isRegKind({AGX::RegKind::GPR16});
+    return isIntImm16() || isRegKind({AGX::RegKind::GPR16});
   }
-  bool isBrTarget() const {
-    return Kind == Expression || (Kind == Immediate && ImmKind == IK_Int);
-  }
+  bool isBrTarget() const { return Kind == Expression || isImm(); }
 
   void addSrcOperands(MCInst &Inst, unsigned N) const {
     assert(N == 2 && "invalid number of operands");
@@ -427,9 +404,7 @@ static bool parseOneReg(StringRef S, char &File, unsigned &Number,
     Half = S.back();
     S = S.drop_back();
   }
-  if (S.empty() || S.getAsInteger(10, Number))
-    return false;
-  return true;
+  return !S.empty() && !S.getAsInteger(10, Number);
 }
 
 bool AGXAsmParser::parseRegName(StringRef Name, ParsedReg &PR,
@@ -476,10 +451,8 @@ bool AGXAsmParser::parseRegName(StringRef Name, ParsedReg &PR,
   PR.HalfIndex = First;
   PR.Count = Elts.size();
   if (File == 'u') {
-    if (Is16 && PR.Count == 1)
-      PR.Kind = AGX::RegKind::UGPR16;
-    else if (!Is16 && PR.Count == 1)
-      PR.Kind = AGX::RegKind::UGPR32;
+    if (PR.Count == 1)
+      PR.Kind = Is16 ? AGX::RegKind::UGPR16 : AGX::RegKind::UGPR32;
     else if (!Is16 && PR.Count == 2)
       PR.Kind = AGX::RegKind::UGPR64;
     else
@@ -778,12 +751,11 @@ ParseStatus AGXAsmParser::parseMemReg(OperandVector &Operands) {
     return ParseStatus::NoMatch;
   // Register tuples are kept whole; memory instructions encode their first
   // register. 16-bit tuples are represented by their first half register.
-  AGX::RegKind Kind = PR.Kind;
-  MCRegister Reg = AGX::getRegister(Kind, PR.HalfIndex, MRI());
+  MCRegister Reg = AGX::getRegister(PR.Kind, PR.HalfIndex, MRI());
   if (!Reg)
     return Error(S, "invalid register");
   Parser.Lex();
-  Operands.push_back(AGXOperand::createReg(Reg, Kind, 0, S, E));
+  Operands.push_back(AGXOperand::createReg(Reg, PR.Kind, 0, S, E));
   return ParseStatus::Success;
 }
 

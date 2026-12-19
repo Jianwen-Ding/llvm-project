@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AIRArgumentBuffer.h"
+#include "AIR.h"
 
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -122,18 +123,5 @@ static bool runImpl(Module &M) {
 
 } // namespace
 
-PreservedAnalyses AIRArgumentBufferPass::run(Module &M,
-                                             ModuleAnalysisManager &) {
-  return runImpl(M) ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
-
-bool AIRArgumentBufferLegacy::runOnModule(Module &M) { return runImpl(M); }
-
-char AIRArgumentBufferLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRArgumentBufferLegacy, DEBUG_TYPE,
-                "Pack kernel buffers into a Metal argument buffer", false, false)
-
-ModulePass *llvm::createAIRArgumentBufferLegacyPass() {
-  return new AIRArgumentBufferLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRArgumentBuffer, runImpl,
+                       "Pack kernel buffers into a Metal argument buffer")

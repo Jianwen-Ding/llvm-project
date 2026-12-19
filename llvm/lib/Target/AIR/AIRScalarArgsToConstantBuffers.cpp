@@ -9,6 +9,7 @@
 #include "AIRScalarArgsToConstantBuffers.h"
 #include "AIR.h"
 #include "AIRAddressSpaces.h"
+#include "AIRKernelParams.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -121,9 +122,7 @@ static bool scalarArgsToConstantBuffers(Module &M,
     return false;
   // Kernels are the functions marked "air-kernel" when the module marks any,
   // otherwise those nothing calls (as air-system-values decides).
-  bool HaveKernelAttr = any_of(M, [](const Function &F) {
-    return !F.isDeclaration() && F.hasFnAttribute("air-kernel");
-  });
+  bool HaveKernelAttr = moduleMarksKernels(M);
   SmallVector<Function *, 4> Kernels;
   for (Function &F : M) {
     if (F.isDeclaration())

@@ -445,21 +445,5 @@ static bool tgBarrierInsert(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses AIRTGBarrierInsertPass::run(Module &M,
-                                                ModuleAnalysisManager &AM) {
-  return tgBarrierInsert(M) ? PreservedAnalyses::none()
-                            : PreservedAnalyses::all();
-}
-
-bool AIRTGBarrierInsertLegacy::runOnModule(Module &M) {
-  return tgBarrierInsert(M);
-}
-
-char AIRTGBarrierInsertLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRTGBarrierInsertLegacy, DEBUG_TYPE,
-                "AIR Threadgroup Barrier Insertion", false, false)
-
-ModulePass *llvm::createAIRTGBarrierInsertLegacyPass() {
-  return new AIRTGBarrierInsertLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRTGBarrierInsert, tgBarrierInsert,
+                       "AIR Threadgroup Barrier Insertion")

@@ -177,18 +177,5 @@ static bool runImpl(Module &M) {
 
 } // namespace
 
-PreservedAnalyses AIRAliasAnnotatePass::run(Module &M,
-                                              ModuleAnalysisManager &AM) {
-  return runImpl(M) ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
-
-bool AIRAliasAnnotateLegacy::runOnModule(Module &M) { return runImpl(M); }
-
-char AIRAliasAnnotateLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRAliasAnnotateLegacy, DEBUG_TYPE,
-                "AIR-style alias-metadata annotate", false, false)
-
-ModulePass *llvm::createAIRAliasAnnotateLegacyPass() {
-  return new AIRAliasAnnotateLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRAliasAnnotate, runImpl,
+                       "AIR-style alias-metadata annotate")

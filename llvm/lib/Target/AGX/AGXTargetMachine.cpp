@@ -16,7 +16,6 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGXTargetMachine.h"
-#include "llvm/Transforms/Scalar.h"
 #include "llvm/Transforms/Utils/SimplifyCFGOptions.h"
 #include "AGX.h"
 #include "AGXAliasAnalysis.h"
@@ -144,15 +143,12 @@ AGXTargetMachine::getSubtargetImpl(const Function &F) const {
   std::string FS =
       FSAttr.isValid() ? FSAttr.getValueAsString().str() : TargetFS;
   // The module flag "agx-strict" selects Mesa's instruction forms for every
-  // function of the module.
-  if (const auto *Flag = mdconst::extract_or_null<ConstantInt>(
-          F.getParent()->getModuleFlag("agx-strict")))
-    if (!Flag->isZero())
-      FS = FS.empty() ? "+agx-strict" : FS + ",+agx-strict";
-  if (const auto *Flag = mdconst::extract_or_null<ConstantInt>(
-          F.getParent()->getModuleFlag("agx-checked")))
-    if (!Flag->isZero())
-      FS = FS.empty() ? "+agx-checked" : FS + ",+agx-checked";
+  // function of the module (and "agx-checked" checked mode).
+  for (const char *Feature : {"agx-strict", "agx-checked"})
+    if (const auto *Flag = mdconst::extract_or_null<ConstantInt>(
+            F.getParent()->getModuleFlag(Feature));
+        Flag && !Flag->isZero())
+      FS += (FS.empty() ? "+" : ",+") + std::string(Feature);
 
   auto &I = SubtargetMap[CPU + FS];
   if (!I)
@@ -255,30 +251,23 @@ void AGXTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
           FPM.addPass(AGXAliasVersioningLoopsPass());
         }
       });
-  PB.registerPipelineParsingCallback(
-      [](StringRef Name, FunctionPassManager &FPM,
-         ArrayRef<PassBuilder::PipelineElement>) {
-        if (Name != "agx-stride-loop-versioning")
-          return false;
-        FPM.addPass(AGXStrideLoopVersioningPass());
-        return true;
-      });
-  PB.registerPipelineParsingCallback(
-      [](StringRef Name, FunctionPassManager &FPM,
-         ArrayRef<PassBuilder::PipelineElement>) {
-        if (Name != "agx-wrap-exit-loops")
-          return false;
-        FPM.addPass(AGXWrapExitLoopsPass());
-        return true;
-      });
-  PB.registerPipelineParsingCallback(
-      [](StringRef Name, FunctionPassManager &FPM,
-         ArrayRef<PassBuilder::PipelineElement>) {
-        if (Name != "agx-mark-exps-below-max")
-          return false;
-        FPM.addPass(AGXMarkExpsBelowMaxPass());
-        return true;
-      });
+  // A function pass by its name in a -passes pipeline.
+  auto ParseFunctionPass = [&PB](StringRef PassName, auto MakePass) {
+    PB.registerPipelineParsingCallback(
+        [=](StringRef Name, FunctionPassManager &FPM,
+            ArrayRef<PassBuilder::PipelineElement>) {
+          if (Name != PassName)
+            return false;
+          FPM.addPass(MakePass());
+          return true;
+        });
+  };
+  ParseFunctionPass("agx-stride-loop-versioning",
+                    [] { return AGXStrideLoopVersioningPass(); });
+  ParseFunctionPass("agx-wrap-exit-loops",
+                    [] { return AGXWrapExitLoopsPass(); });
+  ParseFunctionPass("agx-mark-exps-below-max",
+                    [] { return AGXMarkExpsBelowMaxPass(); });
   // Compare-exchange loops of native atomic operations as those operations,
   // where instcombine has cleaned them up.
   PB.registerPeepholeEPCallback(
@@ -286,22 +275,10 @@ void AGXTargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
         if (Level != OptimizationLevel::O0)
           FPM.addPass(AGXCmpXchgLoopsPass(*this));
       });
-  PB.registerPipelineParsingCallback(
-      [this](StringRef Name, FunctionPassManager &FPM,
-             ArrayRef<PassBuilder::PipelineElement>) {
-        if (Name != "agx-cmpxchg-loops")
-          return false;
-        FPM.addPass(AGXCmpXchgLoopsPass(*this));
-        return true;
-      });
-  PB.registerPipelineParsingCallback(
-      [](StringRef Name, FunctionPassManager &FPM,
-         ArrayRef<PassBuilder::PipelineElement>) {
-        if (Name != "agx-alias-version")
-          return false;
-        FPM.addPass(AGXAliasVersioningPass());
-        return true;
-      });
+  ParseFunctionPass("agx-cmpxchg-loops",
+                    [this] { return AGXCmpXchgLoopsPass(*this); });
+  ParseFunctionPass("agx-alias-version",
+                    [] { return AGXAliasVersioningPass(); });
   PB.registerPipelineParsingCallback(
       [this](StringRef Name, ModulePassManager &MPM,
              ArrayRef<PassBuilder::PipelineElement>) {
@@ -547,6 +524,14 @@ class AGXScheduleDAGMILive : public ScheduleDAGMILive {
     return P.MaxSetPressure[GPRSet];
   }
 
+  /// The threads the kernel's threadgroups have: its known maximum, else
+  /// 1024.
+  unsigned threadgroupThreads() const {
+    unsigned Need = MF.getFunction().getFnAttributeAsParsedInteger(
+        "agx-max-threads-per-threadgroup", 1024);
+    return Need == 0 || Need > 1024 ? 1024 : Need;
+  }
+
 public:
   AGXScheduleDAGMILive(MachineSchedContext *C)
       : ScheduleDAGMILive(C, std::make_unique<GenericScheduler>(C)) {
@@ -579,10 +564,7 @@ public:
     // (L15-E239; 1.8 times until a row loop of transcendentals, 48 -> 74
     // halves and 68 -> 40 groups, was seen slower than its original order:
     // row_exp, row_sigmoid, cond_compute, sincos_rows -5%, L15-E761).
-    auto CoreGroups = [](unsigned H) {
-      H = alignTo(std::max(16u, H), 8);
-      return std::min(96u, 2 * (3328 / (2 * H)));
-    };
+    auto CoreGroups = coreGroupsForHalves;
     unsigned DeviceLoads = 0;
     for (MachineInstr &MI : make_range(RegionBegin, RegionEnd))
       DeviceLoads += isAGXDeviceLoad(MI);
@@ -604,17 +586,14 @@ public:
     // and 58 -> 26 groups; with stores, a row normalization's 58 -> 26 lost
     // 43%; bf16_dot_rows' 58 -> 12, 18%, L15-E753).
     if (Threads && AGXSchedKeepOccupancyNeed) {
-      unsigned Need = MF.getFunction().getFnAttributeAsParsedInteger(
-          "agx-max-threads-per-threadgroup", 1024);
-      if (Need == 0 || Need > 1024)
-        Need = 1024;
       bool Stores = false;
       for (MachineInstr &MI : make_range(RegionBegin, RegionEnd))
         Stores |= MI.mayStore();
       Threads = Stores || FewLoads ||
                 AGXSchedNeedCut * CoreGroups(After) <
                     10 * CoreGroups(Before) ||
-                AGXSubtarget::maxThreadsForHalves(After + 16) < Need;
+                AGXSubtarget::maxThreadsForHalves(After + 16) <
+                    threadgroupThreads();
     }
     // (a short region at E761's 1.2 times: swiglu's and permute4d's of 28
     // instructions, 96 -> 82 groups, and permute4d's of 33, 68 -> 58, hide
@@ -764,10 +743,7 @@ public:
     Reschedule(LoadsFirst);
     if (LoadsFirst) {
       unsigned H = regionHalves();
-      unsigned Need = MF.getFunction().getFnAttributeAsParsedInteger(
-          "agx-max-threads-per-threadgroup", 1024);
-      if (Need == 0 || Need > 1024)
-        Need = 1024;
+      unsigned Need = threadgroupThreads();
       // (or leaves the core fewer than 28 groups, fewer than before: too few
       // to hide the latency the loads ahead saved: attention decode's 40 ->
       // 26, whose loads ahead gained under E498 and lost once its per-key
@@ -885,8 +861,7 @@ static unsigned mulChainDepth(Function &F) {
       unsigned D = 0;
       for (Value *V : I.operands())
         if (auto *OI = dyn_cast<Instruction>(V))
-          if (auto It = Depth.find(OI); It != Depth.end())
-            D = std::max(D, It->second);
+          D = std::max(D, Depth.lookup(OI));
       if (Op == Instruction::Mul && !isa<Constant>(I.getOperand(0)) &&
           !isa<Constant>(I.getOperand(1)))
         ++D;
@@ -1011,8 +986,8 @@ public:
       Value *Ptr = getLoadStorePointerOperand(&I);
       if (!Ptr || Ptr->getType()->getPointerAddressSpace() != 1)
         continue;
-      // (index, scale in elements of T) along the chain
-      SmallVector<std::pair<Value *, uint64_t>, 4> Terms;
+      // the indices, in elements of T, along the chain
+      SmallVector<Value *, 4> Terms;
       Type *T = nullptr;
       uint64_t S = 0;
       int64_t ConstElems = 0;
@@ -1056,7 +1031,7 @@ public:
             Ok = false;
             break;
           }
-          Terms.push_back({X, 1});
+          Terms.push_back(X);
         }
         ++Geps;
         P = G->getPointerOperand();
@@ -1066,7 +1041,7 @@ public:
       // every term non-negative, their sum below 2^32
       SimplifyQuery SQ(DL, &I);
       uint64_t Max = uint64_t(ConstElems);
-      for (auto &[X, Sc] : Terms) {
+      for (Value *X : Terms) {
         // (known bits: through the shifts and additions of the bounded
         // thread positions)
         KnownBits K = computeKnownBits(X, SQ);
@@ -1107,7 +1082,7 @@ public:
         return B.CreateTrunc(X, B.getInt32Ty());
       };
       Value *Sum = nullptr;
-      for (auto &[X, Sc] : Terms) {
+      for (Value *X : Terms) {
         Value *X32 = Low(X, 0);
         Sum = Sum ? B.CreateAdd(Sum, X32, "", /*HasNUW=*/true) : X32;
       }
@@ -1298,40 +1273,37 @@ bool AGXPassConfig::addPreISel() {
   // L14-E1), but before AGXNarrowInductions, which proves counters from
   // thread positions non-negative with them (L15-E224).
   addPass(createAGXSpecialRegisterRangesPass());
-  // After loop strength reduction, which makes 64-bit counters of PTX's
-  // 64-bit address arithmetic.
-  if (getOptLevel() != CodeGenOptLevel::None)
+  if (getOptLevel() != CodeGenOptLevel::None) {
+    // After loop strength reduction, which makes 64-bit counters of PTX's
+    // 64-bit address arithmetic.
     addPass(createAGXNarrowInductionsPass());
-  // 64-bit sums of zero-extended 32-bit values in 32-bit words (L15-E678).
-  if (getOptLevel() != CodeGenOptLevel::None)
+    // 64-bit sums of zero-extended 32-bit values in 32-bit words (L15-E678).
     addPass(createAGXSplitWideAccumulatorsPass());
-  // 64-bit byte offsets that remain, of word accesses: a copy with a 32-bit
-  // counter of words, the accesses' index register (L15-E674).
-  if (getOptLevel() != CodeGenOptLevel::None)
+    // 64-bit byte offsets that remain, of word accesses: a copy with a 32-bit
+    // counter of words, the accesses' index register (L15-E674).
     addPass(createAGXWordCounterVersioningPass());
-  // Word accesses at a counter of bytes or halves indexed by a counter of
-  // words, once the counters are 32 bits (L15-E594).
-  if (getOptLevel() != CodeGenOptLevel::None)
+    // Word accesses at a counter of bytes or halves indexed by a counter of
+    // words, once the counters are 32 bits (L15-E594).
     addPass(createAGXWordIndicesPass());
-  // The phis of an if's empty side (left by AGXCodeGenPrepare's merging of
-  // || and && conditions) become selects, as SimplifyCFG folds two-entry
-  // phis: an if is execution mask operations, which cost more than the
-  // speculated selects. Without SimplifyCFG's branch simplification, which
-  // would make switches of comparison chains.
-  if (getOptLevel() != CodeGenOptLevel::None && AGXPreISelSimplifyCFG)
-    addPass(createCFGSimplificationPass(
-        SimplifyCFGOptions()
-            .bonusInstThreshold(AGXPreISelSimplifyCFG)
-            .setSimplifyCondBranch(false)));
-  // (SimplifyCFG ends the blocks of a llvm.trap, noreturn, with unreachable
-  // again: back to branches to the single return, as AGXCodeGenPrepare left
-  // them)
-  if (getOptLevel() != CodeGenOptLevel::None && AGXPreISelSimplifyCFG &&
-      AGXUnifyExitsAfterSimplifyCFG)
-    addPass(createAGXUnifyExitsPass());
-  // After that SimplifyCFG, which would speculate the fallbacks again.
-  if (getOptLevel() != CodeGenOptLevel::None)
+    if (AGXPreISelSimplifyCFG) {
+      // The phis of an if's empty side (left by AGXCodeGenPrepare's merging
+      // of || and && conditions) become selects, as SimplifyCFG folds
+      // two-entry phis: an if is execution mask operations, which cost more
+      // than the speculated selects. Without SimplifyCFG's branch
+      // simplification, which would make switches of comparison chains.
+      addPass(createCFGSimplificationPass(
+          SimplifyCFGOptions()
+              .bonusInstThreshold(AGXPreISelSimplifyCFG)
+              .setSimplifyCondBranch(false)));
+      // (SimplifyCFG ends the blocks of a llvm.trap, noreturn, with
+      // unreachable again: back to branches to the single return, as
+      // AGXCodeGenPrepare left them)
+      if (AGXUnifyExitsAfterSimplifyCFG)
+        addPass(createAGXUnifyExitsPass());
+    }
+    // After that SimplifyCFG, which would speculate the fallbacks again.
     addPass(createAGXRareFallbacksPass());
+  }
   // Bring the CFG into the structured form AGXAnnotateControlFlow expects.
   addPass(createLowerSwitchPass());
   addPass(createFixIrreduciblePass());

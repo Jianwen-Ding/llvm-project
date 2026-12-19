@@ -123,6 +123,32 @@ bool hasDouble(Type *T) {
   return hasDouble(T, Seen);
 }
 
+/// Whether CB returns or takes a double (or a vector of them).
+bool callHasDouble(const CallBase &CB) {
+  return isDouble(CB.getType()) ||
+         any_of(CB.args(), [](const Use &U) { return isDouble(U->getType()); });
+}
+
+/// Whether I has a double anywhere in the types it names.
+bool usesDouble(const Instruction &I) {
+  if (hasDouble(I.getType()) ||
+      any_of(I.operands(), [](const Use &U) { return hasDouble(U->getType()); }))
+    return true;
+  if (auto *AI = dyn_cast<AllocaInst>(&I))
+    return hasDouble(AI->getAllocatedType());
+  if (auto *GEP = dyn_cast<GetElementPtrInst>(&I))
+    return hasDouble(GEP->getSourceElementType());
+  return false;
+}
+
+/// The types of Vs.
+SmallVector<Type *, 4> typesOf(ArrayRef<Value *> Vs) {
+  SmallVector<Type *, 4> Tys;
+  for (Value *V : Vs)
+    Tys.push_back(V->getType());
+  return Tys;
+}
+
 bool isConstrained(const Function &F) {
   return F.getName().starts_with("llvm.experimental.constrained.");
 }
@@ -304,10 +330,7 @@ bool emulatesDouble(StringRef Base) {
 /// is scalar). False if I is not one this splits.
 bool scalarizeDoubles(Instruction &I) {
   auto *II = dyn_cast<IntrinsicInst>(&I);
-  bool Dbl = II ? (isDouble(I.getType()) ||
-                   any_of(II->args(),
-                          [](const Use &U) { return isDouble(U->getType()); }))
-                : isDoubleOp(I);
+  bool Dbl = II ? callHasDouble(*II) : isDoubleOp(I);
   if (!Dbl)
     return false;
   FixedVectorType *VT = dyn_cast<FixedVectorType>(I.getType());
@@ -326,13 +349,10 @@ bool scalarizeDoubles(Instruction &I) {
                                                 : Op);
     Value *X;
     if (II) {
-      SmallVector<Type *, 4> Tys;
-      for (Value *Op : Ops)
-        Tys.push_back(Op->getType());
       SmallVector<Type *, 4> Overloads;
-      if (!Intrinsic::isSignatureValid(II->getIntrinsicID(),
-                                       FunctionType::get(Ty, Tys, false),
-                                       Overloads))
+      if (!Intrinsic::isSignatureValid(
+              II->getIntrinsicID(),
+              FunctionType::get(Ty, typesOf(Ops), false), Overloads))
         return false; // (no lane has been used yet: the extracts are dead)
       Function *Decl = Intrinsic::getOrInsertDeclaration(
           I.getModule(), II->getIntrinsicID(), Overloads);
@@ -368,10 +388,10 @@ std::string doubleMask(Type *Ret, ArrayRef<Type *> Ops) {
 
 using LibFn = function_ref<Value *(StringRef, Type *, ArrayRef<Value *>)>;
 
-/// The module asks for IEEE f32 (air.ieee-fp32), at B's position.
-static bool ieeeModuleOf(IRBuilderBase &B) {
-  auto *Flag = mdconst::extract_or_null<ConstantInt>(
-      B.GetInsertBlock()->getModule()->getModuleFlag("air.ieee-fp32"));
+/// M asks for IEEE f32 (the module flag air.ieee-fp32).
+static bool ieeeModule(const Module &M) {
+  auto *Flag =
+      mdconst::extract_or_null<ConstantInt>(M.getModuleFlag("air.ieee-fp32"));
   return Flag && !Flag->isZero();
 }
 
@@ -431,6 +451,39 @@ Value *directed(IRBuilderBase &B, StringRef Base, ArrayRef<Value *> A,
   }
   Type *I16 = B.getInt16Ty(), *I32 = B.getInt32Ty(), *I64 = B.getInt64Ty();
   auto Is = [&](unsigned C) { return B.CreateICmpEQ(Rounding, B.getInt32(C)); };
+  // Float V as the bits of the double.
+  auto FromF32 = [&](Value *V) {
+    return Lib("__air_f64_from_f32", I64, {B.CreateBitCast(V, I32)});
+  };
+  // The double of bits D rounded to bfloat in the rounding direction.
+  auto ToBF16 = [&](Value *D) {
+    return B.CreateBitCast(
+        B.CreateTrunc(Lib("__air_f64_to_bf16_r", I32, {D, Rounding}), I16), ST);
+  };
+  // Branches to a new join block where Ok and otherwise to a new slow block,
+  // which B continues in. Returns the block left and the join block.
+  auto SplitSlow = [&](Value *Ok,
+                       const Twine &Name) -> std::pair<BasicBlock *, BasicBlock *> {
+    BasicBlock *Here = B.GetInsertBlock();
+    Function *Fn = Here->getParent();
+    BasicBlock *Slow = BasicBlock::Create(B.getContext(), Name + ".slow", Fn);
+    BasicBlock *Done = BasicBlock::Create(B.getContext(), Name + ".join", Fn);
+    B.CreateCondBr(Ok, Done, Slow);
+    B.SetInsertPoint(Slow);
+    return {Here, Done};
+  };
+  // Ends the slow path, whose result is SlowV, and joins it in Done with
+  // FastV of FastBB.
+  auto JoinSlow = [&](BasicBlock *Done, Value *FastV, BasicBlock *FastBB,
+                      Value *SlowV) -> PHINode * {
+    BasicBlock *SlowEnd = B.GetInsertBlock();
+    B.CreateBr(Done);
+    B.SetInsertPoint(Done);
+    PHINode *P = B.CreatePHI(ST, 2);
+    P->addIncoming(FastV, FastBB);
+    P->addIncoming(SlowV, SlowEnd);
+    return P;
+  };
 
   if (Integral) {
     // bfloat through float (exact both ways: the results are integers of
@@ -470,7 +523,7 @@ Value *directed(IRBuilderBase &B, StringRef Base, ArrayRef<Value *> A,
     // toward zero: down from above a positive operand, up from below a
     // negative one
     Value *XNeg = B.CreateFCmpOLT(X, ConstantFP::get(B.getFloatTy(), 0.0));
-    if (ieeeModuleOf(B)) {
+    if (ieeeModule(*B.GetInsertBlock()->getModule())) {
       // On the bits: a float comparison reads a subnormal operand as zero where the GPU flushes.
       auto Order = [&](Value *V) {
         Value *Bits = B.CreateBitCast(V, I32);
@@ -630,16 +683,10 @@ Value *directed(IRBuilderBase &B, StringRef Base, ArrayRef<Value *> A,
         SBits);
     Value *Nearest = f32ToBF16(B, B.CreateBitCast(Odd, F32));
     Value *R = B.CreateSelect(Is(1), Nearest, TruncDirected(Dir, ST));
-    BasicBlock *Here = B.GetInsertBlock();
-    Function *Fn = Here->getParent();
-    BasicBlock *Slow = BasicBlock::Create(B.getContext(), "bf16.fma.slow", Fn);
-    BasicBlock *Done = BasicBlock::Create(B.getContext(), "bf16.fma.join", Fn);
-    B.CreateCondBr(Ok, Done, Slow);
-    B.SetInsertPoint(Slow);
+    auto [Here, Done] = SplitSlow(Ok, "bf16.fma");
     SmallVector<Value *, 4> Args;
     for (Value *V : {X, Y, Z})
-      Args.push_back(
-          Lib("__air_f64_from_f32", I64, {B.CreateBitCast(V, I32)}));
+      Args.push_back(FromF32(V));
     // to nearest, the double rounded to odd (toward zero, the last bit set
     // where it is inexact: where rounding away from zero differs; a result
     // toward zero of zero is exact, as no product of bfloats is below the
@@ -655,16 +702,7 @@ Value *directed(IRBuilderBase &B, StringRef Base, ArrayRef<Value *> A,
     Value *DOdd = B.CreateOr(DTZ, B.CreateZExt(SlowInexact, I64));
     Args.push_back(Rounding);
     Value *D = B.CreateSelect(Is(1), DOdd, Lib("__air_f64_fma_r", I64, Args));
-    Value *SlowR = B.CreateBitCast(
-        B.CreateTrunc(Lib("__air_f64_to_bf16_r", I32, {D, Rounding}), I16),
-        ST);
-    BasicBlock *SlowEnd = B.GetInsertBlock();
-    B.CreateBr(Done);
-    B.SetInsertPoint(Done);
-    PHINode *Phi = B.CreatePHI(ST, 2);
-    Phi->addIncoming(R, Here);
-    Phi->addIncoming(SlowR, SlowEnd);
-    return Phi;
+    return JoinSlow(Done, R, Here, ToBF16(D));
   }
   // add, sub and mul of halves: the float fast path, exact for any halves
   // (their magnitudes and the results' are within its range), rounded in the
@@ -695,25 +733,12 @@ Value *directed(IRBuilderBase &B, StringRef Base, ArrayRef<Value *> A,
     if (ST->isHalfTy())
       return R;
     // bfloats outside the fast path's range: the double precision path
-    BasicBlock *Here = B.GetInsertBlock();
-    Function *Fn = Here->getParent();
-    BasicBlock *Slow = BasicBlock::Create(B.getContext(), "directed.slow", Fn);
-    BasicBlock *Done = BasicBlock::Create(B.getContext(), "directed.join", Fn);
-    B.CreateCondBr(B.CreateOr(Ok, Is(1)), Done, Slow);
-    B.SetInsertPoint(Slow);
-    Value *Ext0 = Lib("__air_f64_from_f32", I64, {B.CreateBitCast(X, I32)});
-    Value *Ext1 = Lib("__air_f64_from_f32", I64, {B.CreateBitCast(Y, I32)});
+    auto [Here, Done] = SplitSlow(B.CreateOr(Ok, Is(1)), "directed");
+    Value *Ext0 = FromF32(X);
+    Value *Ext1 = FromF32(Y);
     Value *D = Lib(Base == "fmul" ? "__air_f64_mul_r" : "__air_f64_add_r", I64,
                    {Ext0, Ext1, Rounding});
-    Value *SlowR = B.CreateBitCast(
-        B.CreateTrunc(Lib("__air_f64_to_bf16_r", I32, {D, Rounding}), I16), ST);
-    BasicBlock *SlowEnd = B.GetInsertBlock();
-    B.CreateBr(Done);
-    B.SetInsertPoint(Done);
-    PHINode *P = B.CreatePHI(ST, 2);
-    P->addIncoming(R, Here);
-    P->addIncoming(SlowR, SlowEnd);
-    return P;
+    return JoinSlow(Done, R, Here, ToBF16(D));
   }
   BasicBlock *FastBB = nullptr, *Join = nullptr;
   Value *Fast = nullptr;
@@ -721,12 +746,7 @@ Value *directed(IRBuilderBase &B, StringRef Base, ArrayRef<Value *> A,
     Value *X = A[0], *Y = Base == "fsub" ? B.CreateFNeg(A[1]) : A[1];
     Value *Ok;
     std::tie(Fast, Ok) = TwoFold(X, Y, Base == "fmul");
-    FastBB = B.GetInsertBlock();
-    Function *Fn = FastBB->getParent();
-    BasicBlock *Slow = BasicBlock::Create(B.getContext(), "directed.slow", Fn);
-    Join = BasicBlock::Create(B.getContext(), "directed.join", Fn);
-    B.CreateCondBr(B.CreateOr(Ok, Is(1)), Join, Slow);
-    B.SetInsertPoint(Slow);
+    std::tie(FastBB, Join) = SplitSlow(B.CreateOr(Ok, Is(1)), "directed");
   }
   Value *D;
   if (FromInt) {
@@ -768,16 +788,7 @@ Value *directed(IRBuilderBase &B, StringRef Base, ArrayRef<Value *> A,
   if (!ST->isFloatTy())
     Bits = B.CreateTrunc(Bits, I16);
   Value *R = B.CreateBitCast(Bits, ST);
-  if (Join) {
-    BasicBlock *SlowEnd = B.GetInsertBlock();
-    B.CreateBr(Join);
-    B.SetInsertPoint(Join);
-    PHINode *P = B.CreatePHI(ST, 2);
-    P->addIncoming(Fast, FastBB);
-    P->addIncoming(R, SlowEnd);
-    R = P;
-  }
-  return R;
+  return Join ? JoinSlow(Join, Fast, FastBB, R) : R;
 }
 
 class EmulateF64 {
@@ -817,36 +828,36 @@ private:
 /// denormal results and read denormal operands, which a GPU that flushes them
 /// (Metal's) does not.
 static bool ieeeF32(const Function &F) {
-  auto *Flag = mdconst::extract_or_null<ConstantInt>(
-      F.getParent()->getModuleFlag("air.ieee-fp32"));
-  return Flag && !Flag->isZero() &&
+  return ieeeModule(*F.getParent()) &&
          F.getDenormalMode(APFloat::IEEEsingle()).Output == DenormalMode::IEEE;
 }
 
-/// The module asks for IEEE f32 emulation (air.ieee-fp32), whatever F's own
-/// f32 denormal mode: bfloat arithmetic keeps its denormals (no .ftz form).
-static bool ieeeModule(const Function &F) {
-  auto *Flag = mdconst::extract_or_null<ConstantInt>(
-      F.getParent()->getModuleFlag("air.ieee-fp32"));
-  return Flag && !Flag->isZero();
+/// The constrained intrinsic of an arithmetic instruction or intrinsic that
+/// constrainBFloat() rewrites, or not_intrinsic.
+static Intrinsic::ID constrainedArith(const Instruction &I) {
+  if (auto *II = dyn_cast<IntrinsicInst>(&I))
+    return II->getIntrinsicID() == Intrinsic::fma ||
+                   II->getIntrinsicID() == Intrinsic::fmuladd
+               ? Intrinsic::experimental_constrained_fma
+               : Intrinsic::not_intrinsic;
+  switch (I.getOpcode()) {
+  case Instruction::FAdd:
+    return Intrinsic::experimental_constrained_fadd;
+  case Instruction::FSub:
+    return Intrinsic::experimental_constrained_fsub;
+  case Instruction::FMul:
+    return Intrinsic::experimental_constrained_fmul;
+  case Instruction::FDiv:
+    return Intrinsic::experimental_constrained_fdiv;
+  default:
+    return Intrinsic::not_intrinsic;
+  }
 }
 
 /// Bfloat arithmetic rounding to nearest (constrainBFloat()).
 static bool isBFloatArith(const Instruction &I) {
-  if (!I.getType()->getScalarType()->isBFloatTy())
-    return false;
-  if (auto *II = dyn_cast<IntrinsicInst>(&I))
-    return II->getIntrinsicID() == Intrinsic::fma ||
-           II->getIntrinsicID() == Intrinsic::fmuladd;
-  switch (I.getOpcode()) {
-  case Instruction::FAdd:
-  case Instruction::FSub:
-  case Instruction::FMul:
-  case Instruction::FDiv:
-    return true;
-  default:
-    return false;
-  }
+  return I.getType()->getScalarType()->isBFloatTy() &&
+         constrainedArith(I) != Intrinsic::not_intrinsic;
 }
 
 /// An f32 operation that ieee32 emulates: add, sub, mul, div, fma, sqrt.
@@ -916,8 +927,8 @@ static StringRef ieeeF32Op(const Instruction &I) {
 }
 
 bool EmulateF64::hasWork() {
-  for (Function &F : M)
-    if (!F.isDeclaration() && ieeeModule(F))
+  if (ieeeModule(M))
+    for (Function &F : M)
       for (Instruction &I : instructions(F))
         if ((ieeeF32(F) && !ieeeF32Op(I).empty()) || isBFloatArith(I))
           return true;
@@ -929,19 +940,8 @@ bool EmulateF64::hasWork() {
       return true;
     if (isConstrained(F) && !F.use_empty())
       return true;
-    for (Instruction &I : instructions(F)) {
-      if (hasDouble(I.getType()))
-        return true;
-      for (Value *Op : I.operands())
-        if (hasDouble(Op->getType()))
-          return true;
-      if (auto *AI = dyn_cast<AllocaInst>(&I);
-          AI && hasDouble(AI->getAllocatedType()))
-        return true;
-      if (auto *GEP = dyn_cast<GetElementPtrInst>(&I);
-          GEP && hasDouble(GEP->getSourceElementType()))
-        return true;
-    }
+    if (any_of(instructions(F), usesDouble))
+      return true;
   }
   return false;
 }
@@ -981,10 +981,7 @@ static Value *narrowIntToDouble(Value *X, bool Signed, Instruction *Before) {
 
 void EmulateF64::replaceWithEmulation(Instruction &I, StringRef Key,
                                       ArrayRef<Value *> Args) {
-  SmallVector<Type *, 4> Tys;
-  for (Value *A : Args)
-    Tys.push_back(A->getType());
-  FunctionType *FT = FunctionType::get(I.getType(), Tys, false);
+  FunctionType *FT = FunctionType::get(I.getType(), typesOf(Args), false);
   CallInst *New =
       CallInst::Create(emulation(Key, FT), Args, "", I.getIterator());
   New->takeName(&I);
@@ -998,31 +995,9 @@ void EmulateF64::replaceWithEmulation(Instruction &I, StringRef Key,
 /// bfloat arithmetic flushes denormals (a bfloat denormal is a float one),
 /// and the constrained bfloat operations have an exact emulation.
 static void constrainBFloat(Instruction &I) {
-  Intrinsic::ID ID;
-  switch (I.getOpcode()) {
-  case Instruction::FAdd:
-    ID = Intrinsic::experimental_constrained_fadd;
-    break;
-  case Instruction::FSub:
-    ID = Intrinsic::experimental_constrained_fsub;
-    break;
-  case Instruction::FMul:
-    ID = Intrinsic::experimental_constrained_fmul;
-    break;
-  case Instruction::FDiv:
-    ID = Intrinsic::experimental_constrained_fdiv;
-    break;
-  case Instruction::Call:
-    if (auto *II = dyn_cast<IntrinsicInst>(&I);
-        II && (II->getIntrinsicID() == Intrinsic::fma ||
-               II->getIntrinsicID() == Intrinsic::fmuladd)) {
-      ID = Intrinsic::experimental_constrained_fma;
-      break;
-    }
+  Intrinsic::ID ID = constrainedArith(I);
+  if (ID == Intrinsic::not_intrinsic)
     return;
-  default:
-    return;
-  }
   Type *Ty = I.getType();
   SmallVector<Value *, 3> Ops;
   if (auto *II = dyn_cast<IntrinsicInst>(&I))
@@ -1213,7 +1188,7 @@ static void speculateIEEEF32Runs(Function &F) {
 void EmulateF64::replaceOperations(Function &F) {
   if (ieeeF32(F))
     speculateIEEEF32Runs(F);
-  if (ieeeModule(F))
+  if (ieeeModule(M))
     for (Instruction &I : make_early_inc_range(instructions(F)))
       if (isBFloatArith(I))
         constrainBFloat(I);
@@ -1290,9 +1265,7 @@ void EmulateF64::replaceOperations(Function &F) {
       if (!Callee)
         continue;
       StringRef Name = Callee->getName();
-      bool Dbl = isDouble(CI->getType()) ||
-                 any_of(CI->args(),
-                        [](const Use &U) { return isDouble(U->getType()); });
+      bool Dbl = callHasDouble(*CI);
       if (StringRef As = airAsIntrinsic(Name); !As.empty() && Dbl)
         Name = As;
       else if (!Callee->isIntrinsic())
@@ -1313,18 +1286,17 @@ void EmulateF64::replaceOperations(Function &F) {
         Args.push_back(A);
         Tys.push_back(A->getType());
       }
-      if ((Name.starts_with("llvm.experimental.constrained.sitofp") ||
+      bool SIToFP =
+          Name.starts_with("llvm.experimental.constrained.sitofp");
+      if ((SIToFP ||
            Name.starts_with("llvm.experimental.constrained.uitofp")) &&
           CI->getType()->getScalarType()->isDoubleTy() && !Args.empty()) {
-        Args[0] = narrowIntToDouble(
-            Args[0], Name.starts_with("llvm.experimental.constrained.sitofp"),
-            CI);
+        Args[0] = narrowIntToDouble(Args[0], SIToFP, CI);
         Tys[0] = Args[0]->getType();
         // (the intrinsic's name is overloaded on the source type)
         if (Tys[0]->isIntegerTy(32))
-          Name = Name.starts_with("llvm.experimental.constrained.sitofp")
-                     ? "llvm.experimental.constrained.sitofp.f64.i32"
-                     : "llvm.experimental.constrained.uitofp.f64.i32";
+          Name = SIToFP ? "llvm.experimental.constrained.sitofp.f64.i32"
+                        : "llvm.experimental.constrained.uitofp.f64.i32";
       }
       // llvm.is.fpclass: its test (an immediate) specializes the emulation.
       if (Name.starts_with("llvm.is.fpclass") && CI->arg_size() == 2)
@@ -1371,13 +1343,10 @@ void EmulateF64::replaceOperations(Function &F) {
       SmallVector<Value *, 3> Ops(I.operands());
       if (isa<SIToFPInst>(I) || isa<UIToFPInst>(I))
         Ops[0] = narrowIntToDouble(Ops[0], isa<SIToFPInst>(I), &I);
-      SmallVector<Type *, 3> Tys;
-      for (Value *O : Ops)
-        Tys.push_back(O->getType());
       std::string Key = ("inst:" + Twine(I.getOpcodeName())).str();
       if (auto *C = dyn_cast<FCmpInst>(&I))
         Key += ":" + CmpInst::getPredicateName(C->getPredicate()).str();
-      Key += "|" + doubleMask(I.getType(), Tys);
+      Key += "|" + doubleMask(I.getType(), typesOf(Ops));
       replaceWithEmulation(I, Key, Ops);
     }
   }
@@ -1416,19 +1385,7 @@ void EmulateF64::doublesToBits() {
   }
   // A function changes when its type or its body has doubles.
   auto BodyHasDouble = [](Function &F) {
-    for (Instruction &I : instructions(F)) {
-      if (hasDouble(I.getType()) ||
-          any_of(I.operands(),
-                 [](const Use &U) { return hasDouble(U->getType()); }))
-        return true;
-      if (auto *AI = dyn_cast<AllocaInst>(&I);
-          AI && hasDouble(AI->getAllocatedType()))
-        return true;
-      if (auto *GEP = dyn_cast<GetElementPtrInst>(&I);
-          GEP && hasDouble(GEP->getSourceElementType()))
-        return true;
-    }
-    return false;
+    return any_of(instructions(F), usesDouble);
   };
   for (Function *F : OldFunctions) {
     auto *FT = cast<FunctionType>(Types.remapType(F->getFunctionType()));
@@ -1629,12 +1586,10 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
   Type *I32 = B.getInt32Ty(), *I64 = B.getInt64Ty(), *F32 = B.getFloatTy();
   auto Lib = [&](StringRef Name, Type *R, ArrayRef<Value *> Args) -> Value * {
     // A declaration, which linkSoftF64 defines once the bodies are written.
-    SmallVector<Type *, 3> Tys;
-    for (Value *A : Args)
-      Tys.push_back(A->getType());
     NeedSoftF64 = true;
     return B.CreateCall(
-        M.getOrInsertFunction(Name, FunctionType::get(R, Tys, false)), Args);
+        M.getOrInsertFunction(Name, FunctionType::get(R, typesOf(Args), false)),
+        Args);
   };
   auto Fin = [&](Value *V) {
     if (Ret->isVoidTy())
@@ -1659,6 +1614,15 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
   SmallVector<StringRef, 4> Parts;
   Key.split(Parts, '|');
   StringRef Op = Parts[0], Mask = Parts.size() > 1 ? Parts[1] : "";
+  // What follows Prefix in the last of the key's parts after the mask that
+  // starts with it.
+  auto Part = [&](StringRef Prefix) {
+    std::optional<StringRef> Found;
+    for (StringRef P : drop_begin(Parts, 2))
+      if (P.consume_front(Prefix))
+        Found = P;
+    return Found;
+  };
   if (StringRef Name = Op; Name.consume_front("ieee32:")) {
     // The hardware's result where no operand is a denormal and the result is
     // normal (an exponent field that is not zero: also infinities and NaNs),
@@ -1667,38 +1631,19 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
     // zero differs) and then to nearest f32, which rounds once (53 >= 24 + 2
     // bits).
     auto Bits = [&](Value *V) { return B.CreateBitCast(V, I32); };
-    auto Denormal = [&](Value *V) {
-      Value *X = Bits(V);
-      return B.CreateAnd(
-          B.CreateICmpEQ(B.CreateAnd(X, 0x7f800000), B.getInt32(0)),
-          B.CreateICmpNE(B.CreateAnd(X, 0x7fffff), B.getInt32(0)));
-    };
     Value *Fast;
-    if (Name == "add")
-      Fast = B.CreateFAdd(A[0], A[1]);
-    else if (Name == "sub")
-      Fast = B.CreateFSub(A[0], A[1]);
-    else if (Name == "mul")
-      Fast = B.CreateFMul(A[0], A[1]);
-    else if (Name == "div")
-      Fast = B.CreateFDiv(A[0], A[1]);
-    else if (Name == "div.approx") {
+    if (Name == "div.approx") {
       FastMathFlags FMF;
       FMF.setApproxFunc();
       FMF.setAllowReciprocal();
       Fast = B.CreateFDivFMF(A[0], A[1], FMF);
-    }
-    else if (Name == "fma")
-      Fast = B.CreateIntrinsic(Intrinsic::fma, {F32}, {A[0], A[1], A[2]});
-    else if (Name == "sqrt")
-      Fast = B.CreateUnaryIntrinsic(Intrinsic::sqrt, A[0]);
-    else
+    } else if (!(Fast = plainIEEEF32(B, Name, A))) {
       return NoEmulation();
+    }
     // (an operand is denormal when its magnitude's bits minus one, unsigned,
     // are below 0x7fffff: one minimum over the operands and one comparison,
     // where testing each operand's exponent and fraction made a loop of f32
     // operations six times slower on the M2 Max)
-    (void)Denormal;
     Value *Least = nullptr;
     for (Value *X : A) {
       Value *M = B.CreateSub(B.CreateAnd(Bits(X), 0x7fffffff), B.getInt32(1));
@@ -1822,13 +1767,12 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
   // nearest even, 2 upward, 3 downward): the metadata's. AIR has no
   // floating point environment: a dynamic rounding is to nearest.
   unsigned RoundingMode = 1;
-  for (StringRef P : drop_begin(Parts, 2))
-    if (P.consume_front("round."))
-      RoundingMode = StringSwitch<unsigned>(P)
-                         .Case("towardzero", 0)
-                         .Case("upward", 2)
-                         .Case("downward", 3)
-                         .Default(1);
+  if (auto P = Part("round."))
+    RoundingMode = StringSwitch<unsigned>(*P)
+                       .Case("towardzero", 0)
+                       .Case("upward", 2)
+                       .Case("downward", 3)
+                       .Default(1);
   Value *Rounding = B.getInt32(RoundingMode);
   bool Nearest = RoundingMode == 1;
   // The operation of an intrinsic or of an instruction.
@@ -1888,6 +1832,10 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
       return B.CreateXor(Floor(B.CreateXor(X, B.getInt64(SignBit))),
                          B.getInt64(SignBit));
     };
+    auto IsNaN = [&](Value *V) {
+      return B.CreateICmpUGT(B.CreateAnd(V, B.getInt64(AbsMask)),
+                             B.getInt64(0x7ff0000000000000ull));
+    };
     if (B2 == "fadd")
       R = RLib("__air_f64_add", I64, {A[0], A[1]});
     else if (B2 == "fsub")
@@ -1929,9 +1877,8 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
       // 2^51, 2^63)): one range test of |x|.
       unsigned Test = 0;
       bool Known = false;
-      for (StringRef P : drop_begin(Parts, 2))
-        if (P.consume_front("test:"))
-          Known = !P.getAsInteger(10, Test);
+      if (auto P = Part("test:"))
+        Known = !P->getAsInteger(10, Test);
       // the classes by magnitude, as (negative, positive) FPClassTest bits
       const std::pair<unsigned, unsigned> ByMagnitude[] = {
           {fcNegZero, fcPosZero}, {fcNegSubnormal, fcPosSubnormal},
@@ -2082,10 +2029,6 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
         return B.CreateXor(
             V, B.CreateAnd(B.CreateAShr(V, 63), B.getInt64(AbsMask)));
       };
-      auto IsNaN = [&](Value *V) {
-        return B.CreateICmpUGT(B.CreateAnd(V, B.getInt64(AbsMask)),
-                               B.getInt64(0x7ff0000000000000ull));
-      };
       Value *PickX = Min ? B.CreateICmpSLT(Key(X), Key(Y))
                          : B.CreateICmpSGT(Key(X), Key(Y));
       Value *XNaN = IsNaN(X), *YNaN = IsNaN(Y);
@@ -2133,9 +2076,8 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
       // to nearest even, down or up before), the conversion rounds itself
       // from the bits it shifts out.
       enum { RTZ, RNE, RDown, RUp } Mode = RTZ;
-      for (StringRef P : drop_begin(Parts, 2))
-        if (P.consume_front("round:"))
-          Mode = P == "rne" ? RNE : P == "down" ? RDown : RUp;
+      if (auto P = Part("round:"))
+        Mode = *P == "rne" ? RNE : *P == "down" ? RDown : RUp;
       Value *X0 = A[0];
       Value *Wrap = B.getFalse();
       Value *Hi = B.CreateTrunc(B.CreateLShr(X0, 32), I32);
@@ -2190,8 +2132,7 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
         Mag = B.CreateAdd(Mag, B.CreateZExt(Inc, I32));
       }
       Value *Over = B.CreateOr(B.CreateICmpSGT(E, B.getInt32(31)), Wrap);
-      Value *NaN = B.CreateICmpUGT(B.CreateAnd(X0, B.getInt64(AbsMask)),
-                                   B.getInt64(0x7ff0000000000000ull));
+      Value *NaN = IsNaN(X0);
       Value *Lim;
       if (Signed) {
         uint32_t Max = uint32_t(APInt::getSignedMaxValue(W).getZExtValue());
@@ -2213,10 +2154,7 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
       // With the air.round mark (see the 32-bit form), the truncated value
       // and a unit more in magnitude from the fraction's bits: a value with
       // a fraction is below 2^52, so the unit never overflows.
-      StringRef RMode;
-      for (StringRef P : drop_begin(Parts, 2))
-        if (P.consume_front("round:"))
-          RMode = P;
+      StringRef RMode = Part("round:").value_or("");
       if (!RMode.empty()) {
         Value *X = A[0];
         Value *Neg = B.CreateICmpSLT(X, B.getInt64(0));
@@ -2233,8 +2171,7 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
         Value *Half = B.CreateLShr(B.CreateAdd(FMask, B.getInt64(1)), 1);
         Value *NonZero = B.CreateICmpNE(B.CreateAnd(X, B.getInt64(AbsMask)),
                                         B.getInt64(0));
-        Value *NaN = B.CreateICmpUGT(B.CreateAnd(X, B.getInt64(AbsMask)),
-                                     B.getInt64(0x7ff0000000000000ull));
+        Value *NaN = IsNaN(X);
         Value *Inc;
         if (RMode == "rne") {
           // |x| < 1: a unit where |x| > 1/2 (e = -1 and a nonzero fraction
@@ -2423,13 +2360,10 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
                             .Case("nearbyint", Intrinsic::roundeven)
                             .Default(Intrinsic::lookupIntrinsicID(
                                 ("llvm." + Base).str()));
-    SmallVector<Type *, 4> Tys;
-    for (Value *V : X)
-      Tys.push_back(V->getType());
     SmallVector<Type *, 4> Overloads;
     if (IID != Intrinsic::not_intrinsic &&
-        Intrinsic::isSignatureValid(IID, FunctionType::get(RetTy, Tys, false),
-                                    Overloads))
+        Intrinsic::isSignatureValid(
+            IID, FunctionType::get(RetTy, typesOf(X), false), Overloads))
       R = B.CreateCall(Intrinsic::getOrInsertDeclaration(&M, IID, Overloads),
                        X);
   }

@@ -38,6 +38,12 @@ bool llvm::isCalledFunction(const Function &F) {
   return false;
 }
 
+bool llvm::moduleMarksKernels(const Module &M) {
+  return any_of(M, [](const Function &F) {
+    return !F.isDeclaration() && F.hasFnAttribute("air-kernel");
+  });
+}
+
 AIRKernelParams llvm::addKernelParams(
     Module &M, ArrayRef<AIRKernelParamRequest> Requests,
     function_ref<Argument *(Function &, StringRef Key)> Existing) {

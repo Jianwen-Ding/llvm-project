@@ -175,6 +175,12 @@ std::optional<AtomicRMWInst::BinOp> matchIntMinMax(Value *N, Value *&A,
 /// exiting block, in LCSSA form.
 void versionLoopOn(Loop *L, Value *Unsafe, StringRef Tag, LoopInfo &LI,
                    DominatorTree &DT);
+/// Takes off the range attributes addSpecialRegisterRanges listed in Added.
+inline void removeSpecialRegisterRanges(ArrayRef<WeakVH> Added) {
+  for (const WeakVH &V : Added)
+    if (auto *CI = dyn_cast_or_null<CallBase>(V))
+      CI->removeRetAttr(Attribute::Range);
+}
 } // namespace AGX
 FunctionPass *createAGXVectorAccessesPass(bool BeforeVectorizer);
 FunctionPass *createAGXLowerGenericAddressesPass();

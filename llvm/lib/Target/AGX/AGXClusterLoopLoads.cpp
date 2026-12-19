@@ -139,10 +139,19 @@ static bool isBarrier(const Instruction &I) {
   return I.mayWriteToMemory() || I.isFenceLike() || I.mayHaveSideEffects();
 }
 
+/// Moves load I and its address arithmetic Tree, in their order, before IP.
+static void moveWithAddress(SmallVectorImpl<Instruction *> &Tree,
+                            Instruction *I, Instruction *IP) {
+  sort(Tree, [](Instruction *A, Instruction *B) { return A->comesBefore(B); });
+  for (Instruction *X : Tree)
+    X->moveBefore(IP->getIterator());
+  I->moveBefore(IP->getIterator());
+}
+
 /// Moves the device loads of BB (a loop of one block) and the arithmetic
 /// that only computes their addresses before IP-points as described above.
 static bool clusterBlock(BasicBlock &BB) {
-  unsigned NumLoads = count_if(BB, isDeviceLoad);
+  unsigned NumLoads = count_if(BB, AGX::isSimpleDeviceLoad);
   if (NumLoads < 2)
     return false;
   // (nothing to do where only the loads' own addresses sit between them)
@@ -242,10 +251,7 @@ static bool clusterBlock(BasicBlock &BB) {
     // (P itself computing the address: the insertion point is past it)
     while (Seen.contains(P))
       P = P->getNextNode();
-    sort(Tree, [](Instruction *A, Instruction *B) { return A->comesBefore(B); });
-    for (Instruction *X : Tree)
-      X->moveBefore(P->getIterator());
-    I->moveBefore(P->getIterator());
+    moveWithAddress(Tree, I, P);
     ++Moved;
     Changed = true;
   }
@@ -322,10 +328,7 @@ static bool hoistToHeader(Loop &L, DominatorTree &DT, PostDominatorTree &PDT) {
       }
       if (!Ok)
         continue;
-      sort(Tree, [](Instruction *A, Instruction *B) { return A->comesBefore(B); });
-      for (Instruction *X : Tree)
-        X->moveBefore(H->getTerminator()->getIterator());
-      I->moveBefore(H->getTerminator()->getIterator());
+      moveWithAddress(Tree, I, H->getTerminator());
       Changed = true;
     }
   }

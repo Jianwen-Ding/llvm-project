@@ -159,8 +159,8 @@ static std::optional<Address> analyze(Instruction &I, Loop &L,
     return std::nullopt;
   Value *Ptr = getLoadStorePointerOperand(&I);
   Type *Ty = getLoadStoreType(&I);
-  if (!Ptr || cast<PointerType>(Ptr->getType())->getAddressSpace() !=
-                  AGX::DEVICE_ADDRESS ||
+  if (cast<PointerType>(Ptr->getType())->getAddressSpace() !=
+          AGX::DEVICE_ADDRESS ||
       getLoadStoreAlignment(&I) < Align(4) ||
       DL.getTypeStoreSize(Ty) % 4 != 0)
     return std::nullopt;
@@ -249,8 +249,26 @@ static cl::opt<bool> AGXHalfPointerCounters(
 /// half's address a 64-bit add) as two of 8 bytes from p0 and p0 + 8, both
 /// at j (L15-E688). Only where the pointer's every use is a load or store
 /// at it (or its step).
+/// The load LD of 8 halves as two loads of 4, at P0 and at the element Idx
+/// (of ElemTy) of Base8, 8 bytes past P0's base.
+static void splitHalfLoad(LoadInst *LD, Value *P0, Type *ElemTy, Value *Base8,
+                          Value *Idx) {
+  IRBuilder<> LB(LD);
+  auto *V4 = FixedVectorType::get(LD->getType()->getScalarType(), 4);
+  auto *L0 = LB.CreateAlignedLoad(V4, P0, LD->getAlign());
+  Value *P8 = LB.CreateGEP(ElemTy, Base8, Idx);
+  auto *L1 = LB.CreateAlignedLoad(V4, P8, commonAlignment(LD->getAlign(), 8));
+  for (LoadInst *Part : {L0, L1})
+    Part->copyMetadata(*LD, {LLVMContext::MD_alias_scope,
+                             LLVMContext::MD_noalias, LLVMContext::MD_tbaa});
+  Value *R =
+      LB.CreateShuffleVector(L0, L1, ArrayRef<int>{0, 1, 2, 3, 4, 5, 6, 7});
+  R->takeName(LD);
+  LD->replaceAllUsesWith(R);
+  LD->eraseFromParent();
+}
+
 static bool halfPointerCounters(Function &F, LoopInfo &LI) {
-  using namespace PatternMatch;
   if (!AGXHalfPointerCounters && !AGXHalfIndexSplits)
     return false;
   bool Changed = false;
@@ -320,22 +338,7 @@ static bool halfPointerCounters(Function &F, LoopInfo &LI) {
             Base8 = IRBuilder<>(Pre->getTerminator())
                         .CreateGEP(HB.getInt8Ty(), P0, HB.getInt64(8),
                                    P->getName() + ".base8");
-          IRBuilder<> LB(LD);
-          auto *V4 = FixedVectorType::get(VT->getElementType(), 4);
-          auto *L0 = LB.CreateAlignedLoad(V4, NP, LD->getAlign());
-          Value *NP8 = LB.CreateGEP(H, Base8, Idx);
-          auto *L1 = LB.CreateAlignedLoad(
-              V4, NP8, commonAlignment(LD->getAlign(), 8));
-          for (LoadInst *Part : {L0, L1})
-            Part->copyMetadata(*LD, {LLVMContext::MD_alias_scope,
-                                     LLVMContext::MD_noalias,
-                                     LLVMContext::MD_tbaa});
-          Value *R = LB.CreateShuffleVector(L0, L1,
-                                            ArrayRef<int>{0, 1, 2, 3, 4, 5, 6, 7});
-          R->takeName(LD);
-          LD->replaceAllUsesWith(R);
-          LD->eraseFromParent();
-          continue;
+          splitHalfLoad(LD, NP, H, Base8, Idx);
         }
       }
       P->replaceUsesWithIf(NP, [&](Use &U) { return U.getUser() != G; });
@@ -374,22 +377,8 @@ static bool halfPointerCounters(Function &F, LoopInfo &LI) {
                    .CreateGEP(Type::getInt8Ty(F.getContext()), B0,
                               ConstantInt::get(I64, 8),
                               B0->getName() + ".base8");
-        IRBuilder<> LB(LD);
-        auto *V4 = FixedVectorType::get(VT->getElementType(), 4);
-        auto *L0 = LB.CreateAlignedLoad(V4, GP, LD->getAlign());
-        Value *GP8 = LB.CreateGEP(GP->getSourceElementType(), B8,
-                                  GP->getOperand(1));
-        auto *L1 = LB.CreateAlignedLoad(V4, GP8,
-                                        commonAlignment(LD->getAlign(), 8));
-        for (LoadInst *Part : {L0, L1})
-          Part->copyMetadata(*LD, {LLVMContext::MD_alias_scope,
-                                   LLVMContext::MD_noalias,
-                                   LLVMContext::MD_tbaa});
-        Value *R = LB.CreateShuffleVector(
-            L0, L1, ArrayRef<int>{0, 1, 2, 3, 4, 5, 6, 7});
-        R->takeName(LD);
-        LD->replaceAllUsesWith(R);
-        LD->eraseFromParent();
+        splitHalfLoad(LD, GP, GP->getSourceElementType(), B8,
+                      GP->getOperand(1));
         Changed = true;
       }
   }
@@ -491,9 +480,7 @@ bool AGXWordIndices::runOnFunction(Function &F) {
         Groups.push_back({L, Key.first, Key.second, std::move(Accesses)});
     }
   }
-  for (WeakVH &V : Ranged)
-    if (auto *CI = dyn_cast_or_null<CallBase>(V))
-      CI->removeRetAttr(Attribute::Range);
+  AGX::removeSpecialRegisterRanges(Ranged);
 
   bool Changed = false;
   SmallVector<WeakTrackingVH, 16> Dead;
@@ -800,24 +787,22 @@ bool AGXWordIndices::runOnFunction(Function &F) {
         } else if (!N->getType()->isIntegerTy(32)) {
           continue;
         }
-        auto *NI = dyn_cast<Instruction>(Trunc ? N : N32);
+        Value *Bound32 = Trunc ? N : N32;
+        auto *NI = dyn_cast<Instruction>(Bound32);
         if (NI && !DT.dominates(NI, Pre->getTerminator()))
           continue;
-        if (!NI && !isa<Argument>(Trunc ? N : N32) &&
-            !isa<Constant>(Trunc ? N : N32))
+        if (!NI && !isa<Argument>(Bound32) && !isa<Constant>(Bound32))
           continue;
+        unsigned LogP = SP->logBase2(), LogW = SW->getValue().logBase2();
         if (Trunc) {
           // (the bits of n below: as for the 32-bit value)
           KnownBits K64 = computeKnownBits(N, DL);
-          unsigned LP = SP->logBase2(), LW = SW->getValue().logBase2();
-          if (K64.countMinTrailingZeros() < LP ||
-              K64.getMaxValue().lshr(LP).shl(LW).getActiveBits() > 32)
+          if (K64.countMinTrailingZeros() < LogP ||
+              K64.getMaxValue().lshr(LogP).shl(LogW).getActiveBits() > 32)
             continue;
-          N32 = IRBuilder<>(Pre->getTerminator())
-                    .CreateTrunc(N, Type::getInt32Ty(F.getContext()));
+          N32 = IRBuilder<>(Pre->getTerminator()).CreateTrunc(N, I32);
         }
         KnownBits KB = computeKnownBits(N32, DL);
-        unsigned LogP = SP->logBase2(), LogW = SW->getValue().logBase2();
         if (KB.countMinTrailingZeros() < LogP ||
             KB.getMaxValue().lshr(LogP).zext(64).shl(LogW).getActiveBits() >
                 32)

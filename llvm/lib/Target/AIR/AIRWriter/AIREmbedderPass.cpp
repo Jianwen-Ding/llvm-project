@@ -51,51 +51,8 @@ static cl::opt<AIROutputKind> AIROutput(
                           "A single wrapped AIR bitcode object (.air) for "
                           "linking with metallib")));
 
-static void emitTGBytesRemark(Module &M) {
-  Function *F = nullptr;
-  for (Function &Fn : M)
-    if (!Fn.isDeclaration()) {
-      F = &Fn;
-      break;
-    }
-  if (!F || F->empty())
-    return;
-  const DataLayout &DL = M.getDataLayout();
-  uint64_t Total = 0;
-  uint64_t SmemHigh = 0, SmemAlign = 0;
-  for (const GlobalVariable &GV : M.globals()) {
-    if (GV.getAddressSpace() != 3 || GV.isDeclaration())
-      continue;
-    StringRef Name = GV.getName();
-    if (Name.starts_with("global_smem")) {
-      uint64_t Off = 0;
-      if (size_t P = Name.find("__off"); P != StringRef::npos)
-        Name.substr(P + 5).consumeInteger(10, Off);
-      SmemHigh =
-          std::max(SmemHigh, Off + DL.getTypeAllocSize(GV.getValueType()));
-      SmemAlign = std::max(SmemAlign, GV.getAlign().value_or(Align(1)).value());
-      continue;
-    }
-    uint64_t AlignB = GV.getAlign().value_or(Align(1)).value();
-    if (Total % AlignB)
-      Total += AlignB - (Total % AlignB);
-    Total += DL.getTypeAllocSize(GV.getValueType());
-  }
-  if (SmemHigh) {
-    if (Total % SmemAlign)
-      Total += SmemAlign - (Total % SmemAlign);
-    Total += SmemHigh;
-  }
-  OptimizationRemark R("metal-tg", "TGBytes", DebugLoc(), &F->getEntryBlock());
-  R << "threadgroup memory total "
-    << DiagnosticInfoOptimizationBase::Argument("TGBytes", Total);
-  F->getContext().diagnose(R);
-}
-
 static void embedAIRLibImpl(Module &M) {
-  metal::lowerConstantExprs(M);
-  metal::PointeeTypeMap PTM = metal::buildPointeeTypeMap(M);
-  emitTGBytesRemark(M);
+  metal::PointeeTypeMap PTM = metal::prepareModuleForAIRWrite(M);
   std::vector<uint8_t> Bytes = AIROutput == AIROutputKind::Object
                                    ? metal::serializeAIRObject(M, PTM)
                                    : metal::serializeAIRLib(M, PTM);

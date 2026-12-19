@@ -42,6 +42,12 @@ struct AIRLibOptions {
   uint16_t AIRMinor = DefaultAIRLangMinor;
 };
 
+/// What every AIR writer does to a module before serializing it: lowers
+/// constant expressions, reconstructs the typed-pointer side table (AIR v1
+/// bitcode needs typed pointers; the module itself stays opaque) and reports
+/// the module's threadgroup memory total as a "metal-tg" remark.
+PointeeTypeMap prepareModuleForAIRWrite(llvm::Module &M);
+
 // Write the module as a metallib to the output stream.
 //
 // The PointeeTypeMap is critical: LLVM's Module has opaque pointers,

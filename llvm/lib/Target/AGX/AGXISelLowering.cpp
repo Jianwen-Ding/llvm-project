@@ -141,14 +141,12 @@ bool llvm::agxWideByteLoadBlock(const BasicBlock &BB) {
   return AGXWideByteVectors && agxWideHalfLoadBlock(BB);
 }
 
-static bool wideByteLoad(const LoadSDNode *L) {
+/// Whether L is a load of an IR pointer in a block that takes wide loads of
+/// halves (or of bytes).
+static bool wideLoad(const LoadSDNode *L, bool Bytes) {
   auto *PI = dyn_cast_or_null<Instruction>(L->getMemOperand()->getValue());
-  return PI && agxWideByteLoadBlock(*PI->getParent());
-}
-
-static bool wideHalfLoad(const LoadSDNode *L) {
-  auto *PI = dyn_cast_or_null<Instruction>(L->getMemOperand()->getValue());
-  return PI && agxWideHalfLoadBlock(*PI->getParent());
+  return PI && (Bytes ? agxWideByteLoadBlock(*PI->getParent())
+                      : agxWideHalfLoadBlock(*PI->getParent()));
 }
 
 static cl::opt<bool> AGXWideHalfStores(
@@ -810,13 +808,11 @@ SDValue AGXTargetLowering::LowerCall(CallLoweringInfo &CLI,
         const Function &Caller = DAG.getMachineFunction().getFunction();
         // (the call lowered is the caller's call of F, when it has one: no
         // walk of the whole caller for each of its calls)
-        bool HasCall = CLI.CB && CLI.CB->getCalledFunction() == F;
-        if (!HasCall)
-          for (const BasicBlock &BB : Caller)
-            for (const Instruction &I : BB)
-              if (const auto *CB = dyn_cast<CallBase>(&I))
-                if (CB->getCalledFunction() == F)
-                  HasCall = true;
+        bool HasCall = (CLI.CB && CLI.CB->getCalledFunction() == F) ||
+                       any_of(instructions(Caller), [&](const Instruction &I) {
+                         const auto *CB = dyn_cast<CallBase>(&I);
+                         return CB && CB->getCalledFunction() == F;
+                       });
         // F's returns and whether its allocas and calls are supported, once
         // per callee while one caller is selected (only the caller's IR
         // changes meanwhile): a walk of F for each call was quadratic in
@@ -971,9 +967,8 @@ SDValue AGXTargetLowering::LowerOperation(SDValue Op,
     SDValue X = Op.getOperand(0);
     if (Op.getValueType() == MVT::i64) {
       auto [Lo, Hi] = DAG.SplitScalar(X, DL, MVT::i32, MVT::i32);
-      return DAG.getNode(ISD::BUILD_PAIR, DL, MVT::i64,
-                         DAG.getNode(ISD::BSWAP, DL, MVT::i32, Hi),
-                         DAG.getNode(ISD::BSWAP, DL, MVT::i32, Lo));
+      return join64(DAG, DL, DAG.getNode(ISD::BSWAP, DL, MVT::i32, Hi),
+                    DAG.getNode(ISD::BSWAP, DL, MVT::i32, Lo));
     }
     auto Rot = [&](unsigned S) {
       return DAG.getNode(ISD::ROTL, DL, MVT::i32, X,
@@ -1101,9 +1096,8 @@ SDValue AGXTargetLowering::LowerOperation(SDValue Op,
     // the halves reversed by the 32-bit instruction, and swapped
     SDLoc DL(Op);
     auto [Lo, Hi] = split64(DAG, DL, Op.getOperand(0));
-    return DAG.getNode(ISD::BUILD_PAIR, DL, MVT::i64,
-                       DAG.getNode(ISD::BITREVERSE, DL, MVT::i32, Hi),
-                       DAG.getNode(ISD::BITREVERSE, DL, MVT::i32, Lo));
+    return join64(DAG, DL, DAG.getNode(ISD::BITREVERSE, DL, MVT::i32, Hi),
+                  DAG.getNode(ISD::BITREVERSE, DL, MVT::i32, Lo));
   }
   case ISD::FP_TO_BF16:
     return lowerFP_TO_BF16(Op, DAG);
@@ -1160,8 +1154,11 @@ SDValue AGXTargetLowering::LowerOperation(SDValue Op,
     bool Signed = Op.getOpcode() == ISD::FP_TO_SINT_SAT;
     SDLoc DL(Op);
     unsigned W = Sat.getSizeInBits();
-    EVT SrcVT = Op.getOperand(0).getValueType();
-    if (W == 8 && Convert8 && (SrcVT == MVT::f32 || SrcVT == MVT::f16)) {
+    auto Extend = [&](SDValue C) {
+      return Signed ? DAG.getSExtOrTrunc(C, DL, VT)
+                    : DAG.getZExtOrTrunc(C, DL, VT);
+    };
+    if (W == 8 && Convert8) {
       // The convert's 8-bit modes saturate to the byte's range (NaN 0) and
       // zero-extend it (B27): unsigned is that, signed its sign extension
       // (which a byte store, reading only the byte, drops).
@@ -1174,7 +1171,7 @@ SDValue AGXTargetLowering::LowerOperation(SDValue Op,
       if (Signed)
         C = DAG.getNode(ISD::SIGN_EXTEND_INREG, DL, MVT::i16, C,
                         DAG.getValueType(MVT::i8));
-      return Signed ? DAG.getSExtOrTrunc(C, DL, VT) : DAG.getZExtOrTrunc(C, DL, VT);
+      return Extend(C);
     }
     SDValue C = DAG.getNode(Op.getOpcode(), DL, MVT::i16, Op.getOperand(0),
                             DAG.getValueType(MVT::i16));
@@ -1190,7 +1187,7 @@ SDValue AGXTargetLowering::LowerOperation(SDValue Op,
                         DAG.getConstant((1u << W) - 1, DL, MVT::i16));
       }
     }
-    return Signed ? DAG.getSExtOrTrunc(C, DL, VT) : DAG.getZExtOrTrunc(C, DL, VT);
+    return Extend(C);
   }
   default:
     llvm_unreachable("unexpected custom lowering");
@@ -1214,6 +1211,15 @@ static unsigned vectorNode(bool Load, unsigned N) {
   static const unsigned Stores[] = {AGXISD::STORE_V2, AGXISD::STORE_V3,
                                     AGXISD::STORE_V4};
   return (Load ? Loads : Stores)[N - 2];
+}
+
+/// Whether VT is a vector of 16-bit elements (i16 or f16): 2 or 4 of them
+/// with MaxElts 4, 8 with MaxElts 8.
+static bool isHalfVector(EVT VT, unsigned MaxElts) {
+  if (MaxElts == 8)
+    return VT == MVT::v8i16 || VT == MVT::v8f16;
+  return VT == MVT::v2i16 || VT == MVT::v4i16 || VT == MVT::v2f16 ||
+         VT == MVT::v4f16;
 }
 
 static cl::opt<bool> AGXElementAlignedVectors(
@@ -1309,65 +1315,50 @@ void AGXTargetLowering::ReplaceNodeResults(SDNode *N,
     Results.push_back(Sample.getValue(4));
     return;
   }
+  auto *L = dyn_cast<LoadSDNode>(N);
+  if (!L || L->getExtensionType() != ISD::NON_EXTLOAD || L->isIndexed())
+    return;
+  SDLoc DL(N);
+  EVT VT = L->getValueType(0);
+  unsigned AS = L->getAddressSpace();
+  bool SimpleDevice = L->isSimple() && AS == AGX::DEVICE_ADDRESS;
+  // One access (the target node Opc) with a result of LaneVT per element.
+  auto LoadLanes = [&](unsigned Opc, MVT LaneVT) {
+    unsigned NumElts = VT.getVectorNumElements();
+    SmallVector<EVT, 5> VTs(NumElts, LaneVT);
+    VTs.push_back(MVT::Other);
+    SDValue Load = DAG.getMemIntrinsicNode(
+        Opc, DL, DAG.getVTList(VTs), {L->getChain(), L->getBasePtr()},
+        L->getMemoryVT(), L->getMemOperand());
+    SmallVector<SDValue, 4> Elts;
+    for (unsigned I = 0; I < NumElts; ++I)
+      Elts.push_back(VT.getScalarType() == MVT::i8
+                         ? DAG.getNode(ISD::TRUNCATE, DL, MVT::i8,
+                                       Load.getValue(I))
+                         : DAG.getBitcast(VT.getScalarType(), Load.getValue(I)));
+    Results.push_back(DAG.getBuildVector(VT, DL, Elts));
+    Results.push_back(Load.getValue(NumElts));
+  };
+  auto HalfFormat = [&] {
+    return VT.getVectorNumElements() == 2 ? AGXISD::LOAD_V2_I8
+                                          : AGXISD::LOAD_V4_I8;
+  };
   // Byte vector loads: one access of the byte format, a 16-bit result per
   // byte. The PTX alignment of ld.v2.u8 / ld.v4.u8 is the vector's size.
-  if (auto *L = dyn_cast<LoadSDNode>(N);
-      L && L->getExtensionType() == ISD::NON_EXTLOAD && !L->isIndexed() &&
-      L->isSimple() && L->getAddressSpace() == AGX::DEVICE_ADDRESS &&
-      (L->getValueType(0) == MVT::v2i8 || L->getValueType(0) == MVT::v4i8) &&
-      (AGXElementAlignedVectors ||
-       L->getAlign() >= Align(L->getValueType(0).getStoreSize()))) {
-    SDLoc DL(N);
-    EVT VT = L->getValueType(0);
-    unsigned NumElts = VT.getVectorNumElements();
-    SmallVector<EVT, 5> VTs(NumElts, MVT::i16);
-    VTs.push_back(MVT::Other);
-    SDValue Load = DAG.getMemIntrinsicNode(
-        NumElts == 2 ? AGXISD::LOAD_V2_I8 : AGXISD::LOAD_V4_I8, DL,
-        DAG.getVTList(VTs), {L->getChain(), L->getBasePtr()},
-        L->getMemoryVT(), L->getMemOperand());
-    SmallVector<SDValue, 4> Elts;
-    for (unsigned I = 0; I < NumElts; ++I)
-      Elts.push_back(DAG.getNode(ISD::TRUNCATE, DL, MVT::i8, Load.getValue(I)));
-    Results.push_back(DAG.getBuildVector(VT, DL, Elts));
-    Results.push_back(Load.getValue(NumElts));
-    return;
-  }
+  if (SimpleDevice && (VT == MVT::v2i8 || VT == MVT::v4i8) &&
+      (AGXElementAlignedVectors || L->getAlign() >= Align(VT.getStoreSize())))
+    return LoadLanes(HalfFormat(), MVT::i16);
   // 16-bit elements below 4-byte alignment (-agx-element-aligned-vectors):
   // one device access of the i16 format into consecutive 16-bit halves.
-  if (auto *L = dyn_cast<LoadSDNode>(N);
-      AGXElementAlignedVectors && L &&
-      L->getExtensionType() == ISD::NON_EXTLOAD && !L->isIndexed() &&
-      L->isSimple() && L->getAlign() < Align(4) &&
-      L->getAddressSpace() == AGX::DEVICE_ADDRESS &&
-      (L->getValueType(0) == MVT::v2i16 || L->getValueType(0) == MVT::v4i16 ||
-       L->getValueType(0) == MVT::v2f16 || L->getValueType(0) == MVT::v4f16)) {
-    SDLoc DL(N);
-    EVT VT = L->getValueType(0);
-    unsigned NumElts = VT.getVectorNumElements();
-    SmallVector<EVT, 5> VTs(NumElts, MVT::i16);
-    VTs.push_back(MVT::Other);
-    SDValue Load = DAG.getMemIntrinsicNode(
-        NumElts == 2 ? AGXISD::LOAD_V2_I8 : AGXISD::LOAD_V4_I8, DL,
-        DAG.getVTList(VTs), {L->getChain(), L->getBasePtr()},
-        L->getMemoryVT(), L->getMemOperand());
-    SmallVector<SDValue, 4> Elts;
-    for (unsigned I = 0; I < NumElts; ++I)
-      Elts.push_back(DAG.getBitcast(VT.getScalarType(), Load.getValue(I)));
-    Results.push_back(DAG.getBuildVector(VT, DL, Elts));
-    Results.push_back(Load.getValue(NumElts));
-    return;
-  }
+  if (AGXElementAlignedVectors && SimpleDevice && L->getAlign() < Align(4) &&
+      isHalfVector(VT, 4))
+    return LoadLanes(HalfFormat(), MVT::i16);
   // 16 bytes of a thread's own row, 4-byte aligned, under E585's terms
   // (L15-E596, once E594 indexes them by words): one 16-byte access of
   // words, its bytes shifted out (an int8 row sum's, folded into the
   // extensions), not four 4-byte accesses of the byte format.
-  if (auto *L = dyn_cast<LoadSDNode>(N);
-      L && L->getValueType(0) == MVT::v16i8 &&
-      L->getExtensionType() == ISD::NON_EXTLOAD && !L->isIndexed() &&
-      L->isSimple() && L->getAlign() >= Align(4) &&
-      L->getAddressSpace() == AGX::DEVICE_ADDRESS && wideByteLoad(L)) {
-    SDLoc DL(N);
+  if (VT == MVT::v16i8 && SimpleDevice && L->getAlign() >= Align(4) &&
+      wideLoad(L, /*Bytes=*/true)) {
     SDValue Load = DAG.getLoad(MVT::v4i32, DL, L->getChain(), L->getBasePtr(),
                                L->getMemOperand());
     SmallVector<SDValue, 16> Elts;
@@ -1387,18 +1378,11 @@ void AGXTargetLowering::ReplaceNodeResults(SDNode *N,
   }
   // Pairs of 16-bit elements: a 32-bit access each, its low half the first
   // element (a 16-bit half register, no instruction to split it).
-  if (auto *L = dyn_cast<LoadSDNode>(N);
-      L && L->getExtensionType() == ISD::NON_EXTLOAD && !L->isIndexed() &&
-      L->isSimple() && L->getAlign() >= Align(4) &&
-      (L->getAddressSpace() == AGX::DEVICE_ADDRESS ||
-       L->getAddressSpace() == AGX::THREADGROUP_ADDRESS) &&
-      (L->getValueType(0) == MVT::v2i16 || L->getValueType(0) == MVT::v4i16 ||
-       L->getValueType(0) == MVT::v2f16 || L->getValueType(0) == MVT::v4f16 ||
-       (AGXWideHalfLoads && (L->getValueType(0) == MVT::v8i16 ||
-                             L->getValueType(0) == MVT::v8f16) &&
-        wideHalfLoad(L)))) {
-    SDLoc DL(N);
-    EVT VT = L->getValueType(0);
+  // (8 of them where wideLoad, which -agx-wide-half-loads gates, takes them)
+  if (L->isSimple() && L->getAlign() >= Align(4) &&
+      (AS == AGX::DEVICE_ADDRESS || AS == AGX::THREADGROUP_ADDRESS) &&
+      (isHalfVector(VT, 4) ||
+       (isHalfVector(VT, 8) && wideLoad(L, /*Bytes=*/false)))) {
     unsigned Words = VT.getVectorNumElements() / 2;
     EVT WordsVT = Words == 1 ? EVT(MVT::i32)
                              : EVT(MVT::getVectorVT(MVT::i32, Words));
@@ -1421,23 +1405,8 @@ void AGXTargetLowering::ReplaceNodeResults(SDNode *N,
     return;
   }
   // Vector loads: one access with a 32-bit result per element.
-  auto *L = dyn_cast<LoadSDNode>(N);
-  if (!L || L->getExtensionType() != ISD::NON_EXTLOAD || L->isIndexed() ||
-      !isVectorAccess(L->getValueType(0), L))
-    return;
-  SDLoc DL(N);
-  EVT VT = L->getValueType(0);
-  unsigned NumElts = VT.getVectorNumElements();
-  SmallVector<EVT, 5> VTs(NumElts, MVT::i32);
-  VTs.push_back(MVT::Other);
-  SDValue Load = DAG.getMemIntrinsicNode(
-      vectorNode(true, NumElts), DL, DAG.getVTList(VTs),
-      {L->getChain(), L->getBasePtr()}, L->getMemoryVT(), L->getMemOperand());
-  SmallVector<SDValue, 4> Elts;
-  for (unsigned I = 0; I < NumElts; ++I)
-    Elts.push_back(DAG.getBitcast(VT.getScalarType(), Load.getValue(I)));
-  Results.push_back(DAG.getBuildVector(VT, DL, Elts));
-  Results.push_back(Load.getValue(NumElts));
+  if (isVectorAccess(VT, L))
+    LoadLanes(vectorNode(true, VT.getVectorNumElements()), MVT::i32);
 }
 
 /// Device and threadgroup accesses of up to 128 bits need only 4-byte
@@ -1501,9 +1470,7 @@ SDValue AGXTargetLowering::lowerVectorStore(SDValue Op,
   }
   // Pairs of 16-bit elements, 4-byte aligned: a 32-bit word each, whose
   // halves are the elements (a register's halves, no instruction to pack).
-  if ((VT == MVT::v2i16 || VT == MVT::v4i16 || VT == MVT::v2f16 ||
-       VT == MVT::v4f16 ||
-       (AGXWideHalfStores && (VT == MVT::v8i16 || VT == MVT::v8f16))) &&
+  if ((isHalfVector(VT, 4) || (AGXWideHalfStores && isHalfVector(VT, 8))) &&
       !S->isTruncatingStore() && !S->isIndexed() && S->isSimple() &&
       S->getAlign() >= Align(4) &&
       (S->getAddressSpace() == AGX::DEVICE_ADDRESS ||
@@ -1613,33 +1580,25 @@ SDValue AGXTargetLowering::lowerINTRINSIC_WO_CHAIN(SDValue Op,
                                                    SelectionDAG &DAG) const {
   SDLoc DL(Op);
   unsigned IID = Op.getConstantOperandVal(0);
+  auto *MFI = DAG.getMachineFunction().getInfo<AGXMachineFunctionInfo>();
+  // A value the launch passes in a uniform register (undef where the kernel
+  // has none).
+  auto LiveIn = [&](Register VReg) {
+    return VReg ? DAG.getCopyFromReg(DAG.getEntryNode(), DL, VReg, MVT::i32)
+                : DAG.getUNDEF(MVT::i32);
+  };
   switch (IID) {
   case Intrinsic::agx_threadgroups_per_grid_x:
   case Intrinsic::agx_threadgroups_per_grid_y:
-  case Intrinsic::agx_threadgroups_per_grid_z: {
-    auto *MFI = DAG.getMachineFunction().getInfo<AGXMachineFunctionInfo>();
-    Register VReg =
-        MFI->getImplicitArgVReg(IID - Intrinsic::agx_threadgroups_per_grid_x);
-    if (!VReg)
-      return DAG.getUNDEF(MVT::i32);
-    return DAG.getCopyFromReg(DAG.getEntryNode(), DL, VReg, MVT::i32);
-  }
-  case Intrinsic::agx_launch_grid: {
-    auto *MFI = DAG.getMachineFunction().getInfo<AGXMachineFunctionInfo>();
-    Register VReg = MFI->getLaunchGridVReg(Op.getConstantOperandVal(1));
-    if (!VReg)
-      return DAG.getUNDEF(MVT::i32);
-    return DAG.getCopyFromReg(DAG.getEntryNode(), DL, VReg, MVT::i32);
-  }
-  case Intrinsic::agx_launch_value: {
-    auto *MFI = DAG.getMachineFunction().getInfo<AGXMachineFunctionInfo>();
-    Register VReg = MFI->getLaunchValueVReg(Op.getConstantOperandVal(1),
-                                            Op.getConstantOperandVal(2),
-                                            Op.getConstantOperandVal(3));
-    if (!VReg)
-      return DAG.getUNDEF(MVT::i32);
-    return DAG.getCopyFromReg(DAG.getEntryNode(), DL, VReg, MVT::i32);
-  }
+  case Intrinsic::agx_threadgroups_per_grid_z:
+    return LiveIn(
+        MFI->getImplicitArgVReg(IID - Intrinsic::agx_threadgroups_per_grid_x));
+  case Intrinsic::agx_launch_grid:
+    return LiveIn(MFI->getLaunchGridVReg(Op.getConstantOperandVal(1)));
+  case Intrinsic::agx_launch_value:
+    return LiveIn(MFI->getLaunchValueVReg(Op.getConstantOperandVal(1),
+                                          Op.getConstantOperandVal(2),
+                                          Op.getConstantOperandVal(3)));
   case Intrinsic::agx_sin:
   case Intrinsic::agx_cos:
   case Intrinsic::agx_exp2:
@@ -2597,6 +2556,29 @@ static SDValue narrowTruncatedOp(SDNode *N,
   return DAG.getNode(Op.getOpcode(), DL, VT, L, R);
 }
 
+/// CC with a signed ordering as the unsigned one.
+static ISD::CondCode getUnsignedCondCode(ISD::CondCode CC) {
+  switch (CC) {
+  case ISD::SETLT:
+    return ISD::SETULT;
+  case ISD::SETLE:
+    return ISD::SETULE;
+  case ISD::SETGT:
+    return ISD::SETUGT;
+  case ISD::SETGE:
+    return ISD::SETUGE;
+  default:
+    return CC;
+  }
+}
+
+/// Whether the function has register headroom (-agx-headroom-gprs).
+static bool hasRegisterHeadroom(SelectionDAG &DAG) {
+  MachineFunction &MF = DAG.getMachineFunction();
+  return MF.getInfo<AGXMachineFunctionInfo>()->getEstimatedPressure(
+             MF.getFunction()) <= AGXHeadroomGPRs;
+}
+
 static cl::opt<bool> AGXSignMaskMuls(
     "agx-sign-mask-muls", cl::init(true), cl::Hidden,
     cl::desc("A 64-bit multiply by a value of all sign bits (0 or -1) as the "
@@ -2843,15 +2825,8 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
         };
         SDValue NewC;
         if (KA.Zero.countl_one() >= 16 && KB.Zero.countl_one() >= 16) {
-          ISD::CondCode U = CC;
-          switch (CC) {
-          case ISD::SETLT: U = ISD::SETULT; break;
-          case ISD::SETLE: U = ISD::SETULE; break;
-          case ISD::SETGT: U = ISD::SETUGT; break;
-          case ISD::SETGE: U = ISD::SETUGE; break;
-          default: break;
-          }
-          NewC = DAG.getSetCC(DL, C.getValueType(), Lo(A), Lo(B), U);
+          NewC = DAG.getSetCC(DL, C.getValueType(), Lo(A), Lo(B),
+                              getUnsignedCondCode(CC));
         } else if (KA.Zero.countr_one() >= 16 && KB.Zero.countr_one() >= 16) {
           NewC = DAG.getSetCC(DL, C.getValueType(), Hi(A), Hi(B), CC);
         }
@@ -3228,12 +3203,7 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
   }
   case ISD::SRA: {
     if (AGXSignedBytesALU < 2 ||
-        (AGXSignedBytesALU == 3 &&
-         DCI.DAG.getMachineFunction()
-                 .getInfo<AGXMachineFunctionInfo>()
-                 ->getEstimatedPressure(
-                     DCI.DAG.getMachineFunction().getFunction()) >
-             AGXHeadroomGPRs))
+        (AGXSignedBytesALU == 3 && !hasRegisterHeadroom(DCI.DAG)))
       return SDValue();
     // A signed byte, sra(shl(x, 24 - p), 24): the field (one extract, or an
     // and at p = 0) and (f ^ 128) - 128 on the ALUs, instead of two shifts on
@@ -3254,20 +3224,14 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
       return SDValue();
     SDLoc DL(N);
     SelectionDAG &DAG = DCI.DAG;
-    auto C = [&](uint64_t V) { return DAG.getConstant(V, DL, MVT::i32); };
     SDValue X = A.getOperand(0), F = X;
     if (unsigned P = Sh2 - Sh1)
-      F = DAG.getNode(ISD::SRL, DL, MVT::i32, X, C(P));
+      F = DAG.getNode(ISD::SRL, DL, MVT::i32, X,
+                      DAG.getConstant(P, DL, MVT::i32));
     if (W == 16)
       return DAG.getNode(ISD::SIGN_EXTEND_INREG, DL, MVT::i32, F,
                          DAG.getValueType(MVT::i16));
-    if (W == 8)
-      return signedByteALU(DAG, DL, X, Sh2 - Sh1);
-    F = DAG.getNode(ISD::AND, DL, MVT::i32, F, C((1u << W) - 1));
-    uint64_t Sign = 1u << (W - 1);
-    return DAG.getNode(ISD::SUB, DL, MVT::i32,
-                       DAG.getNode(ISD::XOR, DL, MVT::i32, F, C(Sign)),
-                       C(Sign));
+    return signedByteALU(DAG, DL, X, Sh2 - Sh1);
   }
   case ISD::FMINIMUMNUM: {
     // minimumnum(maximumnum(x, +0), 1): the clamp of .sat (a NaN becomes +0
@@ -3553,21 +3517,6 @@ void AGXTargetLowering::computeKnownBitsForTargetNode(
   }
 }
 
-static ISD::CondCode getUnsignedCondCode(ISD::CondCode CC) {
-  switch (CC) {
-  case ISD::SETLT:
-    return ISD::SETULT;
-  case ISD::SETLE:
-    return ISD::SETULE;
-  case ISD::SETGT:
-    return ISD::SETUGT;
-  case ISD::SETGE:
-    return ISD::SETUGE;
-  default:
-    return CC;
-  }
-}
-
 static cl::opt<bool> AGXHighHalfCompares(
     "agx-high-half-compares", cl::init(true), cl::Hidden,
     cl::desc("Compare only the high halves of a 64-bit value and a constant "
@@ -3751,11 +3700,7 @@ SDValue AGXTargetLowering::lowerCTLZ_CTTZ64(SDValue Op,
   SDValue FirstZero =
       DAG.getSetCC(DL, MVT::i32, First, DAG.getConstant(0, DL, MVT::i32),
                    ISD::SETEQ);
-  if (SelectCountHalf &&
-      DAG.getMachineFunction()
-              .getInfo<AGXMachineFunctionInfo>()
-              ->getEstimatedPressure(DAG.getMachineFunction().getFunction()) <=
-          AGXHeadroomGPRs) {
+  if (SelectCountHalf && hasRegisterHeadroom(DAG)) {
     // The half selected first and one ffs (the index of the highest set
     // bit, -1 for zero, as an M2 Max gives it): 31 - ffs(first), or
     // 63 - ffs(second) where the first half is zero (64 for x = 0), instead
@@ -4257,6 +4202,18 @@ static cl::opt<bool> SqrtScaleSelect(
 /// so for every x whose remainder x - s0^2 is not flushed: x below 2^-80 is
 /// scaled by 2^64 first. +-0 gives +-0, and the NaN of +inf's remainder
 /// (s0 = inf), negative values and NaNs are s0.
+/// The correction step of the float square root S0 = X Y, Y the reciprocal
+/// square root: S0 + (X - S0^2) Y / 2, or S0 where that is a NaN.
+static SDValue refineSqrt(SelectionDAG &DAG, const SDLoc &DL, EVT CCVT,
+                          SDValue X, SDValue Y, SDValue S0) {
+  const MVT VT = MVT::f32;
+  SDValue H = DAG.getNode(ISD::FMUL, DL, VT, Y, DAG.getConstantFP(0.5, DL, VT));
+  SDValue Rem = DAG.getNode(ISD::FMA, DL, VT,
+                            DAG.getNode(ISD::FNEG, DL, VT, S0), S0, X);
+  SDValue S = DAG.getNode(ISD::FMA, DL, VT, Rem, H, S0);
+  return DAG.getSelect(DL, VT, DAG.getSetCC(DL, CCVT, S, S, ISD::SETUO), S0, S);
+}
+
 SDValue AGXTargetLowering::lowerFSQRT(SDValue Op, SelectionDAG &DAG) const {
   if (Op.getValueType() == MVT::f16 && !Op->getFlags().hasApproximateFuncs() &&
       PreciseHalfDiv) {
@@ -4277,12 +4234,8 @@ SDValue AGXTargetLowering::lowerFSQRT(SDValue Op, SelectionDAG &DAG) const {
     if (HalfSqrtProduct)
       return DAG.getNode(ISD::FP_ROUND, DL, MVT::f16, S0,
                          DAG.getTargetConstant(0, DL, MVT::i32));
-    SDValue H = DAG.getNode(ISD::FMUL, DL, VT, Y, DAG.getConstantFP(0.5, DL, VT));
-    SDValue Rem = DAG.getNode(ISD::FMA, DL, VT,
-                              DAG.getNode(ISD::FNEG, DL, VT, S0), S0, X);
-    SDValue S = DAG.getNode(ISD::FMA, DL, VT, Rem, H, S0);
-    S = DAG.getSelect(DL, VT, DAG.getSetCC(DL, CCVT, S, S, ISD::SETUO), S0, S);
-    return DAG.getNode(ISD::FP_ROUND, DL, MVT::f16, S,
+    return DAG.getNode(ISD::FP_ROUND, DL, MVT::f16,
+                       refineSqrt(DAG, DL, CCVT, X, Y, S0),
                        DAG.getTargetConstant(0, DL, MVT::i32));
   }
   if (Op.getValueType() != MVT::f32 || Op->getFlags().hasApproximateFuncs())
@@ -4297,11 +4250,7 @@ SDValue AGXTargetLowering::lowerFSQRT(SDValue Op, SelectionDAG &DAG) const {
       DL, VT, Small, DAG.getNode(ISD::FMUL, DL, VT, X, K(0x1p64f)), X);
   SDValue Y = getAGXIntrinsic(DAG, DL, Intrinsic::agx_rsqrt_special, VT, XS);
   SDValue S0 = DAG.getNode(ISD::FMUL, DL, VT, XS, Y);
-  SDValue H = DAG.getNode(ISD::FMUL, DL, VT, Y, K(0.5f));
-  SDValue Rem = DAG.getNode(ISD::FMA, DL, VT,
-                            DAG.getNode(ISD::FNEG, DL, VT, S0), S0, XS);
-  SDValue S = DAG.getNode(ISD::FMA, DL, VT, Rem, H, S0);
-  S = DAG.getSelect(DL, VT, DAG.getSetCC(DL, CCVT, S, S, ISD::SETUO), S0, S);
+  SDValue S = refineSqrt(DAG, DL, CCVT, XS, Y, S0);
   // S times (Small ? 2^-32 : 1), with the constants in uniforms: the select
   // reads x alone, off the chain to S, where selecting between S 2^-32 and S
   // reads x and both (a 3-source fcmpsel). S is never denormal (x >= 2^-80
@@ -4747,10 +4696,13 @@ SDValue AGXTargetLowering::lowerFP_TO_BF16(SDValue Op,
     Src = DAG.getNode(ISD::FP_EXTEND, DL, MVT::f32, Src);
   SDValue X = DAG.getBitcast(MVT::i32, Src);
   auto C = [&](uint32_t V) { return DAG.getConstant(V, DL, MVT::i32); };
+  auto TopHalf = [&](SDValue V) {
+    return DAG.getNode(ISD::TRUNCATE, DL, Op.getValueType(),
+                       DAG.getNode(ISD::SRL, DL, MVT::i32, V, C(16)));
+  };
   // already a bfloat (min / max of bfloats): its top half
   if (isBF16Exact(DAG, Src))
-    return DAG.getNode(ISD::TRUNCATE, DL, Op.getValueType(),
-                       DAG.getNode(ISD::SRL, DL, MVT::i32, X, C(16)));
+    return TopHalf(X);
   SDValue Lsb = DAG.getNode(ISD::AND, DL, MVT::i32,
                             DAG.getNode(ISD::SRL, DL, MVT::i32, X, C(16)), C(1));
   SDValue R = DAG.getNode(ISD::ADD, DL, MVT::i32, X,
@@ -4764,8 +4716,7 @@ SDValue AGXTargetLowering::lowerFP_TO_BF16(SDValue Op,
        (SrcOp == ISD::FADD || SrcOp == ISD::FSUB || SrcOp == ISD::FMUL ||
         SrcOp == ISD::FMA || SrcOp == ISD::FMAD)) ||
       SrcOp == ISD::SINT_TO_FP || SrcOp == ISD::UINT_TO_FP)
-    return DAG.getNode(ISD::TRUNCATE, DL, Op.getValueType(),
-                       DAG.getNode(ISD::SRL, DL, MVT::i32, R, C(16)));
+    return TopHalf(R);
   // A NaN keeps its top half, quieted; the test is a float compare of the
   // value with itself (one compare-select, no magnitude), and the select is
   // of the 32-bit words, so one shift serves both.
@@ -4773,9 +4724,7 @@ SDValue AGXTargetLowering::lowerFP_TO_BF16(SDValue Op,
   EVT CCVT =
       getSetCCResultType(DAG.getDataLayout(), *DAG.getContext(), MVT::f32);
   SDValue IsNaN = DAG.getSetCC(DL, CCVT, Src, Src, ISD::SETUO);
-  R = DAG.getSelect(DL, MVT::i32, IsNaN, Quiet, R);
-  return DAG.getNode(ISD::TRUNCATE, DL, Op.getValueType(),
-                     DAG.getNode(ISD::SRL, DL, MVT::i32, R, C(16)));
+  return TopHalf(DAG.getSelect(DL, MVT::i32, IsNaN, Quiet, R));
 }
 
 SDValue AGXTargetLowering::lowerFREM(SDValue Op, SelectionDAG &DAG) const {

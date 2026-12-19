@@ -126,26 +126,35 @@ ModulePass *llvm::createAGXCheckedAccessesPass(const AGXTargetMachine *TM) {
 
 static Base findBase(const Value *Ptr, const DataLayout &DL, unsigned Depth = 0);
 
+static bool isDeviceSpace(unsigned AS) {
+  return AS == AGX::DEVICE_ADDRESS || AS == AGX::GENERIC_ADDRESS;
+}
+
+/// The slot of an 8-byte load L of a field of a by-reference argument, if it
+/// is one.
+static Base byRefFieldSlot(const LoadInst *L, const DataLayout &DL) {
+  Base B;
+  int64_t Off = 0;
+  const Value *P =
+      GetPointerBaseWithConstantOffset(L->getPointerOperand(), Off, DL);
+  const auto *A = dyn_cast<Argument>(P);
+  if (A && A->getParamByRefType() && Off >= 0 &&
+      DL.getTypeStoreSize(L->getType()) == 8 &&
+      uint64_t(Off) + 8 <= DL.getTypeAllocSize(A->getParamByRefType())) {
+    B.K = Base::Slot;
+    B.Arg = A->getArgNo();
+    B.Offset = unsigned(Off);
+  }
+  return B;
+}
+
 /// The base of a 64-bit integer that becomes a pointer: front ends that
 /// compile PTX load pointer parameters as i64 and add offsets before inttoptr.
 static Base findIntBase(const Value *V, const DataLayout &DL, unsigned Depth) {
   if (Depth > 16)
     return Base();
-  if (const auto *L = dyn_cast<LoadInst>(V)) {
-    Base B;
-    int64_t Off = 0;
-    const Value *P =
-        GetPointerBaseWithConstantOffset(L->getPointerOperand(), Off, DL);
-    const auto *A = dyn_cast<Argument>(P);
-    if (A && A->getParamByRefType() && Off >= 0 &&
-        DL.getTypeStoreSize(L->getType()) == 8 &&
-        uint64_t(Off) + 8 <= DL.getTypeAllocSize(A->getParamByRefType())) {
-      B.K = Base::Slot;
-      B.Arg = A->getArgNo();
-      B.Offset = unsigned(Off);
-    }
-    return B;
-  }
+  if (const auto *L = dyn_cast<LoadInst>(V))
+    return byRefFieldSlot(L, DL);
   if (const auto *A = dyn_cast<Argument>(V)) {
     Base B;
     if (DL.getTypeStoreSize(A->getType()) == 8 && !A->getType()->isPointerTy()) {
@@ -202,21 +211,9 @@ static Base findBase(const Value *Ptr, const DataLayout &DL, unsigned Depth) {
     }
     return B;
   }
-  if (const auto *L = dyn_cast<LoadInst>(U)) {
-    // A pointer field of a by-reference argument (PTX .param pointers).
-    int64_t Off = 0;
-    const Value *P =
-        GetPointerBaseWithConstantOffset(L->getPointerOperand(), Off, DL);
-    const auto *A = dyn_cast<Argument>(P);
-    if (A && A->getParamByRefType() && Off >= 0 &&
-        DL.getTypeStoreSize(L->getType()) == 8 &&
-        uint64_t(Off) + 8 <= DL.getTypeAllocSize(A->getParamByRefType())) {
-      B.K = Base::Slot;
-      B.Arg = A->getArgNo();
-      B.Offset = unsigned(Off);
-    }
-    return B;
-  }
+  // A pointer field of a by-reference argument (PTX .param pointers).
+  if (const auto *L = dyn_cast<LoadInst>(U))
+    return byRefFieldSlot(L, DL);
   if (const auto *GV = dyn_cast<GlobalVariable>(U))
     if (!GV->isDeclaration() && GV->getValueType()->isSized()) {
       B.K = Base::Global;
@@ -349,9 +346,10 @@ static Value *checkedPointer(Instruction *I) {
 
 /// The alignment mask a device access of Size bytes is checked against.
 static uint32_t alignMask(unsigned AS, uint64_t Size) {
-  bool Device = AS == AGX::DEVICE_ADDRESS || AS == AGX::GENERIC_ADDRESS;
   uint64_t AlignTo = std::min<uint64_t>(Size, 16);
-  return Device && isPowerOf2_64(AlignTo) && AlignTo > 1 ? AlignTo - 1 : 0;
+  return isDeviceSpace(AS) && isPowerOf2_64(AlignTo) && AlignTo > 1
+             ? AlignTo - 1
+             : 0;
 }
 
 /// Whether an access of Size bytes at Ptr is known to be good, so that it
@@ -374,8 +372,7 @@ static bool cannotFail(Value *Ptr, uint64_t Size, const DataLayout &DL) {
     }
     return !Variable || !isa<AllocaInst>(V);
   }
-  if (AS != AGX::DEVICE_ADDRESS && AS != AGX::GENERIC_ADDRESS &&
-      AS != AGX::THREADGROUP_ADDRESS)
+  if (!isDeviceSpace(AS) && AS != AGX::THREADGROUP_ADDRESS)
     return true;
   int64_t Off = 0;
   const auto *GV = dyn_cast<GlobalVariable>(
@@ -461,9 +458,8 @@ static bool instrument(Kernel &K, std::string &Sites, unsigned &NextSite) {
   // Bases first: the slots decide the hidden arguments.
   SmallVector<Base, 32> Bases;
   for (Access &A : K.Accesses) {
-    unsigned AS = A.Ptr->getType()->getPointerAddressSpace();
     Base B;
-    if (AS == AGX::DEVICE_ADDRESS || AS == AGX::GENERIC_ADDRESS)
+    if (isDeviceSpace(A.Ptr->getType()->getPointerAddressSpace()))
       B = findBase(A.Ptr, DL);
     if (B.K == Base::Slot) {
       auto Key = std::make_pair(B.Arg, B.Offset);
@@ -481,9 +477,8 @@ static bool instrument(Kernel &K, std::string &Sites, unsigned &NextSite) {
   // Pointers of unknown origin are checked against the allocation table.
   bool Table = CheckedTable && llvm::any_of(zip(K.Accesses, Bases), [&](auto P) {
     const Access &A = std::get<0>(P);
-    unsigned AS = A.Ptr->getType()->getPointerAddressSpace();
     return std::get<1>(P).K == Base::Unknown &&
-           (AS == AGX::DEVICE_ADDRESS || AS == AGX::GENERIC_ADDRESS) &&
+           isDeviceSpace(A.Ptr->getType()->getPointerAddressSpace()) &&
            !cannotFail(A.Ptr, A.Size, DL);
   });
   unsigned NumSource = F.arg_size();
@@ -572,8 +567,7 @@ static bool instrument(Kernel &K, std::string &Sites, unsigned &NextSite) {
     // The pointer operand again: the kernel's arguments have been replaced.
     A.Ptr = checkedPointer(A.I);
     unsigned AS = A.Ptr->getType()->getPointerAddressSpace();
-    bool Device = AS == AGX::DEVICE_ADDRESS || AS == AGX::GENERIC_ADDRESS;
-    if (!Device && AS != AGX::THREADGROUP_ADDRESS &&
+    if (!isDeviceSpace(AS) && AS != AGX::THREADGROUP_ADDRESS &&
         AS != AGX::PRIVATE_ADDRESS)
       continue;
     int64_t Off = 0;
@@ -614,7 +608,7 @@ static bool instrument(Kernel &K, std::string &Sites, unsigned &NextSite) {
                         : C.From;
     Value *Bad = nullptr, *Kind = nullptr, *Addr = nullptr;
     Value *AlignBits = IB.getInt32(0);
-    if (C.AS == AGX::DEVICE_ADDRESS || C.AS == AGX::GENERIC_ADDRESS) {
+    if (isDeviceSpace(C.AS)) {
       Addr = IB.CreatePtrToInt(Start, I64);
       Kind = IB.getInt32(KindOutOfBounds);
       if (C.Mask) {
@@ -730,23 +724,26 @@ bool AGXCheckedAccesses::runOnModule(Module &M) {
         !TM->getSubtarget<AGXSubtarget>(F).hasChecked())
       continue;
     Kernel K{&F, {}, {}, {}};
+    const DataLayout &DL = M.getDataLayout();
     for (Instruction &I : instructions(F)) {
-      const DataLayout &DL = M.getDataLayout();
-      if (auto *L = dyn_cast<LoadInst>(&I))
-        K.Accesses.push_back({L, L->getParent(), L->getPointerOperand(),
-                              DL.getTypeStoreSize(L->getType()), 0});
-      else if (auto *S = dyn_cast<StoreInst>(&I))
-        K.Accesses.push_back(
-            {S, S->getParent(), S->getPointerOperand(),
-             DL.getTypeStoreSize(S->getValueOperand()->getType()), KindStore});
-      else if (auto *R = dyn_cast<AtomicRMWInst>(&I))
-        K.Accesses.push_back({R, R->getParent(), R->getPointerOperand(),
-                              DL.getTypeStoreSize(R->getType()), KindAtomic});
-      else if (auto *X = dyn_cast<AtomicCmpXchgInst>(&I))
-        K.Accesses.push_back(
-            {X, X->getParent(), X->getPointerOperand(),
-             DL.getTypeStoreSize(X->getCompareOperand()->getType()),
-             KindAtomic});
+      Type *Ty;
+      unsigned Flags = 0;
+      if (isa<LoadInst>(I)) {
+        Ty = I.getType();
+      } else if (auto *S = dyn_cast<StoreInst>(&I)) {
+        Ty = S->getValueOperand()->getType();
+        Flags = KindStore;
+      } else if (isa<AtomicRMWInst>(I)) {
+        Ty = I.getType();
+        Flags = KindAtomic;
+      } else if (auto *X = dyn_cast<AtomicCmpXchgInst>(&I)) {
+        Ty = X->getCompareOperand()->getType();
+        Flags = KindAtomic;
+      } else {
+        continue;
+      }
+      K.Accesses.push_back({&I, I.getParent(), checkedPointer(&I),
+                            DL.getTypeStoreSize(Ty), Flags});
     }
     Kernels.push_back(std::move(K));
   }

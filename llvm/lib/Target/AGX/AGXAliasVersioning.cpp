@@ -209,9 +209,7 @@ static bool isCandidate(const Loop *L, const DataLayout &DL) {
   for (const BasicBlock *BB : L->blocks())
   for (const Instruction &I : *BB) {
     if (auto *CB = dyn_cast<CallBase>(&I)) {
-      if (CB->isConvergent())
-        return false;
-      if (CB->mayReadOrWriteMemory())
+      if (CB->isConvergent() || CB->mayReadOrWriteMemory())
         return false;
       continue;
     }
@@ -241,9 +239,8 @@ static bool isCandidate(const Loop *L, const DataLayout &DL) {
 static bool endsRun(const Instruction &I) {
   if (auto *CB = dyn_cast<CallBase>(&I))
     return CB->isConvergent() || CB->mayReadOrWriteMemory();
-  if (auto *LI = dyn_cast<LoadInst>(&I))
-    return !LI->isSimple() ||
-           LI->getPointerAddressSpace() != AGX::DEVICE_ADDRESS;
+  if (isa<LoadInst>(I))
+    return !AGX::isSimpleDeviceLoad(I);
   if (auto *SI = dyn_cast<StoreInst>(&I))
     return !SI->isSimple() ||
            SI->getPointerAddressSpace() != AGX::DEVICE_ADDRESS;
@@ -593,8 +590,9 @@ static bool versionRun(Instruction *First, Instruction *Last,
   SmallVector<AccessGroup, 8> Groups;
   unsigned Stores = 0;
   bool LoadAfterStore = false;
-  for (Instruction &I :
-       make_range(First->getIterator(), std::next(Last->getIterator()))) {
+  auto RunInsts =
+      make_range(First->getIterator(), std::next(Last->getIterator()));
+  for (Instruction &I : RunInsts) {
     Value *Ptr = getLoadStorePointerOperand(&I);
     if (!Ptr)
       continue;
@@ -651,8 +649,7 @@ static bool versionRun(Instruction *First, Instruction *Last,
     if (auto *LI = dyn_cast<LoadInst>(&I))
       Earlier.insert(SE.getSCEV(LI->getPointerOperand()));
   unsigned Loads = 0, Reloads = 0;
-  for (Instruction &I :
-       make_range(First->getIterator(), std::next(Last->getIterator())))
+  for (Instruction &I : RunInsts)
     if (auto *LI = dyn_cast<LoadInst>(&I)) {
       ++Loads;
       Reloads += Earlier.contains(SE.getSCEV(LI->getPointerOperand()));
@@ -660,8 +657,7 @@ static bool versionRun(Instruction *First, Instruction *Last,
   bool Reloading = 2 * Reloads >= Loads;
   LLVM_DEBUG(dbgs() << "  " << Reloads << " of " << Loads << " loads reload\n");
   if (AliasVersioningSegmentMath && !Reloading) {
-    auto [Words, Math] = work(
-        make_range(First->getIterator(), std::next(Last->getIterator())), DL);
+    auto [Words, Math] = work(RunInsts, DL);
     if (Words == 0 || Math > AliasVersioningMathPerWord * Words) {
       LLVM_DEBUG(dbgs() << "  math " << Math << " words " << Words << "\n");
       return false;
@@ -793,9 +789,10 @@ static unsigned blockCost(const BasicBlock &BB) {
   for (const Instruction &I : BB) {
     if (isa<PHINode>(I) || I.isTerminator())
       continue;
-    auto [Words, Math] = work(make_range(I.getIterator(), std::next(I.getIterator())),
-                              BB.getDataLayout());
-    (void)Words;
+    unsigned Math =
+        work(make_range(I.getIterator(), std::next(I.getIterator())),
+             BB.getDataLayout())
+            .second;
     Cost += std::max(1u, Math);
   }
   return Cost;
@@ -856,31 +853,11 @@ static bool versionRuns(Function &F, ScalarEvolution &SE, DominatorTree &DT,
   return Changed;
 }
 
-static bool versionLoops(Function &F, DominatorTree &DT, LoopInfo &LI,
-                         AAResults &AA, AssumptionCache &AC,
-                         TargetLibraryInfo &TLI, TargetTransformInfo &TTI,
-                         ScalarEvolution &SE, unsigned MaxPredicates);
-
-bool AGXAliasVersioning::runOnFunction(Function &F) {
-  if (!EnableAliasVersioning || skipFunction(F) ||
-      F.getCallingConv() != CallingConv::AGX_KERNEL)
-    return false;
-  return versionLoops(
-      F, getAnalysis<DominatorTreeWrapperPass>().getDomTree(),
-      getAnalysis<LoopInfoWrapperPass>().getLoopInfo(),
-      getAnalysis<AAResultsWrapperPass>().getAAResults(),
-      getAnalysis<AssumptionCacheTracker>().getAssumptionCache(F),
-      getAnalysis<TargetLibraryInfoWrapperPass>().getTLI(F),
-      getAnalysis<TargetTransformInfoWrapperPass>().getTTI(F),
-      getAnalysis<ScalarEvolutionWrapperPass>().getSE(), /*MaxPredicates=*/0);
-}
-
 /// The innermost loops of F versioned on their accesses' ranges.
 static bool versionLoops(Function &F, DominatorTree &DT, LoopInfo &LI,
                          AAResults &AA, AssumptionCache &AC,
                          TargetLibraryInfo &TLI, TargetTransformInfo &TTI,
                          ScalarEvolution &SE, unsigned MaxPredicates) {
-
   SmallVector<Loop *, 8> Loops;
   for (Loop *L : LI.getLoopsInPreorder())
     if (isCandidate(L, F.getDataLayout()))
@@ -989,6 +966,13 @@ static bool versionLoops(Function &F, DominatorTree &DT, LoopInfo &LI,
   // (a runtime trip count where the loop's accesses step at most 16 bytes:
   // a row of a runtime length, not a grid-stride loop, L15-E565)
   auto SmallSteps = [&](Loop *L) {
+    // the constant step of X, an add recurrence of L
+    auto StepOf = [&](const SCEV *X) -> const SCEVConstant * {
+      auto *AR = dyn_cast<SCEVAddRecExpr>(X);
+      return AR && AR->getLoop() == L
+                 ? dyn_cast<SCEVConstant>(AR->getStepRecurrence(SE))
+                 : nullptr;
+    };
     return all_of(L->blocks(), [&](BasicBlock *BB) {
       return all_of(*BB, [&](Instruction &I) {
         Value *P = getLoadStorePointerOperand(&I);
@@ -1001,20 +985,13 @@ static bool versionLoops(Function &F, DominatorTree &DT, LoopInfo &LI,
           if (auto *E = dyn_cast<CastInst>(Idx);
               E && (isa<ZExtInst>(E) || isa<SExtInst>(E)))
             Idx = E->getOperand(0);
-          const SCEV *XI = SE.getSCEV(Idx);
-          auto *AR = dyn_cast<SCEVAddRecExpr>(XI);
-          auto *C = AR && AR->getLoop() == L
-                        ? dyn_cast<SCEVConstant>(AR->getStepRecurrence(SE))
-                        : nullptr;
+          auto *C = StepOf(SE.getSCEV(Idx));
           return C && C->getAPInt().abs().getZExtValue() *
                               F.getDataLayout().getTypeAllocSize(
                                   G->getSourceElementType()) <=
                           AliasVersioningSmallStep;
         }
-        auto *AR = dyn_cast<SCEVAddRecExpr>(X);
-        auto *C = AR && AR->getLoop() == L
-                      ? dyn_cast<SCEVConstant>(AR->getStepRecurrence(SE))
-                      : nullptr;
+        auto *C = StepOf(X);
         return C && C->getAPInt().abs().ule(AliasVersioningSmallStep);
       });
     });
@@ -1053,13 +1030,25 @@ static bool versionLoops(Function &F, DominatorTree &DT, LoopInfo &LI,
             }))
           Version(L, OwnSE);
     }
-    for (WeakVH &V : Ranged)
-      if (auto *CI = dyn_cast_or_null<CallBase>(V))
-        CI->removeRetAttr(Attribute::Range);
+    AGX::removeSpecialRegisterRanges(Ranged);
   }
   if (Changed)
     SE.forgetAllLoops();
   return Changed;
+}
+
+bool AGXAliasVersioning::runOnFunction(Function &F) {
+  if (!EnableAliasVersioning || skipFunction(F) ||
+      F.getCallingConv() != CallingConv::AGX_KERNEL)
+    return false;
+  return versionLoops(
+      F, getAnalysis<DominatorTreeWrapperPass>().getDomTree(),
+      getAnalysis<LoopInfoWrapperPass>().getLoopInfo(),
+      getAnalysis<AAResultsWrapperPass>().getAAResults(),
+      getAnalysis<AssumptionCacheTracker>().getAssumptionCache(F),
+      getAnalysis<TargetLibraryInfoWrapperPass>().getTLI(F),
+      getAnalysis<TargetTransformInfoWrapperPass>().getTTI(F),
+      getAnalysis<ScalarEvolutionWrapperPass>().getSE(), /*MaxPredicates=*/0);
 }
 
 PreservedAnalyses AGXAliasVersioningPass::run(Function &F,
@@ -1081,9 +1070,7 @@ PreservedAnalyses AGXAliasVersioningPass::run(Function &F,
                        AM.getResult<AssumptionAnalysis>(F), DT, LI);
     Changed = versionRuns(F, SE, DT, LI, Runs);
   }
-  for (WeakVH &V : Ranged)
-    if (auto *CI = dyn_cast_or_null<CallBase>(V))
-      CI->removeRetAttr(Attribute::Range);
+  AGX::removeSpecialRegisterRanges(Ranged);
   if (!Changed)
     return PreservedAnalyses::all();
   // the copies' loads of what the function loaded before, and what it
