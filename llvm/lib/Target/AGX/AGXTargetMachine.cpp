@@ -966,9 +966,7 @@ public:
       Changed |= farOffsetIndices(F);
     if (AGXMergedIndexChains)
       Changed |= mergedIndexChains(F);
-    for (WeakVH &V : Ranged)
-      if (auto *CI = dyn_cast_or_null<CallBase>(V))
-        CI->removeRetAttr(Attribute::Range);
+    AGX::removeSpecialRegisterRanges(Ranged);
     return Changed;
   }
 

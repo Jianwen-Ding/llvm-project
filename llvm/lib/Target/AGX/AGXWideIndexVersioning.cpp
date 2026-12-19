@@ -202,7 +202,8 @@ bool AGXWideIndexVersioning::runOnFunction(Function &F) {
       if (!L->isLoopSimplifyForm())
         continue;
     }
-    if (!L->getUniqueExitBlock() || !L->getExitingBlock() || !L->getExitBlock())
+    // (one exit edge: getExitBlock, so one exit block too)
+    if (!L->getExitingBlock() || !L->getExitBlock())
       continue;
     Changed |= formLCSSARecursively(*L, DT, &LI, &SE);
     // y * scale fits in 32 bits: y in [ceil(-2^31 / scale),

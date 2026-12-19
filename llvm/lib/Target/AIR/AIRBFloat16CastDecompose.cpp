@@ -15,7 +15,6 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/ADT/iterator_range.h"
 #include "llvm/IR/Constants.h"
-#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/InitializePasses.h"
@@ -94,6 +93,13 @@ static bool strictSubnormals(Module &M) {
   return !Calls.empty();
 }
 
+/// Replaces I with R, which takes its name.
+static void replaceWith(Instruction *I, Value *R) {
+  R->takeName(I);
+  I->replaceAllUsesWith(R);
+  I->eraseFromParent();
+}
+
 static bool bfloat16CastDecompose(Module &M) {
   bool Changed = false;
   Type *BF16 = Type::getBFloatTy(M.getContext());
@@ -127,9 +133,7 @@ static bool bfloat16CastDecompose(Module &M) {
         Value *Wide = B.CreateFPExt(Src, matchShape(F32, Src->getType()), "to_f32");
         Value *R = isa<FPToSIInst>(I) ? B.CreateFPToSI(Wide, I->getType())
                                       : B.CreateFPToUI(Wide, I->getType());
-        R->takeName(I);
-        I->replaceAllUsesWith(R);
-        I->eraseFromParent();
+        replaceWith(I, R);
         Changed = true;
       }
     }
@@ -160,9 +164,7 @@ static bool bfloat16CastDecompose(Module &M) {
           Value *R = B.CreateFCmp(Cmp->getPredicate(),
                                   B.CreateFPExt(Cmp->getOperand(0), F32T),
                                   B.CreateFPExt(Cmp->getOperand(1), F32T));
-          R->takeName(I);
-          I->replaceAllUsesWith(R);
-          I->eraseFromParent();
+          replaceWith(I, R);
           Changed = true;
           continue;
         }
@@ -194,9 +196,7 @@ static bool bfloat16CastDecompose(Module &M) {
         Value *R = B.CreateCall(Fn, Args);
         if (RetTy != CI->getType())
           R = B.CreateFPTrunc(R, CI->getType());
-        R->takeName(I);
-        I->replaceAllUsesWith(R);
-        I->eraseFromParent();
+        replaceWith(I, R);
         if (!is_contained(BF16Fns, Callee))
           BF16Fns.push_back(Callee);
         Changed = true;
@@ -288,11 +288,9 @@ static bool bfloat16CastDecompose(Module &M) {
           continue;
         if (!SrcVT->getElementType()->isIntegerTy(16))
           continue;
-        bool AllExtract = !BC->use_empty();
-        for (User *U : BC->users())
-          if (!isa<ExtractElementInst>(U))
-            AllExtract = false;
-        if (!AllExtract)
+        if (BC->use_empty() || !all_of(BC->users(), [](User *U) {
+              return isa<ExtractElementInst>(U);
+            }))
           continue;
         Value *I16Vec = BC->getOperand(0);
         auto *Trn = dyn_cast<TruncInst>(I16Vec);
@@ -305,7 +303,7 @@ static bool bfloat16CastDecompose(Module &M) {
           Value *Si;
           if (WideVec) {
             Value *Wi = B.CreateExtractElement(WideVec, EE->getIndexOperand());
-            Si = B.CreateTrunc(Wi, Type::getInt16Ty(M.getContext()));
+            Si = B.CreateTrunc(Wi, I16);
           } else {
             Si = B.CreateExtractElement(I16Vec, EE->getIndexOperand());
           }
@@ -339,12 +337,12 @@ static bool bfloat16CastDecompose(Module &M) {
           Value *X = I->getOperand(0);
           Type *XT = X->getType();
           unsigned W = XT->getScalarSizeInBits();
+          bool Signed = isa<SIToFPInst>(I);
           if (W < 32) {
-            X = isa<SIToFPInst>(I) ? B.CreateSExt(X, I32T) : B.CreateZExt(X, I32T);
+            X = Signed ? B.CreateSExt(X, I32T) : B.CreateZExt(X, I32T);
             XT = I32T;
             W = 32;
           }
-          bool Signed = isa<SIToFPInst>(I);
           Value *Neg = Signed ? B.CreateICmpSLT(X, Constant::getNullValue(XT))
                               : nullptr;
           // |x| as an unsigned value (INT_MIN's magnitude is its bit pattern).
@@ -503,17 +501,20 @@ static bool bfloat16CastDecompose(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses
-AIRBFloat16CastDecomposePass::run(Module &M, ModuleAnalysisManager &AM) {
-  bool Changed = bfloat16CastDecompose(M);
-  Changed |= strictSubnormals(M);
-  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
-
-bool AIRBFloat16CastDecomposeLegacy::runOnModule(Module &M) {
+static bool runOnModuleImpl(Module &M) {
   bool Changed = bfloat16CastDecompose(M);
   Changed |= strictSubnormals(M);
   return Changed;
+}
+
+PreservedAnalyses
+AIRBFloat16CastDecomposePass::run(Module &M, ModuleAnalysisManager &AM) {
+  return runOnModuleImpl(M) ? PreservedAnalyses::none()
+                            : PreservedAnalyses::all();
+}
+
+bool AIRBFloat16CastDecomposeLegacy::runOnModule(Module &M) {
+  return runOnModuleImpl(M);
 }
 
 char AIRBFloat16CastDecomposeLegacy::ID = 0;

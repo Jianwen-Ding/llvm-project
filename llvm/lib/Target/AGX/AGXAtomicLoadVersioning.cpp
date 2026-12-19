@@ -338,7 +338,6 @@ static bool versionBlock(BasicBlock &BB) {
     for (Use *U : Outside)
       U->set(Phi);
   }
-  (void)Join;
   return true;
 }
 

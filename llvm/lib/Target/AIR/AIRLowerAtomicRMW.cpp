@@ -531,7 +531,8 @@ static bool lowerAtomicRMW(Module &M, bool OrderingHints) {
     // Under air.ieee-fp32, a float add the portable passes lowered returns a flushed subnormal too:
     // back to an atomicrmw, for the loop below. (They write it relaxed, with fences for its order.)
     auto *StrictFlag = mdconst::extract_or_null<ConstantInt>(M.getModuleFlag("air.ieee-fp32"));
-    if (StrictFlag && !StrictFlag->isZero())
+    bool Strict = StrictFlag && !StrictFlag->isZero();
+    if (Strict)
       if (Function *Add = M.getFunction("air.atomic.global.add.f32"))
         for (User *U : make_early_inc_range(Add->users())) {
           auto *CI = dyn_cast<CallInst>(U);
@@ -570,16 +571,11 @@ static bool lowerAtomicRMW(Module &M, bool OrderingHints) {
             unsigned AS =
                 RMW->getPointerOperand()->getType()->getPointerAddressSpace();
             bool Native = T->isIntegerTy(32) || T->isFloatTy();
-            bool LocalFloatArith =
-                T->isFloatTy() && AS == metal::AS::Threadgroup &&
-                (RMW->getOperation() == AtomicRMWInst::FAdd ||
-                 RMW->getOperation() == AtomicRMWInst::FSub);
-            // (Metal's float add flushes the subnormal it returns; the loop's old value is its bits)
-            auto *Strict = mdconst::extract_or_null<ConstantInt>(M.getModuleFlag("air.ieee-fp32"));
-            bool StrictFloatArith = Strict && !Strict->isZero() && T->isFloatTy() &&
-                                    (RMW->getOperation() == AtomicRMWInst::FAdd ||
-                                     RMW->getOperation() == AtomicRMWInst::FSub);
-            if (!Native || LocalFloatArith || StrictFloatArith ||
+            bool FloatArith =
+                T->isFloatTy() && (RMW->getOperation() == AtomicRMWInst::FAdd ||
+                                   RMW->getOperation() == AtomicRMWInst::FSub);
+            // (strict: Metal's float add flushes the subnormal it returns; the loop's old value is its bits)
+            if (!Native || (FloatArith && (AS == metal::AS::Threadgroup || Strict)) ||
                 buildAtomicName(AS != metal::AS::Threadgroup,
                                 RMW->getOperation(), T->isFloatTy())
                     .empty())
@@ -761,7 +757,7 @@ static bool lowerAtomicRMW(Module &M, bool OrderingHints) {
 
     Type *ValTy = RMW->getValOperand()->getType();
     bool IsFloat = ValTy->isFloatTy();
-    if (!(ValTy->isFloatTy() || ValTy->isIntegerTy(32)))
+    if (!IsFloat && !ValTy->isIntegerTy(32))
       continue;
     std::string Name = buildAtomicName(IsGlobal, RMW->getOperation(), IsFloat);
     if (Name.empty())

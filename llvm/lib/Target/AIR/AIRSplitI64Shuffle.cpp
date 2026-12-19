@@ -109,11 +109,8 @@ static bool perLaneRelativeShuffles(Module &M) {
       if (Op == "up") {
         Src = B.CreateSub(Pos, D);
         Ok = B.CreateICmpUGE(Pos, D);
-      } else if (Op == "down") {
-        Src = B.CreateAdd(Pos, D);
-        Ok = B.CreateICmpULT(Src, B.getInt32(Width));
       } else {
-        Src = B.CreateXor(Pos, D);
+        Src = Op == "down" ? B.CreateAdd(Pos, D) : B.CreateXor(Pos, D);
         Ok = B.CreateICmpULT(Src, B.getInt32(Width));
       }
       Value *Idx = B.CreateTrunc(B.CreateSelect(Ok, Src, Pos), B.getInt16Ty(),

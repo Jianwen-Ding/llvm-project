@@ -972,8 +972,9 @@ void AGXTTIImpl::getUnrollingPreferences(
                     AGXDeviceUnrollRuntimeDivStores);
           })) {
         UP.Partial = UP.Runtime = true;
-        unsigned NumStores = count_if(
-            *L->getHeader(), [](const Instruction &I) { return isa<StoreInst>(I); });
+        unsigned NumStores =
+            count_if(*L->getHeader(),
+                     [](const Instruction &I) { return isa<StoreInst>(I); });
         // (4 times that for rows of halves or bytes, as E583's reductions:
         // quant_dyn 534.0 -> 414.1, widen_dyn 345.6 -> 285.8, hscale_dyn
         // 410.2 -> 280.6, twice 456.8 / 309.1 / 312.1, 8 times worse

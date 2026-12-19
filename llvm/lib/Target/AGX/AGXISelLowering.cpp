@@ -1331,11 +1331,12 @@ void AGXTargetLowering::ReplaceNodeResults(SDNode *N,
         Opc, DL, DAG.getVTList(VTs), {L->getChain(), L->getBasePtr()},
         L->getMemoryVT(), L->getMemOperand());
     SmallVector<SDValue, 4> Elts;
+    EVT EltVT = VT.getScalarType();
     for (unsigned I = 0; I < NumElts; ++I)
-      Elts.push_back(VT.getScalarType() == MVT::i8
+      Elts.push_back(EltVT == MVT::i8
                          ? DAG.getNode(ISD::TRUNCATE, DL, MVT::i8,
                                        Load.getValue(I))
-                         : DAG.getBitcast(VT.getScalarType(), Load.getValue(I)));
+                         : DAG.getBitcast(EltVT, Load.getValue(I)));
     Results.push_back(DAG.getBuildVector(VT, DL, Elts));
     Results.push_back(Load.getValue(NumElts));
   };
