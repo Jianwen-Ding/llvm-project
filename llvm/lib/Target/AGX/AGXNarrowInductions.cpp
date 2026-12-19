@@ -2110,9 +2110,11 @@ bool AGXNarrowInductions::runOnFunction(Function &F) {
     if (!AGXRebaseCompares)
       return Changed;
     for (Loop *L : LI2.getLoopsInPreorder()) {
-      if (!rebaseCompares(*L, SE2, F) || !AGXMergeUpCounters)
+      if (!rebaseCompares(*L, SE2, F))
         continue;
       Changed = true;
+      if (!AGXMergeUpCounters)
+        continue;
       // (what the rebased compare's operand left dead, whose uses the
       // counter's one-use test would count)
       deleteDeadInstructions(*L, SE2);

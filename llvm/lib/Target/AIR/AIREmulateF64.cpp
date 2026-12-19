@@ -1050,12 +1050,12 @@ static Value *plainIEEEF32(IRBuilder<> &B, StringRef Name,
   return nullptr;
 }
 
-/// The operands of an IEEE f32 operation (a constrained form's without its
-/// metadata).
+/// The operands of an IEEE f32 operation: a call's arguments (not its callee;
+/// a constrained form's without its metadata).
 static SmallVector<Value *, 3> ieeeF32Operands(Instruction &I) {
   SmallVector<Value *, 3> Ops;
-  if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
-    for (Value *A : II->args())
+  if (auto *CB = dyn_cast<CallBase>(&I)) {
+    for (Value *A : CB->args())
       if (!isa<MetadataAsValue>(A))
         Ops.push_back(A);
   } else {

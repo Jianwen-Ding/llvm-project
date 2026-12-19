@@ -721,21 +721,30 @@ static bool isRemainder(const BinaryOperator &BO) {
 }
 
 /// A front end's guard of a signed division's divisor D against 0 and -1,
-/// D + 1 <u 2 ? 1 : D.
+/// D + 1 <u 2 ? 1 : D. D is set only on a match (m_Value binds its operand
+/// even where the rest of the pattern then fails).
 static bool matchZeroOrMinusOneGuard(Value *V, Value *&D) {
   using namespace PatternMatch;
-  return match(V, m_Select(m_SpecificICmp(ICmpInst::ICMP_ULT,
-                                          m_Add(m_Value(D), m_One()),
-                                          m_SpecificInt(2)),
-                           m_One(), m_Deferred(D)));
+  Value *G;
+  if (!match(V, m_Select(m_SpecificICmp(ICmpInst::ICMP_ULT,
+                                        m_Add(m_Value(G), m_One()),
+                                        m_SpecificInt(2)),
+                         m_One(), m_Deferred(G))))
+    return false;
+  D = G;
+  return true;
 }
 
-/// Its guard against -1 alone, D == -1 ? 1 : D.
+/// Its guard against -1 alone, D == -1 ? 1 : D (D set only on a match).
 static bool matchMinusOneGuard(Value *V, Value *&D) {
   using namespace PatternMatch;
-  return match(V, m_Select(m_SpecificICmp(ICmpInst::ICMP_EQ, m_Value(D),
-                                          m_AllOnes()),
-                           m_One(), m_Deferred(D)));
+  Value *G;
+  if (!match(V, m_Select(m_SpecificICmp(ICmpInst::ICMP_EQ, m_Value(G),
+                                        m_AllOnes()),
+                         m_One(), m_Deferred(G))))
+    return false;
+  D = G;
+  return true;
 }
 
 static cl::opt<bool> AGXDivSignFromXor(
@@ -920,9 +929,9 @@ static Value *expandDivRem32(BinaryOperator &BO, DivisorCache &Divisors) {
   // own result where d is zero): the expansion of d, whose zero divisor is
   // replaced below by the result of dividing by one, so no maximum.
   using namespace PatternMatch;
-  Value *Y0 = BO.getOperand(1), *Guarded = nullptr;
-  if (!IsSigned && match(Y0, m_UMax(m_Value(Guarded), m_One())))
-    Y0 = Guarded;
+  Value *Y0 = BO.getOperand(1), *Guarded = nullptr, *G;
+  if (!IsSigned && match(Y0, m_UMax(m_Value(G), m_One())))
+    Y0 = Guarded = G;
   // A front end's guard of a signed division, d + 1 <u 2 ? 1 : d (d = 0 and
   // -1, whose results it selects itself): the expansion of d, as above
   // (d = -1 ? 1 : d where d is known nonzero)
