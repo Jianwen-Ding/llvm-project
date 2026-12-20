@@ -8,6 +8,7 @@
 
 #include "LLVMToAIRIntrinsics.h"
 #include "AIR.h"
+#include "AIRFunctionTable.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
@@ -22,19 +23,6 @@
 using namespace llvm;
 
 #define DEBUG_TYPE "air-llvm-to-air-intrinsics"
-
-namespace {
-// Layout must match the struct emitted by -gen-searchable-tables for the
-// AIRFunction class in AIRIntrinsicMappings.td.
-struct AIRFunction {
-  StringTable::Offset LLVMName;
-  StringTable::Offset AIRName;
-  uint8_t Signedness;
-  bool HasFast;
-  uint8_t NumArgs;
-  bool Invertible;
-};
-} // namespace
 
 namespace {
 #define GET_AIRFunctions_IMPL

@@ -35,6 +35,7 @@
 #include "llvm/Analysis/ValueTracking.h"
 #include "AIREmulateF64.h"
 #include "AIR.h"
+#include "SoftF64Fmod.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Analysis/InstructionSimplify.h"
@@ -54,6 +55,7 @@
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/LeafTypeRemapper.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
 #include <functional>
@@ -154,43 +156,13 @@ bool isConstrained(const Function &F) {
 }
 
 /// Doubles as i64 in every type.
-class F64ToBits : public ValueMapTypeRemapper {
-  DenseMap<Type *, Type *> Cache;
+class F64ToBits : public LeafTypeRemapper {
+  Type *remapLeaf(Type *T) override {
+    return T->isDoubleTy() ? Type::getInt64Ty(T->getContext()) : nullptr;
+  }
 
 public:
-  Type *remapType(Type *T) override {
-    auto It = Cache.find(T);
-    if (It != Cache.end())
-      return It->second;
-    Type *R = T;
-    if (T->isDoubleTy()) {
-      R = Type::getInt64Ty(T->getContext());
-    } else if (auto *VT = dyn_cast<VectorType>(T)) {
-      R = VectorType::get(remapType(VT->getElementType()),
-                          VT->getElementCount());
-    } else if (auto *AT = dyn_cast<ArrayType>(T)) {
-      R = ArrayType::get(remapType(AT->getElementType()),
-                         AT->getNumElements());
-    } else if (auto *FT = dyn_cast<FunctionType>(T)) {
-      SmallVector<Type *, 8> Params;
-      for (Type *P : FT->params())
-        Params.push_back(remapType(P));
-      R = FunctionType::get(remapType(FT->getReturnType()), Params,
-                            FT->isVarArg());
-    } else if (auto *ST = dyn_cast<StructType>(T); ST && !ST->isOpaque()) {
-      SmallVector<Type *, 8> Elts;
-      for (Type *E : ST->elements())
-        Elts.push_back(remapType(E));
-      if (!equal(Elts, ST->elements()))
-        R = ST->isLiteral()
-                ? StructType::get(T->getContext(), Elts, ST->isPacked())
-                : StructType::create(T->getContext(), Elts,
-                                     ST->getName().str() + ".f64",
-                                     ST->isPacked());
-    }
-    Cache[T] = R;
-    return R;
-  }
+  F64ToBits() : LeafTypeRemapper(".f64") {}
 };
 
 /// C with its doubles as i64 bit patterns, or null if it has none.
@@ -1499,11 +1471,10 @@ void EmulateF64::doublesToBits() {
 static Value *fmodBits(IRBuilder<> &B, Value *X, Value *Y) {
   LLVMContext &Ctx = B.getContext();
   Function *Fn = B.GetInsertBlock()->getParent();
-  Type *I32 = B.getInt32Ty(), *I64 = B.getInt64Ty();
+  Type *I64 = B.getInt64Ty();
   auto K = [&](uint64_t V) { return ConstantInt::get(I64, V); };
   const uint64_t Sign = 0x8000000000000000ull, Abs = ~Sign,
-                 Inf = 0x7ff0000000000000ull, Frac = (1ull << 52) - 1,
-                 One = 1ull << 52;
+                 Inf = 0x7ff0000000000000ull;
   Value *SX = B.CreateAnd(X, K(Sign));
   Value *AX = B.CreateAnd(X, K(Abs)), *AY = B.CreateAnd(Y, K(Abs));
   Value *NaN = B.CreateOr(B.CreateOr(B.CreateICmpUGE(AX, K(Inf)),
@@ -1511,19 +1482,6 @@ static Value *fmodBits(IRBuilder<> &B, Value *X, Value *Y) {
                           B.CreateICmpEQ(AY, K(0)));
   Value *Small = B.CreateICmpULT(AX, AY);
   Value *Equal = B.CreateICmpEQ(AX, AY);
-  // The significand of 53 bits and its exponent (a denormal's 1 - s, s the
-  // shift normalizing it).
-  auto Split = [&](Value *V) -> std::pair<Value *, Value *> {
-    Value *E = B.CreateTrunc(B.CreateLShr(V, 52), I32);
-    Value *Denormal = B.CreateICmpEQ(E, B.getInt32(0));
-    Value *S = B.CreateSub(
-        B.CreateTrunc(B.CreateBinaryIntrinsic(Intrinsic::ctlz, V, B.getTrue()),
-                      I32),
-        B.getInt32(11));
-    Value *M = B.CreateSelect(Denormal, B.CreateShl(V, B.CreateZExt(S, I64)),
-                              B.CreateOr(B.CreateAnd(V, K(Frac)), K(One)));
-    return {M, B.CreateSelect(Denormal, B.CreateSub(B.getInt32(1), S), E)};
-  };
   BasicBlock *Entry = B.GetInsertBlock();
   BasicBlock *Loop = BasicBlock::Create(Ctx, "fmod.loop", Fn);
   BasicBlock *Tail = BasicBlock::Create(Ctx, "fmod.tail", Fn);
@@ -1533,39 +1491,11 @@ static Value *fmodBits(IRBuilder<> &B, Value *X, Value *Y) {
       NaN, K(0x7ff8000000000000ull), B.CreateSelect(Small, X, SX));
   // Split only where the operands are finite and nonzero (and a's ctlz
   // defined): a zero a is Small or NaN.
-  auto [MX, EX] = Split(AX);
-  auto [MY, EY] = Split(AY);
+  auto [MX, EX] = softf64::splitMagnitude(B, AX);
+  auto [MY, EY] = softf64::splitMagnitude(B, AY);
   Value *N0 = B.CreateSub(EX, EY);
   B.CreateCondBr(Special, Done, Loop);
-
-  B.SetInsertPoint(Loop);
-  PHINode *N = B.CreatePHI(I32, 2);
-  PHINode *M = B.CreatePHI(I64, 2);
-  N->addIncoming(N0, Entry);
-  M->addIncoming(MX, Entry);
-  Value *D = B.CreateSub(M, MY);
-  Value *R = B.CreateSelect(B.CreateICmpSGE(D, K(0)), D, M);
-  N->addIncoming(B.CreateSub(N, B.getInt32(1)), Loop);
-  M->addIncoming(B.CreateShl(R, K(1)), Loop);
-  B.CreateCondBr(B.CreateICmpEQ(N, B.getInt32(0)), Tail, Loop);
-
-  // r below 2^53 at b's exponent: normalized (r = 0 is a signed zero).
-  B.SetInsertPoint(Tail);
-  Value *Z = B.CreateTrunc(B.CreateBinaryIntrinsic(Intrinsic::ctlz, R,
-                                                   B.getFalse()),
-                           I32);
-  Value *S = B.CreateSub(Z, B.getInt32(11));
-  Value *E = B.CreateSub(EY, S);
-  Value *RN = B.CreateShl(R, B.CreateZExt(S, I64));
-  Value *Normal = B.CreateOr(B.CreateAnd(RN, K(Frac)),
-                             B.CreateShl(B.CreateZExt(E, I64), K(52)));
-  Value *Denormal = B.CreateLShr(
-      RN, B.CreateZExt(B.CreateSub(B.getInt32(1), E), I64));
-  Value *Bits = B.CreateSelect(B.CreateICmpSGT(E, B.getInt32(0)), Normal,
-                               Denormal);
-  Bits = B.CreateSelect(B.CreateICmpEQ(R, K(0)), K(0), Bits);
-  Value *LoopR = B.CreateOr(Bits, SX);
-  B.CreateBr(Done);
+  Value *LoopR = softf64::fmodLoop(Entry, Loop, Tail, Done, N0, MX, MY, EY, SX);
 
   B.SetInsertPoint(Done);
   PHINode *Result = B.CreatePHI(I64, 2);
@@ -1787,24 +1717,10 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
     StringRef P = Op.contains("constrained.fcmp")
                       ? (Parts.size() > 2 ? Parts[2] : StringRef())
                       : Op.rsplit(':').second;
-    return StringSwitch<CmpInst::Predicate>(P)
-        .Case("false", CmpInst::FCMP_FALSE)
-        .Case("oeq", CmpInst::FCMP_OEQ)
-        .Case("ogt", CmpInst::FCMP_OGT)
-        .Case("oge", CmpInst::FCMP_OGE)
-        .Case("olt", CmpInst::FCMP_OLT)
-        .Case("ole", CmpInst::FCMP_OLE)
-        .Case("one", CmpInst::FCMP_ONE)
-        .Case("ord", CmpInst::FCMP_ORD)
-        .Case("uno", CmpInst::FCMP_UNO)
-        .Case("ueq", CmpInst::FCMP_UEQ)
-        .Case("ugt", CmpInst::FCMP_UGT)
-        .Case("uge", CmpInst::FCMP_UGE)
-        .Case("ult", CmpInst::FCMP_ULT)
-        .Case("ule", CmpInst::FCMP_ULE)
-        .Case("une", CmpInst::FCMP_UNE)
-        .Case("true", CmpInst::FCMP_TRUE)
-        .Default(CmpInst::BAD_FCMP_PREDICATE);
+    for (auto Q : CmpInst::FCmpPredicates())
+      if (CmpInst::getPredicateName(Q) == P)
+        return Q;
+    return CmpInst::BAD_FCMP_PREDICATE;
   };
 
   if (DblIn || DblOut) {

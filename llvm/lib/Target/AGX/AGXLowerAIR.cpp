@@ -36,6 +36,7 @@
 #include "AGXSubtarget.h"
 #include "AGXTargetMachine.h"
 #include "Utils/AGXBaseInfo.h"
+#include "../AIR/AIRFunctionTable.h"
 #include "llvm/ADT/DenseMap.h"
 #include <functional>
 #include "llvm/ADT/PostOrderIterator.h"
@@ -62,6 +63,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/LeafTypeRemapper.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
 
@@ -108,17 +110,6 @@ static cl::opt<unsigned> NativeF64ConversionsMax(
              "larger code than the library's)"));
 
 namespace {
-// Layout must match the struct emitted by -gen-searchable-tables for the
-// AIRFunction class in AIRIntrinsicMappings.td.
-struct AIRFunction {
-  StringTable::Offset LLVMName;
-  StringTable::Offset AIRName;
-  uint8_t Signedness;
-  bool HasFast;
-  uint8_t NumArgs;
-  bool Invertible;
-};
-
 #define GET_AIRFunctions_IMPL
 #include "AGXGenAIRFunctions.inc"
 
@@ -151,10 +142,17 @@ struct AIRKernel {
 };
 
 /// AIR's address spaces become AGX's in every type.
-class AIRToAGXTypes : public ValueMapTypeRemapper {
-  DenseMap<Type *, Type *> Cache;
+class AIRToAGXTypes : public LeafTypeRemapper {
+  Type *remapLeaf(Type *T) override {
+    auto *PT = dyn_cast<PointerType>(T);
+    return PT ? PointerType::get(T->getContext(),
+                                 addrSpace(PT->getAddressSpace()))
+              : nullptr;
+  }
 
 public:
+  AIRToAGXTypes() : LeafTypeRemapper(".agx") {}
+
   static unsigned addrSpace(unsigned AS) {
     switch (AS) {
     case air::AS::Default:
@@ -166,39 +164,6 @@ public:
     default:
       return AS;
     }
-  }
-
-  Type *remapType(Type *T) override {
-    if (Type *Cached = Cache.lookup(T))
-      return Cached;
-    Type *R = T;
-    if (auto *PT = dyn_cast<PointerType>(T)) {
-      R = PointerType::get(T->getContext(), addrSpace(PT->getAddressSpace()));
-    } else if (auto *VT = dyn_cast<VectorType>(T)) {
-      R = VectorType::get(remapType(VT->getElementType()),
-                          VT->getElementCount());
-    } else if (auto *AT = dyn_cast<ArrayType>(T)) {
-      R = ArrayType::get(remapType(AT->getElementType()),
-                         AT->getNumElements());
-    } else if (auto *FT = dyn_cast<FunctionType>(T)) {
-      SmallVector<Type *, 8> Params;
-      for (Type *P : FT->params())
-        Params.push_back(remapType(P));
-      R = FunctionType::get(remapType(FT->getReturnType()), Params,
-                            FT->isVarArg());
-    } else if (auto *ST = dyn_cast<StructType>(T); ST && !ST->isOpaque()) {
-      SmallVector<Type *, 8> Elts;
-      for (Type *E : ST->elements())
-        Elts.push_back(remapType(E));
-      if (!equal(Elts, ST->elements()))
-        R = ST->isLiteral()
-                ? StructType::get(T->getContext(), Elts, ST->isPacked())
-                : StructType::create(T->getContext(), Elts,
-                                     ST->getName().str() + ".agx",
-                                     ST->isPacked());
-    }
-    Cache[T] = R;
-    return R;
   }
 };
 
@@ -1727,24 +1692,10 @@ static Value *nativeHint(IRBuilder<> &B, CallInst &CI, StringRef Key) {
                           Ctx.getOrInsertSyncScopeID(Parts[3]));
   } else if (Op.consume_front("inst:")) {
     auto [Name, Pred] = Op.split(':');
-    auto P = StringSwitch<CmpInst::Predicate>(Pred)
-                 .Case("false", CmpInst::FCMP_FALSE)
-                 .Case("oeq", CmpInst::FCMP_OEQ)
-                 .Case("ogt", CmpInst::FCMP_OGT)
-                 .Case("oge", CmpInst::FCMP_OGE)
-                 .Case("olt", CmpInst::FCMP_OLT)
-                 .Case("ole", CmpInst::FCMP_OLE)
-                 .Case("one", CmpInst::FCMP_ONE)
-                 .Case("ord", CmpInst::FCMP_ORD)
-                 .Case("uno", CmpInst::FCMP_UNO)
-                 .Case("ueq", CmpInst::FCMP_UEQ)
-                 .Case("ugt", CmpInst::FCMP_UGT)
-                 .Case("uge", CmpInst::FCMP_UGE)
-                 .Case("ult", CmpInst::FCMP_ULT)
-                 .Case("ule", CmpInst::FCMP_ULE)
-                 .Case("une", CmpInst::FCMP_UNE)
-                 .Case("true", CmpInst::FCMP_TRUE)
-                 .Default(CmpInst::BAD_FCMP_PREDICATE);
+    auto P = CmpInst::BAD_FCMP_PREDICATE;
+    for (auto Q : CmpInst::FCmpPredicates())
+      if (CmpInst::getPredicateName(Q) == Pred)
+        P = Q;
     auto BinOp = StringSwitch<std::optional<Instruction::BinaryOps>>(Name)
                      .Case("fadd", Instruction::FAdd)
                      .Case("fsub", Instruction::FSub)
