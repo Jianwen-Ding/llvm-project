@@ -8,8 +8,7 @@
 ; tests: the fma tests only its other operands, and the reciprocal square
 ; root needs no scaling. A result whose every use canonicalizes its own NaNs
 ; gets no canonical NaN of its own. Denormal and zero tests are on
-; 0xfffffe - 2|x|. The fma's zero test of m is m's own test of its factors
-; (-agx-ieee-run-product-zeros).
+; 0xfffffe - 2|x|. The fma's zero test of m is m's own test of its factors.
 
 ; CHECK-LABEL: define agx_kernel void @run(
 ; CHECK:         %m = fmul float %x, %y

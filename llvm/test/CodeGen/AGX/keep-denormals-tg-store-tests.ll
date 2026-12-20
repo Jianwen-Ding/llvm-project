@@ -1,10 +1,8 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-tg-store-tests=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-tg-flag-after-barrier=0 < %s | FileCheck %s --check-prefix=NOHOIST
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
 
 ; Threadgroup arrays written only with stores of floats and read only with
-; float loads (-agx-ieee-tg-store-tests): each store tests its value (some
+; float loads: each store tests its value (some
 ; lane nonzero below 2^-40) and sets a threadgroup flag, cleared on entry
 ; before a barrier, and a load group reading only such arrays tests the flag
 ; (one threadgroup load) instead of a key per loaded value. Without a load
@@ -34,12 +32,6 @@
 ; CHECK-LABEL: define agx_kernel void @reduce(
 ; CHECK-NOT:     agx_tiny_stored
 ; CHECK:         ret void
-; OFF-NOT:       agx_tiny_stored
-; Without -agx-ieee-tg-flag-after-barrier the group loads the flag itself.
-; NOHOIST-LABEL: define agx_kernel void @tile(
-; NOHOIST:         %b = load <4 x float>
-; NOHOIST:         [[F:%[0-9]+]] = load i32, ptr addrspace(3) @tile.agx_tiny_stored
-; NOHOIST-NEXT:    icmp ne i32 [[F]], 0
 
 @A = internal addrspace(3) global [256 x float] undef, align 16
 @B = internal addrspace(3) global [256 x float] undef, align 16

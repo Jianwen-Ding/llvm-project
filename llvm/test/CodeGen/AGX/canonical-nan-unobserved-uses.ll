@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -mattr=+canonical-nan -stop-after=agx-strict-fp < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -mattr=+canonical-nan -agx-canonical-nan-unobserved-conversions=false -stop-after=agx-strict-fp < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -mattr=+canonical-nan -verify-machineinstrs < %s -o /dev/null
 
 ; canonical-nan: a NaN result needs the canonical NaN only where a use sees
@@ -12,8 +11,6 @@
 ; CHECK:         fptosi float %m to i32
 ; CHECK-NOT:     fcmp uno
 ; CHECK:         ret void
-; OFF-LABEL: define agx_kernel void @conv(
-; OFF:           fcmp uno float %m, %m
 define agx_kernel void @conv(ptr addrspace(1) %out, float %a, float %b) {
   %m = fmul float %a, %b
   %i = fptosi float %m to i32
@@ -27,8 +24,6 @@ define agx_kernel void @conv(ptr addrspace(1) %out, float %a, float %b) {
 ; CHECK-NOT:     fcmp uno float %m
 ; CHECK:         %r = fadd float %n, %f
 ; CHECK-NEXT:    fcmp uno float %r, %r
-; OFF-LABEL: define agx_kernel void @neg(
-; OFF:           fcmp uno float %m, %m
 define agx_kernel void @neg(ptr addrspace(1) %out, float %a, float %b, float %c) {
   %m = fmul float %a, %b
   %n = fneg float %m

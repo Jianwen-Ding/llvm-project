@@ -1,9 +1,8 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-tg-store-int-data=0 < %s | FileCheck %s --check-prefix=NOINT
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
 
 ; An n-body style tile: the threadgroup array is filled with integer-typed
-; stores of float bits (<2 x i64>, -agx-ieee-tg-store-int-data) and read back
+; stores of float bits (<2 x i64>) and read back
 ; as floats whose uses are subtractions (-agx-ieee-load-group-add-uses). The
 ; load group reads only the stored array, so it tests the threadgroup flag
 ; (-agx-ieee-load-group-stored-any) instead of a key per loaded value.
@@ -19,7 +18,6 @@
 ; CHECK-NOT:     call i32 @llvm.umax.i32
 ; CHECK-NOT:     call i32 @llvm.umax.i32
 ; CHECK:         ret void
-; NOINT-NOT:     agx_tiny_stored
 
 @T = internal addrspace(3) global [256 x <4 x float>] undef, align 16
 

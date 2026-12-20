@@ -17,7 +17,6 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
-#include "llvm/Support/CommandLine.h"
 
 using namespace llvm;
 
@@ -284,12 +283,6 @@ bool AGXInstrInfo::isBasicBlockPrologue(const MachineInstr &MI,
          MI.getOpcode() == AGX::SET_NEST;
 }
 
-static cl::opt<bool> AGXCSEConstants(
-    "agx-cse-constants", cl::init(true), cl::Hidden,
-    cl::desc("A constant materialization whose uses all read it as an "
-             "operand is not as cheap as a move: MachineCSE reuses one from "
-             "any dominating block, not only its own or a predecessor"));
-
 /// MachineCSE reuses a cheap instruction only from its own block or an
 /// immediate predecessor (its heuristic against longer live ranges): the
 /// same constant then takes a mov_imm per if region or loop preheader
@@ -299,8 +292,7 @@ static cl::opt<bool> AGXCSEConstants(
 /// tied operand reads (zero accumulators, a masked load's default) would
 /// take a copy instead, and keep the heuristic.
 bool AGXInstrInfo::isAsCheapAsAMove(const MachineInstr &MI) const {
-  if (AGXCSEConstants &&
-      (MI.getOpcode() == AGX::MOV_IMM32 || MI.getOpcode() == AGX::MOV_IMM16) &&
+  if ((MI.getOpcode() == AGX::MOV_IMM32 || MI.getOpcode() == AGX::MOV_IMM16) &&
       MI.getOperand(0).getReg().isVirtual()) {
     const MachineRegisterInfo &MRI = MI.getMF()->getRegInfo();
     if (none_of(MRI.use_nodbg_operands(MI.getOperand(0).getReg()),

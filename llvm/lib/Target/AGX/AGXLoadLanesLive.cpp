@@ -27,16 +27,10 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
-#include "llvm/Support/CommandLine.h"
 
 using namespace llvm;
 
 #define DEBUG_TYPE "agx-load-lanes-live"
-
-static cl::opt<bool> AGXLoadLanesLive(
-    "agx-keep-load-lanes", cl::init(true), cl::Hidden,
-    cl::desc("Keep every lane of a load's destination allocated until the "
-             "load's first use"));
 
 namespace {
 
@@ -58,7 +52,7 @@ AGX_DEFINE_PASS(AGXLoadLanes, DEBUG_TYPE, "AGX Load Lanes Live", FunctionPass,
                 createAGXLoadLanesLivePass)
 
 bool AGXLoadLanes::runOnMachineFunction(MachineFunction &MF) {
-  if (!AGXLoadLanesLive || !MF.getSubtarget().enableSubRegLiveness())
+  if (!MF.getSubtarget().enableSubRegLiveness())
     return false;
   MachineRegisterInfo &MRI = MF.getRegInfo();
   const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();

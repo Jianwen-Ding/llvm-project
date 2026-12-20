@@ -1102,13 +1102,12 @@ static Instruction *nextMemoryInstruction(Instruction *I) {
 /// run the barrier (SimplifyCFG's common code of an AIR air.wg.barrier in
 /// both arms of an if: fence, barrier, fence in each) is no longer right
 /// before the barriers, so AGXLowerControlFlow's merge (the fence before a
-/// barrier orders for the one after it, -agx-merge-barrier-fences) and the
-/// block barriers miss it, and every path runs two fences. Where the fence is
-/// followed in its block only by instructions that touch no memory, and every
-/// successor has this block as its only predecessor and begins (past such
-/// instructions) with a threadgroup barrier and then a workgroup fence, the
-/// fence moves to the start of each successor: every path still runs it once,
-/// with no memory access crossing it.
+/// barrier orders for the one after it) and the block barriers miss it, and
+/// every path runs two fences. Where the fence is followed in its block only by
+/// instructions that touch no memory, and every successor has this block as its
+/// only predecessor and begins (past such instructions) with a threadgroup
+/// barrier and then a workgroup fence, the fence moves to the start of each
+/// successor: every path still runs it once, with no memory access crossing it.
 bool AGXCGP::sinkBarrierFences(Function &F) {
   SyncScope::ID Workgroup = F.getContext().getOrInsertSyncScopeID("workgroup");
   auto IsWorkgroupFence = [&](const Instruction *I) {

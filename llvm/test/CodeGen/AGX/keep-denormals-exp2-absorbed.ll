@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-exp2-approx=0 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-exp2-approx=0 -agx-ieee-exp2-absorbed=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
 
 ; An IEEE exp2 whose users all add a constant of magnitude >= 2^-100 (a
@@ -11,8 +10,6 @@
 ; CHECK-NEXT:    select i1 %{{[0-9]+}}, float 0.000000e+00, float
 ; CHECK-NOT:     br i1
 ; CHECK:         ret void
-; OFF-LABEL: define agx_kernel void @sigmoid_den(
-; OFF:         br i1
 
 define agx_kernel void @sigmoid_den(ptr addrspace(1) %out, float %x) #0 {
   %e = call afn float @llvm.exp2.f32(float %x), !agx.keep-denormals !0

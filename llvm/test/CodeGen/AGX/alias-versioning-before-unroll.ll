@@ -1,5 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -O3 -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -O3 -agx-alias-versioning-before-unroll=0 -S < %s | FileCheck %s --check-prefix=OFF
 
 ; In opt's pipeline the loop is versioned on its buffers' ranges before the
 ; unroller (after it, 32 copies of its accesses are too many to check), with
@@ -19,8 +18,6 @@
 ; CHECK:         %vy = load float, ptr addrspace(1) %py, align 4, !alias.scope
 ; CHECK:         store float %o, ptr addrspace(1) %py, align 4, !alias.scope
 
-; OFF-LABEL: define agx_kernel void @col_axpy(
-; OFF-NOT:   lver
 ; y[i * 1024 + c] = x[i * 1024 + c] * w[i] + y[i * 1024 + c] down a column of
 ; runtime length n, the index in 32 bits (MLIR's col_axpy_dyn).
 define agx_kernel void @col_axpy(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %y, i32 %n) {

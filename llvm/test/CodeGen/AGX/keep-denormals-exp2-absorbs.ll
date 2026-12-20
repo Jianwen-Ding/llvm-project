@@ -1,6 +1,5 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-before=agx-strict-fp < %s | FileCheck %s --check-prefix=IN
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-exp2-absorbs=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
 
 ; exp2((a - b) * c) with |c| <= 2 (a softmax's exp(x - max)): flushing the
@@ -13,8 +12,6 @@
 ; CHECK:         %d = fsub float %x, %m, !agx.keep-denormals !0, !air.flush.harmless
 ; CHECK-NEXT:    %t = fmul float %d, f0x3FB8AA3B, !agx.keep-denormals !0, !air.flush.harmless
 ; CHECK-NEXT:    call afn float @llvm.exp2.f32(float %t)
-; OFF-LABEL: define agx_kernel void @softmax_exp(
-; OFF-NOT:     air.flush.harmless
 
 define agx_kernel void @softmax_exp(ptr addrspace(1) %out, float %x, float %m) #0 {
   %d = fsub float %x, %m, !agx.keep-denormals !0

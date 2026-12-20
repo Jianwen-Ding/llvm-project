@@ -1,4 +1,4 @@
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-gran-unconditional=0 < %s | FileCheck %s
+; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -verify-machineinstrs < %s -o /dev/null
 
 ; Keep-denormals additions (-agx-ieee-add-exact-tests): x - x keeps the
@@ -36,8 +36,8 @@ define agx_kernel void @self_sub(ptr addrspace(1) %out, float %x) #0 {
   ret void
 }
 
-define agx_kernel void @double_int(ptr addrspace(1) %out, i32 %i) #0 {
-  %x = sitofp i32 %i to float
+define agx_kernel void @double_int(ptr addrspace(1) %out, float %a) #0 {
+  %x = call float @llvm.floor.f32(float %a)
   %r = fadd float %x, %x, !agx.keep-denormals !0
   store float %r, ptr addrspace(1) %out
   ret void
@@ -49,9 +49,9 @@ define agx_kernel void @double_arg(ptr addrspace(1) %out, float %x) #0 {
   ret void
 }
 
-define agx_kernel void @sum_normal(ptr addrspace(1) %out, i32 %i, i32 %j) #0 {
-  %x = sitofp i32 %i to float
-  %y = sitofp i32 %j to float
+define agx_kernel void @sum_normal(ptr addrspace(1) %out, float %a, float %b) #0 {
+  %x = call float @llvm.floor.f32(float %a)
+  %y = call float @llvm.floor.f32(float %b)
   %r = fsub float %x, %y, !agx.keep-denormals !0
   store float %r, ptr addrspace(1) %out
   ret void

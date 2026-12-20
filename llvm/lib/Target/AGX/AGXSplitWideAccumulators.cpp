@@ -31,18 +31,12 @@
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
-#include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Utils/Local.h"
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
 
 #define DEBUG_TYPE "agx-split-wide-accumulators"
-
-static cl::opt<bool> EnableSplitWideAccumulators(
-    "agx-split-wide-sums", cl::init(true), cl::Hidden,
-    cl::desc("A loop's 64-bit sum of zero-extended 32-bit values in two "
-             "32-bit words with the carries"));
 
 namespace {
 
@@ -75,7 +69,7 @@ FunctionPass *llvm::createAGXSplitWideAccumulatorsPass() {
 }
 
 bool AGXSplitWideAccumulators::runOnFunction(Function &F) {
-  if (!EnableSplitWideAccumulators || skipFunction(F))
+  if (skipFunction(F))
     return false;
   auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
   bool Changed = false;

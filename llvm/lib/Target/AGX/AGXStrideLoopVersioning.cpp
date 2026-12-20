@@ -33,7 +33,8 @@
 //
 //   loop:
 //     body(i)
-//     i1 = i + s; v1 = i1 < n; body(v1 ? i1 : i), its phis' values v1 ? new : old
+//     i1 = i + s; v1 = i1 < n; body(v1 ? i1 : i), its phis' values v1 ? new :
+//     old
 //     ...
 //     i += k s; continue while i < n
 //
@@ -44,7 +45,7 @@
 // thread may take either copy).
 //
 // A stride loop with SIMD-group operations (shuffles, ballots: convergent) is
-// instead unrolled by 2 behind a ballot (-agx-stride-loop-vote-unroll):
+// instead unrolled by 2 behind a ballot:
 //
 //   for (i = start; ; i += 2 s) {     // while no active lane's i + 2 s >= n
 //     if (ballot(!(i + 2 s < n && ok)) != 0) break;
@@ -59,8 +60,8 @@
 // In a loop of several blocks (strict mode's exact helpers: branches) that
 // writes no memory, the work of a later copy that its first and last blocks
 // can do from values already computed moves to the end of the first copy's
-// first block (-agx-stride-loop-vote-unroll-hoist): without it the copies
-// ran one after the other and were slower than the loop.
+// first block: without it the copies ran one after the other and were
+// slower than the loop.
 //
 //===----------------------------------------------------------------------===//
 
@@ -373,30 +374,19 @@ static void maskedUnroll(Loop *L, const StrideExit &E, Value *Step,
   }
 }
 
-static cl::opt<bool> StrideLoopVoteUnrollHoist(
-    "agx-stride-loop-vote-unroll-hoist", cl::init(true), cl::Hidden,
-    cl::desc("In a loop of several blocks that writes no memory, the start "
-             "of each later copy's first block (pure work, loads, SIMD-group "
-             "operations with no memory effects, from values already there) "
-             "moved to the end of the first copy's first block"));
-
-static cl::opt<bool> StrideLoopVoteUnroll(
-    "agx-stride-loop-vote-unroll", cl::init(true), cl::Hidden,
-    cl::desc("Stride loops with SIMD-group operations unrolled by 2 while a "
-             "ballot finds every active lane at least three iterations from "
-             "its end (the copies run with the lanes of the iterations)"));
-
 static cl::opt<unsigned> StrideLoopVoteUnrollCount(
     "agx-stride-loop-vote-unroll-count", cl::init(2), cl::Hidden,
-    cl::desc("Copies of the body agx-stride-loop-vote-unroll runs together"));
+    cl::desc("Copies of the body the ballot-guarded unrolling runs "
+             "together"));
 
 static cl::opt<unsigned> StrideLoopVoteUnrollMaxBlocks(
     "agx-stride-loop-vote-unroll-max-blocks", cl::init(64), cl::Hidden,
-    cl::desc("Most blocks of a loop agx-stride-loop-vote-unroll copies"));
+    cl::desc("Most blocks of a loop the ballot-guarded unrolling copies"));
 
 static cl::opt<unsigned> StrideLoopVoteUnrollMaxSize(
     "agx-stride-loop-vote-unroll-max-size", cl::init(400), cl::Hidden,
-    cl::desc("Largest loop (instructions) agx-stride-loop-vote-unroll copies"));
+    cl::desc("Largest loop (instructions) the ballot-guarded unrolling "
+             "copies"));
 
 /// Whether L is a stride loop the ballot-guarded unrolling takes: innermost,
 /// in simplify form with its latch the only exit, a convergent call in it, a
@@ -424,7 +414,7 @@ static std::optional<StrideExit> voteUnrollable(Loop *L, DominatorTree &DT) {
   // needs a loop that writes no memory; copies one after the other were
   // slower)
   if (!Convergent || Size > StrideLoopVoteUnrollMaxSize ||
-      (L->getNumBlocks() > 1 && (Writes || !StrideLoopVoteUnrollHoist)))
+      (L->getNumBlocks() > 1 && Writes))
     return std::nullopt;
   std::optional<StrideExit> E = matchStrideExit(L);
   if (!E || isa<Constant>(E->S) || !availableIn(*E, L->getLoopPreheader(), DT))
@@ -530,13 +520,12 @@ static void voteUnroll(Loop *L, const StrideExit &E) {
   // moved there. Every lane of the unrolled loop runs both blocks, so a
   // SIMD-group operation meets the same lanes and a load runs as before; no
   // block of the loop writes memory, so no load passes a store.)
-  if (StrideLoopVoteUnrollHoist && Blocks.size() > 1)
+  if (Blocks.size() > 1)
     for (Instruction *CI : CopyIncs)
       // (i + s of the previous copy's index: an add of an index and the
       // invariant stride; in order, each index before the next)
       CI->moveBefore(FirstHeader->getTerminator()->getIterator());
-  if (StrideLoopVoteUnrollHoist && Blocks.size() > 1 &&
-      none_of(Blocks, [](BasicBlock *BB) {
+  if (Blocks.size() > 1 && none_of(Blocks, [](BasicBlock *BB) {
         return any_of(*BB, writesOrOrders);
       })) {
     Instruction *At = FirstHeader->getTerminator();
@@ -594,13 +583,6 @@ static void voteUnroll(Loop *L, const StrideExit &E) {
   Id->replaceOperandWith(0, Id);
   PrevLatch->getTerminator()->setMetadata(LLVMContext::MD_loop, Id);
 }
-
-static cl::opt<bool> StrideLoopTripCounter(
-    "agx-stride-loop-trip-counter", cl::init(true), cl::Hidden,
-    cl::desc("Exit the counted copy on a unit-step counter against its trip "
-             "count where scalar evolution cannot count the index (a loop "
-             "with a volatile atomic: no proof that the index's nsw step is "
-             "reached), so that the unroller can unroll it"));
 
 /// The counted copy L (entered where the index cannot wrap: i + s <= MAX for
 /// every index value) exits on c + 1 < T, c counting its iterations from 0
@@ -730,7 +712,7 @@ static bool versionStrideLoops(Function &F, LoopInfo &LI, DominatorTree &DT,
         addStringMetadataToLoop(L, "llvm.loop.unroll.disable");
       }
     }
-    if (!Masked && StrideLoopTripCounter) {
+    if (!Masked) {
       SE.forgetLoop(L);
       if (isa<SCEVCouldNotCompute>(SE.getBackedgeTakenCount(L)))
         addTripCounter(L, *E, Step);
@@ -741,28 +723,26 @@ static bool versionStrideLoops(Function &F, LoopInfo &LI, DominatorTree &DT,
   }
   // the stride loops with SIMD-group operations (each changes the CFG: the
   // dominator tree and loops computed again after it)
-  if (StrideLoopVoteUnroll) {
-    SmallVector<BasicBlock *, 4> Headers;
-    for (Loop *L : LI.getLoopsInPreorder())
-      if (L->isInnermost())
-        Headers.push_back(L->getHeader());
-    for (BasicBlock *HB : Headers) {
-      Loop *L = LI.getLoopFor(HB);
-      if (!L || L->getHeader() != HB)
-        continue;
-      if (!L->isLoopSimplifyForm())
-        Changed |= simplifyLoop(L, &DT, &LI, &SE, &AC, nullptr, false);
-      std::optional<StrideExit> E = voteUnrollable(L, DT);
-      if (!E)
-        continue;
-      voteUnroll(L, *E);
-      LLVM_DEBUG(dbgs() << "agx-stride-loop-versioning: " << F.getName() << " "
-                        << HB->getName() << " unrolled behind a ballot\n");
-      Changed = Restructured = true;
-      DT.recalculate(F);
-      LI.releaseMemory();
-      LI.analyze(DT);
-    }
+  SmallVector<BasicBlock *, 4> Headers;
+  for (Loop *L : LI.getLoopsInPreorder())
+    if (L->isInnermost())
+      Headers.push_back(L->getHeader());
+  for (BasicBlock *HB : Headers) {
+    Loop *L = LI.getLoopFor(HB);
+    if (!L || L->getHeader() != HB)
+      continue;
+    if (!L->isLoopSimplifyForm())
+      Changed |= simplifyLoop(L, &DT, &LI, &SE, &AC, nullptr, false);
+    std::optional<StrideExit> E = voteUnrollable(L, DT);
+    if (!E)
+      continue;
+    voteUnroll(L, *E);
+    LLVM_DEBUG(dbgs() << "agx-stride-loop-versioning: " << F.getName() << " "
+                      << HB->getName() << " unrolled behind a ballot\n");
+    Changed = Restructured = true;
+    DT.recalculate(F);
+    LI.releaseMemory();
+    LI.analyze(DT);
   }
   if (Changed)
     SE.forgetAllLoops();

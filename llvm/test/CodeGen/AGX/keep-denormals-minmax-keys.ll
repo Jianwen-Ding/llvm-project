@@ -1,9 +1,8 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-group-minmax=0 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-minmax-keys=0 -agx-ieee-group-minmax=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -agx-ieee-group-minmax=0 < %s | FileCheck %s --check-prefix=ASM
 
 ; A keep-denormals maxnum / minnum: the hardware's comparison flushes
-; denormals. With -agx-ieee-minmax-keys (the default) each operand's bits
+; denormals. Each operand's bits
 ; become an order key (the bits, or 0x7fffffff minus them for a negative
 ; number), whose signed order is the order of the non-NaN values with
 ; denormals and -0 < +0: one comparison picks the result. Then the NaN
@@ -24,9 +23,6 @@
 ; CHECK:         %m = bitcast
 ; CHECK:         icmp slt i32 {{%[0-9]+}}, {{%[0-9]+}}
 ; CHECK:         %n = bitcast
-; OFF-LABEL: define agx_kernel void @mx(
-; OFF-NOT:     sub i32 2147483647
-; OFF:         %m = bitcast
 
 ; ASM-LABEL: mx:
 ; ASM-COUNT-2: icmpsel slt

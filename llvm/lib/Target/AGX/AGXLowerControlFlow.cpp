@@ -66,29 +66,11 @@ public:
 AGX_DEFINE_PASS(AGXLowerControlFlow, DEBUG_TYPE, "AGX Lower Control Flow",
                 FunctionPass, createAGXLowerControlFlowPass)
 
-static cl::opt<bool> MergeBarrierFences(
-    "agx-merge-barrier-fences",
-    cl::desc("Remove a threadgroup-scope fence right after a threadgroup "
-             "barrier that one right before it already orders"),
-    cl::init(true), cl::Hidden);
-
 static cl::opt<bool> RegisterOnlyBetweenFences(
     "agx-merge-barrier-fences-across-alu",
     cl::desc("Also remove the fence after a threadgroup barrier when "
              "register-only instructions separate it, the barrier and the "
              "fence before, and a fence right after the same fence"),
-    cl::init(true), cl::Hidden);
-
-static cl::opt<bool> AGXSkipLoads(
-    "agx-unskipped-loads",
-    cl::desc("Let an if or else body run with an empty execution mask also "
-             "when it has plain loads"),
-    cl::init(true), cl::Hidden);
-
-static cl::opt<bool> AGXSkipDeviceStores(
-    "agx-unskipped-device-stores",
-    cl::desc("Let an if or else body run with an empty execution mask also "
-             "when it has plain device stores"),
     cl::init(true), cl::Hidden);
 
 static cl::opt<unsigned> MaxUnskippedInstrs(
@@ -213,11 +195,10 @@ static bool isShortALURun(MachineBasicBlock &MBB, MachineBasicBlock *Target) {
       // A plain load (not an atomic or volatile access) touches nothing
       // with an empty mask either (L15-E432), nor does a plain device store
       // (L15-E433; B31 measured it, unlike a threadgroup store's).
-      bool Load = AGXSkipLoads && MI.mayLoad() && !MI.mayStore() &&
-                  !MI.hasOrderedMemoryRef();
+      bool Load = MI.mayLoad() && !MI.mayStore() && !MI.hasOrderedMemoryRef();
       bool Store =
-          AGXSkipDeviceStores && MI.mayStore() && !MI.mayLoad() &&
-          !MI.hasOrderedMemoryRef() && !MI.memoperands_empty() &&
+          MI.mayStore() && !MI.mayLoad() && !MI.hasOrderedMemoryRef() &&
+          !MI.memoperands_empty() &&
           llvm::all_of(MI.memoperands(), [](const MachineMemOperand *M) {
             return M->getAddrSpace() == AGX::DEVICE_ADDRESS;
           });
@@ -603,12 +584,6 @@ static void removeRedundantIndexResets(MachineFunction &MF) {
   }
 }
 
-static cl::opt<bool> ShareLoopLevels(
-    "agx-share-loop-levels", cl::init(true), cl::Hidden,
-    cl::desc("A loop whose exit pop is followed at once by another pop runs "
-             "at the level of the construct around it, without its own push "
-             "and pop"));
-
 /// The loop entry push (if_fcmp r0l, eq, 0.0, 0.0, 1) and the exit pop of a
 /// loop whose exit pop is followed at once by another pop (of the construct
 /// the loop ends) are left out. With the push, a thread at level v > 0 on
@@ -651,7 +626,7 @@ static void eraseOne(MachineBasicBlock &MBB, unsigned Opc) {
 }
 
 static bool shareLoopLevels(MachineFunction &MF) {
-  if (!ShareLoopLevels || MF.getFrameInfo().hasCalls())
+  if (MF.getFrameInfo().hasCalls())
     return false;
   bool Changed = false;
   for (MachineBasicBlock &L : MF) {
@@ -695,12 +670,6 @@ static bool shareLoopLevels(MachineFunction &MF) {
   return Changed;
 }
 
-static cl::opt<bool> ShareIfLevels(
-    "agx-share-if-levels", cl::init(true), cl::Hidden,
-    cl::desc("An if without an else whose pop is followed at once by another "
-             "pop deactivates its threads by a while at the level of the "
-             "construct around it, without its own pop"));
-
 /// The ifs without an else whose pop is followed at once by another pop (of
 /// the construct the if ends): their compare is a while (n = 1), which
 /// deactivates the active threads where it fails (level 1) and leaves the
@@ -714,7 +683,7 @@ static cl::opt<bool> ShareIfLevels(
 /// ending together shares one level.
 static void shareIfLevels(MachineFunction &MF,
                           SmallPtrSetImpl<MachineInstr *> &Shared) {
-  if (!ShareIfLevels || MF.getFrameInfo().hasCalls())
+  if (MF.getFrameInfo().hasCalls())
     return;
   for (MachineBasicBlock &MBB : llvm::reverse(MF)) {
     MachineInstr *If = nullptr;
@@ -857,8 +826,7 @@ bool AGXLowerControlFlow::runOnMachineFunction(MachineFunction &MF) {
   if (HasShuffleIndex)
     removeRedundantIndexResets(MF);
   removeRepeatedBarriers(MF);
-  if (MergeBarrierFences)
-    removeFencesAfterBarriers(MF);
+  removeFencesAfterBarriers(MF);
   removeTrailingFences(MF);
 
   MachineBasicBlock &Entry = MF.front();

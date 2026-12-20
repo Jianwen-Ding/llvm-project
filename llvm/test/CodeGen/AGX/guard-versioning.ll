@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-guard-versioning-min=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A loop whose loads are each guarded by a loop-invariant test (a stencil's
 ; taps inside the image) gets a copy without the tests, run by SIMD-groups
@@ -25,9 +24,6 @@
 ; CHECK-NOT: if_
 ; CHECK-NOT: device_load
 ; CHECK: jmp_exec_any
-; OFF-LABEL: taps:
-; OFF-NOT: icmp_ballot
-; OFF: stop
 define agx_kernel void @taps(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %n, i1 %g0, i1 %g1, i1 %g2, i1 %g3) {
 entry:
   br label %h

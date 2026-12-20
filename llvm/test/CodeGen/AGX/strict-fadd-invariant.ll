@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -mattr=+ieee-fp32,+canonical-nan -stop-after=agx-strict-fp < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -mattr=+ieee-fp32,+canonical-nan -stop-after=agx-strict-fp -agx-ieee-invariant-add-limit=false < %s | FileCheck %s --check-prefix=OFF
 
 ; Strict f32 addition in a loop with a loop-invariant operand y: the test
 ; "|x| < 2^-101 and |y| < 2^-101" becomes |x| < limit with the limit
@@ -18,10 +17,6 @@
 ; CHECK-NEXT: br i1
 ; CHECK: ret void
 
-; OFF-LABEL: @inv(
-; OFF: loop:
-; OFF: bitcast float %y to i32
-; OFF: icmp ugt i32 {{.*}}, -536870911
 define void @inv(ptr addrspace(1) %p, float %y, i32 %n) {
 entry:
   br label %loop

@@ -1,5 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes=agx-alias-version -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes=agx-alias-version -agx-alias-versioning-straight-line=0 -S < %s | FileCheck %s --check-prefix=OFF
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes=agx-alias-version -agx-alias-versioning-diff-checks=0 -S < %s | FileCheck %s --check-prefix=BOUNDS
 
 ; A straight-line run of stores and loads (L15-E528): an unrolled pass over a
@@ -31,9 +30,6 @@
 ; BOUNDS-COUNT-2: icmp ule i64
 ; BOUNDS-NEXT: or i1
 ; BOUNDS-NEXT: br i1
-; OFF-LABEL: define agx_kernel void @normalize(
-; OFF-NOT: noalias
-; OFF: ret void
 
 ; A run whose copy would not be smaller (nothing it loads was loaded before)
 ; is left as one block.

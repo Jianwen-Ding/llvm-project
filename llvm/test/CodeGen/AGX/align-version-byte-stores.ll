@@ -1,7 +1,5 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s --check-prefix=THREE
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-align-version-byte-stores=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-align-version-skip-alias-fallback=0 < %s | FileCheck %s --check-prefix=FOUR
 
 ; A row loop that loads words and stores bytes (int8 quantization, a mask):
 ; alias versioning's copy (L15-E546) is versioned again for a 4-byte aligned
@@ -15,15 +13,6 @@
 ; THREE-COUNT-3: Loop Header
 ; THREE-NOT: Loop Header
 ; THREE-LABEL: mask:
-; OFF-LABEL: quant:
-; OFF-NOT: i8, xyzw
-; OFF-LABEL: mask:
-; OFF-NOT: i8, xyzw
-; OFF: stop
-; FOUR-LABEL: quant:
-; FOUR-COUNT-4: Loop Header
-; FOUR-NOT: Loop Header
-; FOUR-LABEL: mask:
 
 ; A mask's truth values are written into the halves the store takes by the
 ; compare-selects themselves, not into 32-bit registers whose low halves

@@ -1,7 +1,5 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-alias-version < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-alias-version -agx-alias-versioning-diff-checks=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-alias-version -agx-alias-versioning-diff-thread=0 < %s | FileCheck %s --check-prefix=NOTHREAD
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-alias-version -agx-alias-versioning-diff-runtime=0 < %s | FileCheck %s --check-prefix=NORT
 
 ; A versioned loop's ranges [a, a + m) and [b, b + n) overlap where
 ; -n < b - a < m: one compare of b - a + n - 1 with m + n - 1 (L15-E636)
@@ -36,10 +34,6 @@
 ; CHECK: %[[WD:.*]] = sub i64 %{{.*}}, %[[SH]]
 ; CHECK: icmp ult i64 %[[WD]], 255
 ; CHECK: br i1 %agx.alias.conflict,
-; NOTHREAD-LABEL: define agx_kernel void @rows_weights(
-; NOTHREAD: %bound0 = icmp ult ptr addrspace(1)
-; NOTHREAD-NOT: agx.alias.diff
-; NOTHREAD: %conflict.rdx = or i1
 
 ; A row of a runtime length n2: m = n = 8 k + 8 bytes, m + n - 1 computed.
 ; CHECK-LABEL: define agx_kernel void @rows_dyn(
@@ -48,10 +42,6 @@
 ; CHECK: %[[W:.*]] = add nuw nsw i64 %{{.*}}, 15
 ; CHECK: %agx.alias.diff = icmp ult i64 %[[D]], %[[W]]
 ; CHECK-NEXT: br i1 %agx.alias.diff, label %loop.ph.lver.orig, label %loop.ph
-; NORT-LABEL: define agx_kernel void @rows_dyn(
-; NORT: %bound0 = icmp ult ptr addrspace(1)
-; NORT-NOT: agx.alias.diff
-; NORT: br i1 %found.conflict,
 
 declare i32 @llvm.agx.thread.position.in.grid.x()
 declare float @llvm.exp.f32(float)

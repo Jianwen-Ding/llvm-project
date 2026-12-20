@@ -1,9 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-alignment-versioning=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-align-version-byte-loads=0 < %s | FileCheck %s --check-prefix=NOBL
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-alignment-versioning-elements=0 < %s | FileCheck %s --check-prefix=ONE
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-align-version-mask-bytes=0 < %s | FileCheck %s --check-prefix=NOMASK
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-align-version-converted-bytes=0 < %s | FileCheck %s --check-prefix=NOCONV
 
 ; A loop over a half row known aligned to 2 bytes only: a copy for a 4-byte
 ; aligned base (a test of the kernel argument, uniform) whose loads at
@@ -17,10 +12,6 @@
 ; CHECK: Loop Header
 ; CHECK: device_load {{[0-9]}}, i32, xy,
 ; CHECK: stop
-; OFF-LABEL: rowsum:
-; OFF-NOT: and {{r[0-9]+}}, u0, 3
-; OFF-NOT: i32, xy
-; OFF: stop
 define agx_kernel void @rowsum(ptr addrspace(1) %p, ptr addrspace(1) %o) {
 entry:
   br label %l
@@ -101,9 +92,6 @@ exit:
 ; CHECK-LABEL: mask_select:
 ; CHECK: and {{r[0-9]+}}, {{[ru][0-9]+}}, 3
 ; CHECK: device_load {{[0-9]}}, i8, xyzw,
-; NOMASK-LABEL: mask_select:
-; NOMASK-NOT: i8, xyzw
-; NOMASK: stop
 define agx_kernel void @mask_select(ptr addrspace(1) %c, ptr addrspace(1) noalias %a, ptr addrspace(1) noalias %b, ptr addrspace(1) noalias %y) {
 entry:
   br label %l
@@ -312,9 +300,6 @@ x:
 ; row's dequantization), are versioned too (L15-E607).
 ; CHECK-LABEL: dequant:
 ; CHECK: device_load {{[0-9]}}, i8, xyzw,
-; NOCONV-LABEL: dequant:
-; NOCONV-NOT: i8, xyzw
-; NOCONV: stop
 define agx_kernel void @dequant(ptr addrspace(1) noalias %c, ptr addrspace(1) noalias %y) {
 entry:
   br label %l
@@ -444,10 +429,6 @@ x:
 ; CHECK-LABEL: bytes_dot:
 ; CHECK: and {{r[0-9]+}}, {{[ru][0-9]+}}, 3
 ; CHECK: device_load {{[0-9]}}, i8, xyzw,
-; NOBL-LABEL: bytes_dot:
-; NOBL-NOT: and {{r[0-9]+}}, {{[ru][0-9]+}}, 3
-; NOBL-NOT: i8, xyzw
-; NOBL: stop
 define agx_kernel void @bytes_dot(ptr addrspace(1) %p, ptr addrspace(1) %q, ptr addrspace(1) %o) {
 entry:
   br label %l
@@ -590,10 +571,6 @@ exit:
 ; CHECK-LABEL: vec4_sumsq:
 ; CHECK: and {{r[0-9]+}}, u0, 3
 ; CHECK: device_load 0, i32, xy,
-; ONE-LABEL: vec4_sumsq:
-; ONE-NOT: and {{r[0-9]+}}, u0, 3
-; ONE-NOT: i32, xy
-; ONE: stop
 define agx_kernel void @vec4_sumsq(ptr addrspace(1) %x, ptr addrspace(1) %y) {
 entry:
   %lane = call i32 @llvm.agx.thread.index.in.simdgroup()
@@ -634,9 +611,6 @@ declare <4 x float> @llvm.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)
 ; CHECK: stop
 ; Each pair of lanes (a 32-bit register's halves) is biased by one xor with
 ; 0x00800080 (8388736) (L15-E488).
-; OFF-LABEL: dot_i8:
-; OFF-NOT: i8, xyzw
-; OFF: stop
 define agx_kernel void @dot_i8(ptr addrspace(1) %a, ptr addrspace(1) %x, ptr addrspace(1) %y) {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.grid.x()

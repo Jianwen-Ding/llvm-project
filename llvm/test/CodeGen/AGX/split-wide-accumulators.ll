@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs %s -o - | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs -agx-split-wide-sums=0 %s -o - | FileCheck %s --check-prefix=OFF
 
 ; A 64-bit sum of zero-extended 32-bit values is kept in two 32-bit words, a
 ; carry compare per value instead of a 64-bit add (L15-E678).
@@ -10,11 +9,6 @@
 ; CHECK: icmpsel ult
 ; CHECK: jmp_exec_any .LBB0_1
 ; CHECK: device_store 0, i32, xy
-; OFF-LABEL: sum_u32:
-; OFF: .LBB0_1:
-; OFF: iadd r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}
-; OFF-NOT: icmpsel ult
-; OFF: jmp_exec_any .LBB0_1
 define agx_kernel void @sum_u32(ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %n) {
 entry:
   br label %loop

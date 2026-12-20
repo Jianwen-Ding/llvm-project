@@ -83,37 +83,16 @@ static cl::opt<unsigned> AliasVersioningMathPerWord(
              "loaded above which a loop's latency is hidden behind its work "
              "and it is not versioned"));
 
-static cl::opt<bool> AliasVersioningWordBytes(
-    "agx-alias-versioning-word-bytes", cl::init(true), cl::Hidden,
-    cl::desc("Count the words a loop loads from its loads' bytes together"));
-
-static cl::opt<bool> AliasVersioningLoopRanges(
-    "agx-alias-versioning-loop-ranges", cl::init(true), cl::Hidden,
-    cl::desc("Analyze loops with the thread positions' bounds"));
-
-static cl::opt<bool> AliasVersioningLoopRangesRuntime(
-    "agx-alias-versioning-loop-ranges-runtime", cl::init(true), cl::Hidden,
-    cl::desc("-agx-alias-versioning-loop-ranges also for runtime trip counts "
-             "whose accesses step at most -agx-alias-versioning-small-step "
-             "bytes"));
-
 static cl::opt<unsigned> AliasVersioningSmallStep(
     "agx-alias-versioning-small-step", cl::init(64), cl::Hidden,
-    cl::desc("-agx-alias-versioning-loop-ranges-runtime's most bytes an "
-             "access steps an iteration (a row's, not a grid-stride loop's; "
-             "64 for E599's 8 times unrolled rows of floats into bytes)"));
+    cl::desc("Most bytes an access of a loop of a runtime trip count steps "
+             "an iteration for the loop to be analyzed with the thread "
+             "positions' bounds (a row's, not a grid-stride loop's; 64 for "
+             "E599's 8 times unrolled rows of floats into bytes)"));
 
-static cl::opt<unsigned> AliasVersioningBlocks(
-    "agx-alias-versioning-blocks", cl::init(20), cl::Hidden,
-    cl::desc("Blocks an innermost loop may have to be versioned, its copy's "
-             "loads of blocks every iteration runs moved to the header "
-             "(0: one block only)"));
-
-static cl::opt<bool> AliasVersioningStraightLine(
-    "agx-alias-versioning-straight-line", cl::init(true), cl::Hidden,
-    cl::desc("Also version a straight-line run of device loads and stores "
-             "outside loops (an unrolled loop's) on its ranges not "
-             "overlapping"));
+/// Blocks an innermost loop may have to be versioned, its copy's loads of
+/// blocks every iteration runs moved to the header.
+static constexpr unsigned AliasVersioningBlocks = 20;
 
 static cl::opt<unsigned> AliasVersioningSegmentMinStores(
     "agx-alias-versioning-segment-min-stores", cl::init(4), cl::Hidden,
@@ -121,19 +100,8 @@ static cl::opt<unsigned> AliasVersioningSegmentMinStores(
 
 static cl::opt<bool> AliasVersioningDiffChecks(
     "agx-alias-versioning-diff-checks", cl::init(true), cl::Hidden,
-    cl::desc("Check two ranges whose starts differ by the kernel's "
-             "arguments alone on that difference, one compare (the thread's "
-             "own offset common to both)"));
-
-static cl::opt<bool> AliasVersioningDiffRuntime(
-    "agx-alias-versioning-diff-runtime", cl::init(true), cl::Hidden,
-    cl::desc("-agx-alias-versioning-diff-checks also for ranges of runtime "
-             "lengths"));
-
-static cl::opt<bool> AliasVersioningDiffThread(
-    "agx-alias-versioning-diff-thread", cl::init(true), cl::Hidden,
-    cl::desc("-agx-alias-versioning-diff-checks also where the starts differ "
-             "by the thread's own offsets"));
+    cl::desc("Check two ranges whose starts differ by an amount the loop "
+             "does not change on that difference, one compare"));
 
 namespace {
 
@@ -175,15 +143,6 @@ FunctionPass *llvm::createAGXAliasVersioningPass() {
   return new AGXAliasVersioning();
 }
 
-static cl::opt<bool> AGXAliasNarrowStores(
-    "agx-alias-versioning-narrow-stores", cl::init(true), cl::Hidden,
-    cl::desc("Version loops whose stores, not loads, are of 1- or 2-byte "
-             "elements"));
-
-static cl::opt<bool> AGXAliasNarrowLoads(
-    "agx-alias-versioning-narrow-loads", cl::init(true), cl::Hidden,
-    cl::desc("Version loops whose loads are of 1- or 2-byte elements"));
-
 /// A single-block innermost loop with a device store and a device load, and
 /// no other memory operation (calls, threadgroup memory, atomics) nor a
 /// convergent one, which a divergent check must not duplicate. Accesses of
@@ -192,13 +151,8 @@ static cl::opt<bool> AGXAliasNarrowLoads(
 /// quantization) are not (L15-E546), nor, since alignment versioning leaves
 /// the copy for overlapping ranges (L15-E547), narrow loads (a byte mask's
 /// select, f16 widened: L15-E550).
-static bool isCandidate(const Loop *L, const DataLayout &DL) {
-  auto Narrow = [&](Type *Ty) {
-    return DL.getTypeStoreSize(Ty->getScalarType()) < 4;
-  };
-  if (!L->isInnermost() ||
-      (L->getNumBlocks() != 1 &&
-       (!AliasVersioningBlocks || L->getNumBlocks() > AliasVersioningBlocks)))
+static bool isCandidate(const Loop *L) {
+  if (!L->isInnermost() || L->getNumBlocks() > AliasVersioningBlocks)
     return false;
   bool Store = false, Load = false;
   for (const BasicBlock *BB : L->blocks())
@@ -210,15 +164,12 @@ static bool isCandidate(const Loop *L, const DataLayout &DL) {
     }
     if (auto *LI = dyn_cast<LoadInst>(&I)) {
       if (!LI->isSimple() ||
-          LI->getPointerAddressSpace() != AGX::DEVICE_ADDRESS ||
-          (Narrow(LI->getType()) && !AGXAliasNarrowLoads))
+          LI->getPointerAddressSpace() != AGX::DEVICE_ADDRESS)
         return false;
       Load = true;
     } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
       if (!SI->isSimple() ||
-          SI->getPointerAddressSpace() != AGX::DEVICE_ADDRESS ||
-          (Narrow(SI->getValueOperand()->getType()) &&
-           !AGXAliasNarrowStores))
+          SI->getPointerAddressSpace() != AGX::DEVICE_ADDRESS)
         return false;
       Store = true;
     } else if (I.mayReadOrWriteMemory()) {
@@ -250,18 +201,14 @@ static bool endsRun(const Instruction &I) {
 /// log and pow, too: L15-E580).
 template <typename Range>
 static std::pair<unsigned, unsigned> work(Range &&Insts, const DataLayout &DL) {
-  unsigned Words = 0, Math = 0;
+  unsigned Math = 0;
   uint64_t Bytes = 0;
   for (const Instruction &I : Insts) {
     if (auto *LI = dyn_cast<LoadInst>(&I)) {
       // (narrow elements together: 2-byte loads, two to a word, the load /
       // store vectorizer merges; each counted a word, i16_rows' loop of 32
       // words seemed 64, L15-E554)
-      uint64_t B = DL.getTypeStoreSize(LI->getType());
-      if (AliasVersioningWordBytes)
-        Bytes += B;
-      else
-        Words += divideCeil(B, 4);
+      Bytes += DL.getTypeStoreSize(LI->getType());
       continue;
     }
     if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
@@ -304,7 +251,7 @@ static std::pair<unsigned, unsigned> work(Range &&Insts, const DataLayout &DL) {
     unsigned Op = I.getOpcode();
     Math += Lanes * (Op == Instruction::FDiv || Op == Instruction::FRem ? 8 : 1);
   }
-  return {Words + unsigned(divideCeil(Bytes, 4)), Math};
+  return {unsigned(divideCeil(Bytes, 4)), Math};
 }
 
 static std::pair<unsigned, unsigned> iterationWork(const Loop *L,
@@ -487,9 +434,9 @@ static std::optional<Address> decompose(Value *Ptr, const DataLayout &DL,
 /// every thread where the two starts share the thread's own offset (a row's
 /// r * 4 * 32 in a and b alike: axpy_c32's checks were four 64-bit compares
 /// of four ends, L15-E636). Every pair or none, of constant or runtime
-/// lengths (m = n = 0 always a conflict: the loop as it was); with
-/// -agx-alias-versioning-diff-thread also where b - a keeps the thread's
-/// own offsets (a row against a vector all rows share, L15-E637).
+/// lengths (m = n = 0 always a conflict: the loop as it was); also where
+/// b - a keeps the thread's own offsets (a row against a vector all rows
+/// share, L15-E637).
 static bool diffChecks(Loop *Fallback, const RuntimePointerChecking &RPC,
                        ScalarEvolution &SE) {
   BasicBlock *PH = Fallback->getLoopPreheader();
@@ -497,14 +444,6 @@ static bool diffChecks(Loop *Fallback, const RuntimePointerChecking &RPC,
   auto *Br = Check ? dyn_cast<CondBrInst>(Check->getTerminator()) : nullptr;
   if (!Br || Br->getSuccessor(0) != PH)
     return false;
-  auto Invariant = [](const SCEV *S) {
-    return !SCEVExprContains(S, [](const SCEV *X) {
-      if (isa<SCEVAddRecExpr>(X))
-        return true;
-      auto *U = dyn_cast<SCEVUnknown>(X);
-      return U && !isa<Argument>(U->getValue());
-    });
-  };
   struct Diff {
     const SCEV *D, *Width;
   };
@@ -532,10 +471,9 @@ static bool diffChecks(Loop *Fallback, const RuntimePointerChecking &RPC,
       if (auto *K = dyn_cast<SCEVConstant>(X))
         return K->getAPInt().isStrictlyPositive() &&
                K->getAPInt().getActiveBits() <= 32;
-      return AliasVersioningDiffRuntime && !HasAddRec(X);
+      return !HasAddRec(X);
     };
-    if (!Length(M) || !Length(N) ||
-        (!AliasVersioningDiffThread && !Invariant(D)) || HasAddRec(D)) {
+    if (!Length(M) || !Length(N) || HasAddRec(D)) {
       LLVM_DEBUG(dbgs() << "agx-alias-version: no diff check: " << *D << " "
                         << *M << " " << *N << "\n");
       return false;
@@ -855,7 +793,7 @@ static bool versionLoops(Function &F, DominatorTree &DT, LoopInfo &LI,
                          ScalarEvolution &SE, unsigned MaxPredicates) {
   SmallVector<Loop *, 8> Loops;
   for (Loop *L : LI.getLoopsInPreorder())
-    if (isCandidate(L, F.getDataLayout()))
+    if (isCandidate(L))
       Loops.push_back(L);
   // Before the unroller (MaxPredicates: opt's pass), only a loop of a trip
   // count known at launch, the same for every thread: one of a constant
@@ -948,8 +886,7 @@ static bool versionLoops(Function &F, DominatorTree &DT, LoopInfo &LI,
         Changed = true;
       }
     }
-    if (AliasVersioningBlocks)
-      hoistLoads(L, DT, AA);
+    hoistLoads(L, DT, AA);
     // (the copy for overlapping ranges, which runs only when they do:
     // alignment versioning leaves it, L15-E547)
     addStringMetadataToLoop(LV.getNonVersionedLoop(),
@@ -992,9 +929,7 @@ static bool versionLoops(Function &F, DominatorTree &DT, LoopInfo &LI,
     });
   };
   for (Loop *L : Loops)
-    if (Version(L, SE) &&
-        (SE.getSmallConstantTripCount(L) ||
-         (AliasVersioningLoopRangesRuntime && SmallSteps(L)))) {
+    if (Version(L, SE) && (SE.getSmallConstantTripCount(L) || SmallSteps(L))) {
       LLVM_DEBUG(dbgs() << "agx-alias-version: unchecked "
                         << L->getHeader()->getName() << "\n");
       Unchecked.push_back(L);
@@ -1008,7 +943,7 @@ static bool versionLoops(Function &F, DominatorTree &DT, LoopInfo &LI,
   // copy would keep the bound) is left. (Every loop so analyzed changed the
   // checks of loops versioned without, and a grid-stride loop of 4 trips
   // lost: stride_loop's cycles 502 -> 610.)
-  if (AliasVersioningLoopRanges && !Unchecked.empty()) {
+  if (!Unchecked.empty()) {
     SmallVector<WeakVH, 8> Ranged;
     AGX::addSpecialRegisterRanges(F, &Ranged, /*ForAnalysis=*/true);
     SmallPtrSet<const Instruction *, 8> RangedCalls;
@@ -1048,8 +983,7 @@ bool AGXAliasVersioning::runOnFunction(Function &F) {
 
 PreservedAnalyses AGXAliasVersioningPass::run(Function &F,
                                               FunctionAnalysisManager &AM) {
-  if (!EnableAliasVersioning || !AliasVersioningStraightLine ||
-      F.getCallingConv() != CallingConv::AGX_KERNEL)
+  if (!EnableAliasVersioning || F.getCallingConv() != CallingConv::AGX_KERNEL)
     return PreservedAnalyses::all();
   auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
   auto &LI = AM.getResult<LoopAnalysis>(F);
@@ -1087,16 +1021,9 @@ PreservedAnalyses AGXAliasVersioningPass::run(Function &F,
   return PreservedAnalyses::none();
 }
 
-static cl::opt<bool> AliasVersioningBeforeUnroll(
-    "agx-alias-versioning-before-unroll", cl::init(true), cl::Hidden,
-    cl::desc("In opt's pipeline, version innermost loops on their accesses' "
-             "ranges before the loop unroller (whose copies of a loop's "
-             "accesses are too many to check after it)"));
-
 PreservedAnalyses
 AGXAliasVersioningLoopsPass::run(Function &F, FunctionAnalysisManager &AM) {
-  if (!EnableAliasVersioning || !AliasVersioningBeforeUnroll ||
-      F.getCallingConv() != CallingConv::AGX_KERNEL)
+  if (!EnableAliasVersioning || F.getCallingConv() != CallingConv::AGX_KERNEL)
     return PreservedAnalyses::all();
   if (!versionLoops(F, AM.getResult<DominatorTreeAnalysis>(F),
                     AM.getResult<LoopAnalysis>(F), AM.getResult<AAManager>(F),

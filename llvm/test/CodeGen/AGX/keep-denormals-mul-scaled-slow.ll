@@ -1,8 +1,7 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-strict-fp < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-strict-fp -agx-ieee-mul-scaled-slow=false < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
 
-; A keep-denormals multiplication's slow path (-agx-ieee-mul-scaled-slow): the
+; A keep-denormals multiplication's slow path: the
 ; significands in [1, 2) (a denormal's from its fraction converted exactly)
 ; multiplied in hardware with the rounding error from an fma; a normal result
 ; is the product scaled by the exponents' sum, a denormal one the integer
@@ -22,8 +21,6 @@
 ; CHECK-NOT: mul i64
 ; CHECK: phi float [ %m,
 
-; OFF-LABEL: @k(
-; OFF: mul i64
 define agx_kernel void @k(ptr addrspace(1) %p, float %x, float %y) {
   %m = fmul float %x, %y, !agx.keep-denormals !0
   store float %m, ptr addrspace(1) %p

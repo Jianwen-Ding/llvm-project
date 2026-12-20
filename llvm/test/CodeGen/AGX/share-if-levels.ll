@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-share-if-levels=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; An if without an else whose pop is followed at once by the pop of the
 ; construct around it deactivates its failing threads by a while at that
@@ -13,11 +12,6 @@
 ; CHECK: .LBB0_4:
 ; CHECK-NEXT: pop_exec r0l, 1
 ; CHECK-NEXT: stop
-; OFF-LABEL: nested:
-; OFF: if_icmp r0l, sgt, r2, 0, 1
-; OFF: pop_exec r0l, 1
-; OFF: pop_exec r0l, 1
-; OFF-NEXT: stop
 
 ; Code after the inner if needs its level.
 ; CHECK-LABEL: after:

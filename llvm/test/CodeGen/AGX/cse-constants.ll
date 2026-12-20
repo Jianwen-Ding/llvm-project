@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-cse-constants=0 < %s | FileCheck %s --check-prefix=OFF
 ;
 ; A constant read only as an operand is reused from any dominating block, not
 ; only from its own or an immediate predecessor (MachineCSE's heuristic for
@@ -12,11 +11,6 @@
 ; CHECK-NOT:   mov_imm {{r[0-9]+}}, 1024
 ; CHECK:       if_icmp r0l, ult, r6, r4, 1
 ; CHECK:       stop
-; OFF-LABEL:   guards:
-; OFF:         mov_imm r4, 1024
-; OFF:         mov_imm r6, 1024
-; OFF-NEXT:    mov_imm r4, 0
-; OFF-NEXT:    if_icmp r0l, ult, r5, r6, 1
 
 target triple = "agx"
 

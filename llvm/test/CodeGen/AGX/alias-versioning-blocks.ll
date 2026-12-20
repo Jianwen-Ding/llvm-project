@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-alias-version < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-alias-version -agx-alias-versioning-blocks=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A loop of several blocks around conditional stores (an unrolled
 ; y[j] = x[j] where x[j] > t) is versioned too (L15-E573), and in its copy
@@ -13,9 +12,6 @@
 ; CHECK-NOT: store
 ; CHECK: %v1 = load float, {{.*}} !alias.scope
 ; CHECK-NEXT: br i1 %g0, label %then0, label %mid
-; OFF-LABEL: define agx_kernel void @cond2(
-; OFF-NOT: lver
-; OFF: ret void
 
 define agx_kernel void @cond2(ptr addrspace(1) %x, ptr addrspace(1) %y, float %t) {
 entry:

@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -mattr=+ieee-fp32,+canonical-nan -stop-after=agx-strict-fp < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -mattr=+ieee-fp32,+canonical-nan -stop-after=agx-strict-fp -agx-ieee-invariant-mul-limit=false < %s | FileCheck %s --check-prefix=OFF
 
 ; Strict f32 multiplication in a loop by a loop-invariant factor s: the test
 ; "|x s| <= 2^-125, x != 0 and s != 0" becomes |x s| <= limit and x != 0, the
@@ -19,9 +18,6 @@
 ; CHECK-NOT: bitcast float %s
 ; CHECK: br i1
 
-; OFF-LABEL: @inv(
-; OFF: loop:
-; OFF: bitcast float %s to i32
 define void @inv(ptr addrspace(1) %p, float %s, i32 %n) {
 entry:
   br label %loop
