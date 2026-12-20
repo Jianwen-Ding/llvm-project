@@ -51,6 +51,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
+#include "llvm/Transforms/Utils/MoveFunctionBody.h"
 
 using namespace llvm;
 
@@ -313,14 +314,9 @@ static Function *addHiddenArgs(Kernel &K, bool Table) {
     Hidden(Type::getInt32Ty(Ctx), "table-count");
   }
   FunctionType *NFTy = FunctionType::get(F.getReturnType(), Params, false);
-  Function *NF = Function::Create(NFTy, F.getLinkage(), F.getAddressSpace());
-  NF->copyAttributesFrom(&F);
+  Function *NF = moveBodyToNewSignature(F, NFTy);
   NF->setAttributes(AttributeList::get(Ctx, Attrs.getFnAttrs(),
                                        Attrs.getRetAttrs(), ParamAttrs));
-  NF->copyMetadata(&F, 0);
-  NF->takeName(&F);
-  F.getParent()->getFunctionList().insert(F.getIterator(), NF);
-  NF->splice(NF->begin(), &F);
   for (Argument &A : F.args()) {
     Argument *NA = NF->getArg(A.getArgNo());
     NA->takeName(&A);

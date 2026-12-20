@@ -20,6 +20,7 @@
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
 #include "llvm/InitializePasses.h"
+#include "llvm/Transforms/Utils/MoveFunctionBody.h"
 
 #include <climits>
 #include <string>
@@ -233,11 +234,7 @@ static bool scalarBufferPacking(Module &M) {
 
     auto *NewFTy = FunctionType::get(F.getFunctionType()->getReturnType(),
                                      NewParamTypes, false);
-    auto *NewF =
-        Function::Create(NewFTy, F.getLinkage(), F.getAddressSpace(), "", &M);
-    NewF->copyAttributesFrom(&F);
-    NewF->copyMetadata(&F, 0);
-    NewF->splice(NewF->begin(), &F);
+    Function *NewF = moveBodyToNewSignature(F, NewFTy);
 
     {
       const AttributeList &OldAL = F.getAttributes();
@@ -375,9 +372,7 @@ static bool scalarBufferPacking(Module &M) {
               Node->replaceOperandWith(j, ValueAsMetadata::get(NewF));
       }
 
-    std::string FName = F.getName().str();
     F.eraseFromParent();
-    NewF->setName(FName);
     Changed = true;
   }
 

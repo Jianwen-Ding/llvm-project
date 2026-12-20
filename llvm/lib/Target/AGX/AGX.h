@@ -409,4 +409,12 @@ bool isHostCoherentAccess(const MachineInstr &MI);
 
 } // namespace llvm
 
+/// The ID, registration and create function of the AGX pass Class, which
+/// needs no analysis registered before it and is made with no arguments.
+/// Arg is its command-line name (usually DEBUG_TYPE).
+#define AGX_DEFINE_PASS(Class, Arg, Description, Base, Create)                \
+  char Class::ID = 0;                                                          \
+  INITIALIZE_PASS(Class, Arg, Description, false, false)                       \
+  llvm::Base *llvm::Create() { return new Class(); }
+
 #endif // LLVM_LIB_TARGET_AGX_AGX_H

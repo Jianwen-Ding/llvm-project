@@ -88,14 +88,8 @@ private:
 
 } // namespace
 
-char AGXHoistReloadsPass::ID = 0;
-
-INITIALIZE_PASS(AGXHoistReloadsPass, DEBUG_TYPE, "AGX Hoist Reloads", false,
-                false)
-
-FunctionPass *llvm::createAGXHoistReloadsPass() {
-  return new AGXHoistReloadsPass();
-}
+AGX_DEFINE_PASS(AGXHoistReloadsPass, DEBUG_TYPE, "AGX Hoist Reloads",
+                FunctionPass, createAGXHoistReloadsPass)
 
 /// The register units \p MI reads or writes.
 static BitVector refsOf(const MachineInstr &MI, const TargetRegisterInfo *TRI) {

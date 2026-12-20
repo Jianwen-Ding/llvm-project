@@ -65,14 +65,8 @@ public:
 
 } // namespace
 
-char AGXSinkAddresses::ID = 0;
-
-INITIALIZE_PASS(AGXSinkAddresses, DEBUG_TYPE, "AGX Sink Addresses", false,
-                false)
-
-FunctionPass *llvm::createAGXSinkAddressesPass() {
-  return new AGXSinkAddresses();
-}
+AGX_DEFINE_PASS(AGXSinkAddresses, DEBUG_TYPE, "AGX Sink Addresses",
+                FunctionPass, createAGXSinkAddressesPass)
 
 static bool isIndexExtension(Value *V) {
   return (isa<SExtInst>(V) || isa<ZExtInst>(V)) &&

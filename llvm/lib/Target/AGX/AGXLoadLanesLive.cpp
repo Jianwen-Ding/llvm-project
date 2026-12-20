@@ -54,11 +54,8 @@ public:
 
 } // namespace
 
-char AGXLoadLanes::ID = 0;
-
-INITIALIZE_PASS(AGXLoadLanes, DEBUG_TYPE, "AGX Load Lanes Live", false, false)
-
-FunctionPass *llvm::createAGXLoadLanesLivePass() { return new AGXLoadLanes(); }
+AGX_DEFINE_PASS(AGXLoadLanes, DEBUG_TYPE, "AGX Load Lanes Live", FunctionPass,
+                createAGXLoadLanesLivePass)
 
 bool AGXLoadLanes::runOnMachineFunction(MachineFunction &MF) {
   if (!AGXLoadLanesLive || !MF.getSubtarget().enableSubRegLiveness())

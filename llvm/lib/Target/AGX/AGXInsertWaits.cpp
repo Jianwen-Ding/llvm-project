@@ -66,11 +66,8 @@ public:
 
 } // namespace
 
-char AGXInsertWaits::ID = 0;
-
-INITIALIZE_PASS(AGXInsertWaits, DEBUG_TYPE, "AGX Insert Waits", false, false)
-
-FunctionPass *llvm::createAGXInsertWaitsPass() { return new AGXInsertWaits(); }
+AGX_DEFINE_PASS(AGXInsertWaits, DEBUG_TYPE, "AGX Insert Waits", FunctionPass,
+                createAGXInsertWaitsPass)
 
 static cl::opt<bool> AGXCrossBlockWaits(
     "agx-cross-block-waits", cl::init(true), cl::Hidden,

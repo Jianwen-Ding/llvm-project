@@ -60,14 +60,8 @@ public:
 
 } // namespace
 
-char AGXPairedHalfBitopsPass::ID = 0;
-
-INITIALIZE_PASS(AGXPairedHalfBitopsPass, DEBUG_TYPE, "AGX Paired Half Bitops",
-                false, false)
-
-FunctionPass *llvm::createAGXPairedHalfBitopsPass() {
-  return new AGXPairedHalfBitopsPass();
-}
+AGX_DEFINE_PASS(AGXPairedHalfBitopsPass, DEBUG_TYPE, "AGX Paired Half Bitops",
+                FunctionPass, createAGXPairedHalfBitopsPass)
 
 /// The 16-bit constant R holds (MOV_IMM16 C), if any.
 static std::optional<uint64_t> imm16(Register R,

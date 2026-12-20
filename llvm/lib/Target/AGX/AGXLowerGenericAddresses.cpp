@@ -79,14 +79,9 @@ private:
 
 } // namespace
 
-char AGXLowerGenericAddresses::ID = 0;
-
-INITIALIZE_PASS(AGXLowerGenericAddresses, DEBUG_TYPE,
-                "AGX Lower Generic Addresses", false, false)
-
-FunctionPass *llvm::createAGXLowerGenericAddressesPass() {
-  return new AGXLowerGenericAddresses();
-}
+AGX_DEFINE_PASS(AGXLowerGenericAddresses, DEBUG_TYPE,
+                "AGX Lower Generic Addresses", FunctionPass,
+                createAGXLowerGenericAddressesPass)
 
 static constexpr unsigned Generic = AGX::GENERIC_ADDRESS;
 

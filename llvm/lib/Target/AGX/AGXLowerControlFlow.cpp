@@ -63,14 +63,8 @@ public:
 
 } // namespace
 
-char AGXLowerControlFlow::ID = 0;
-
-INITIALIZE_PASS(AGXLowerControlFlow, DEBUG_TYPE, "AGX Lower Control Flow",
-                false, false)
-
-FunctionPass *llvm::createAGXLowerControlFlowPass() {
-  return new AGXLowerControlFlow();
-}
+AGX_DEFINE_PASS(AGXLowerControlFlow, DEBUG_TYPE, "AGX Lower Control Flow",
+                FunctionPass, createAGXLowerControlFlowPass)
 
 static cl::opt<bool> MergeBarrierFences(
     "agx-merge-barrier-fences",

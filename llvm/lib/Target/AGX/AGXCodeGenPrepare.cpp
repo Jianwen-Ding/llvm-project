@@ -93,6 +93,7 @@
 #include "llvm/Transforms/Utils/IntegerDivision.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/LowerMemIntrinsics.h"
+#include "llvm/Transforms/Utils/MoveFunctionBody.h"
 #include <cmath>
 #include <map>
 #include <set>
@@ -146,12 +147,8 @@ public:
 
 } // namespace
 
-char AGXAlwaysInline::ID = 0;
-
-INITIALIZE_PASS(AGXAlwaysInline, "agx-always-inline", "AGX Always Inline",
-                false, false)
-
-ModulePass *llvm::createAGXAlwaysInlinePass() { return new AGXAlwaysInline(); }
+AGX_DEFINE_PASS(AGXAlwaysInline, "agx-always-inline", "AGX Always Inline",
+                ModulePass, createAGXAlwaysInlinePass)
 
 static bool allocateExperimentalCallType(Type *Ty, unsigned &Slots) {
   if (Ty->isVoidTy())
@@ -546,20 +543,13 @@ bool AGXGlobalDataArgs::runOnModule(Module &M) {
     SmallVector<Type *, 8> Params(FT->params());
     Params.push_back(I64);
     // (in F's place: AGXAlwaysInline ordered the called functions)
-    Function *NF = Function::Create(
-        FunctionType::get(FT->getReturnType(), Params, false), F->getLinkage(),
-        F->getAddressSpace(), "");
-    M.getFunctionList().insert(F->getIterator(), NF);
-    NF->copyAttributesFrom(F);
-    NF->copyMetadata(F, 0);
-    NF->setCallingConv(F->getCallingConv());
-    NF->splice(NF->begin(), F);
+    Function *NF = moveBodyToNewSignature(
+        *F, FunctionType::get(FT->getReturnType(), Params, false));
     for (auto [Old, NewArg] : zip(F->args(), NF->args())) {
       NewArg.takeName(&Old);
       Old.replaceAllUsesWith(&NewArg);
     }
     NF->getArg(FT->getNumParams())->setName("agx.global.data");
-    NF->takeName(F);
     New[F] = NF;
   }
 
@@ -11337,11 +11327,5 @@ public:
 };
 } // namespace
 
-char AGXRareFallbacks::ID = 0;
-
-INITIALIZE_PASS(AGXRareFallbacks, "agx-rare-fallbacks", "AGX Rare Fallbacks",
-                false, false)
-
-FunctionPass *llvm::createAGXRareFallbacksPass() {
-  return new AGXRareFallbacks();
-}
+AGX_DEFINE_PASS(AGXRareFallbacks, "agx-rare-fallbacks", "AGX Rare Fallbacks",
+                FunctionPass, createAGXRareFallbacksPass)

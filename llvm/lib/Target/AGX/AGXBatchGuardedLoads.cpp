@@ -78,14 +78,8 @@ struct Tap {
 
 } // namespace
 
-char AGXBatchGuardedLoads::ID = 0;
-
-INITIALIZE_PASS(AGXBatchGuardedLoads, DEBUG_TYPE, "AGX Batch Guarded Loads",
-                false, false)
-
-FunctionPass *llvm::createAGXBatchGuardedLoadsPass() {
-  return new AGXBatchGuardedLoads();
-}
+AGX_DEFINE_PASS(AGXBatchGuardedLoads, DEBUG_TYPE, "AGX Batch Guarded Loads",
+                FunctionPass, createAGXBatchGuardedLoadsPass)
 
 /// Work that may move and run unguarded: no memory access, no side effect,
 /// nothing that may trap or is convergent.

@@ -77,14 +77,8 @@ public:
 
 } // namespace
 
-char AGXAdvancePointersPass::ID = 0;
-
-INITIALIZE_PASS(AGXAdvancePointersPass, DEBUG_TYPE, "AGX Advance Pointers",
-                false, false)
-
-FunctionPass *llvm::createAGXAdvancePointersPass() {
-  return new AGXAdvancePointersPass();
-}
+AGX_DEFINE_PASS(AGXAdvancePointersPass, DEBUG_TYPE, "AGX Advance Pointers",
+                FunctionPass, createAGXAdvancePointersPass)
 
 /// A device access's (format, base, offset) operand indices, if MI is one.
 static std::optional<std::array<unsigned, 3>> accessOperands(

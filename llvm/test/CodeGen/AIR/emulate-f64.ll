@@ -126,7 +126,7 @@ exit:
 ; CHECK-LABEL: define internal i64 @__air_f64_add(
 ; CHECK-NOT: @__air_f64_add_r(
 
-; PORTABLE-LABEL: define internal i64 @__air_f64_add(
-; PORTABLE: call i32 @air.max.u.i32(
 ; PORTABLE-LABEL: define void @arith(
 ; PORTABLE: call i64 @__air_f64_add(
+; PORTABLE-LABEL: define internal i64 @__air_f64_add(
+; PORTABLE: call i32 @air.max.u.i32(

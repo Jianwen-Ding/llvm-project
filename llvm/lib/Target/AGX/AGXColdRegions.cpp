@@ -62,11 +62,8 @@ public:
 
 } // namespace
 
-char AGXColdRegions::ID = 0;
-
-INITIALIZE_PASS(AGXColdRegions, DEBUG_TYPE, "AGX Cold Regions", false, false)
-
-FunctionPass *llvm::createAGXColdRegionsPass() { return new AGXColdRegions(); }
+AGX_DEFINE_PASS(AGXColdRegions, DEBUG_TYPE, "AGX Cold Regions", FunctionPass,
+                createAGXColdRegionsPass)
 
 /// The target of MBB's closing jmp_exec_any %X; jmp_exec_none %X (one of the
 /// two is taken whatever the mask: an unconditional jump), if it has them.

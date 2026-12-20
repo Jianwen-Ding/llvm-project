@@ -15,6 +15,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
+#include "llvm/Transforms/Utils/MoveFunctionBody.h"
 
 using namespace llvm;
 
@@ -56,13 +57,7 @@ static Function *packKernel(Module &M, Function &F) {
       NewParams.push_back(F.getArg(I)->getType());
 
   auto *NewFTy = FunctionType::get(F.getReturnType(), NewParams, F.isVarArg());
-  auto *NewF =
-      Function::Create(NewFTy, F.getLinkage(), F.getAddressSpace(), "", &M);
-  NewF->copyAttributesFrom(&F);
-  NewF->setCallingConv(F.getCallingConv());
-  NewF->takeName(&F);
-
-  NewF->splice(NewF->begin(), &F);
+  Function *NewF = moveBodyToNewSignature(F, NewFTy);
 
   Argument *ArgBuf = NewF->getArg(0);
   ArgBuf->setName("argbuf");

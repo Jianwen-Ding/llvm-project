@@ -74,14 +74,9 @@ public:
 };
 } // namespace
 
-char AGXSpecialRegisterRangesPass::ID = 0;
-
-INITIALIZE_PASS(AGXSpecialRegisterRangesPass, DEBUG_TYPE,
-                "AGX Special Register Ranges", false, false)
-
-FunctionPass *llvm::createAGXSpecialRegisterRangesPass() {
-  return new AGXSpecialRegisterRangesPass();
-}
+AGX_DEFINE_PASS(AGXSpecialRegisterRangesPass, DEBUG_TYPE,
+                "AGX Special Register Ranges", FunctionPass,
+                createAGXSpecialRegisterRangesPass)
 
 /// [Lo, Hi) of the special register an intrinsic reads, if bounded.
 static std::optional<std::pair<uint64_t, uint64_t>> bounds(Intrinsic::ID ID) {

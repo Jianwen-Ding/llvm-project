@@ -32,6 +32,7 @@
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/MoveFunctionBody.h"
 
 using namespace llvm;
 
@@ -64,14 +65,9 @@ struct LoadAt {
 
 } // namespace
 
-char AGXPromoteKernelArgs::ID = 0;
-
-INITIALIZE_PASS(AGXPromoteKernelArgs, DEBUG_TYPE,
-                "AGX Promote Kernel Arguments", false, false)
-
-ModulePass *llvm::createAGXPromoteKernelArgsPass() {
-  return new AGXPromoteKernelArgs();
-}
+AGX_DEFINE_PASS(AGXPromoteKernelArgs, DEBUG_TYPE,
+                "AGX Promote Kernel Arguments", ModulePass,
+                createAGXPromoteKernelArgsPass)
 
 /// The loads of A at constant offsets within [0, Bytes), or false if A has
 /// another use.
@@ -212,14 +208,9 @@ static bool promote(Function &F) {
     }
   }
   FunctionType *NFTy = FunctionType::get(F.getReturnType(), Params, false);
-  Function *NF = Function::Create(NFTy, F.getLinkage(), F.getAddressSpace());
-  NF->copyAttributesFrom(&F);
+  Function *NF = moveBodyToNewSignature(F, NFTy);
   NF->setAttributes(AttributeList::get(Ctx, Attrs.getFnAttrs(),
                                        Attrs.getRetAttrs(), ParamAttrs));
-  NF->copyMetadata(&F, 0);
-  NF->takeName(&F);
-  F.getParent()->getFunctionList().insert(F.getIterator(), NF);
-  NF->splice(NF->begin(), &F);
 
   std::string Desc;
   raw_string_ostream OS(Desc);

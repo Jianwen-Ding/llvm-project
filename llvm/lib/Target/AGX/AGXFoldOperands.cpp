@@ -80,14 +80,8 @@ public:
 
 } // namespace
 
-char AGXFoldOperands::ID = 0;
-
-INITIALIZE_PASS(AGXFoldOperands, DEBUG_TYPE, "AGX Fold Operands", false,
-                false)
-
-FunctionPass *llvm::createAGXFoldOperandsPass() {
-  return new AGXFoldOperands();
-}
+AGX_DEFINE_PASS(AGXFoldOperands, DEBUG_TYPE, "AGX Fold Operands", FunctionPass,
+                createAGXFoldOperandsPass)
 
 /// Whether Def is a zero-extending move of a 16-bit source, bitop 0b1010:
 /// (dst, table, src0_mods, src0, src1_mods, src1).
