@@ -71,6 +71,11 @@ using namespace llvm;
 
 #define DEBUG_TYPE "agx-lower-air"
 
+static cl::opt<bool> NativeHints(
+    "agx-air-native-hints", cl::init(true), cl::Hidden,
+    cl::desc("Compile AIR hints as the AGX operations they name; false runs "
+             "their AIR emulation, as a consumer without them does"));
+
 static cl::opt<bool> IdleBarriers(
     "agx-air-idle-barriers", cl::init(true), cl::Hidden,
     cl::desc("Drop AIR barriers of threadgroup memory that no threadgroup "
@@ -1737,7 +1742,7 @@ void LowerAIR::lowerHints() {
       if (!CI || CI->getCalledFunction() != &F)
         continue;
       IRBuilder<> B(CI);
-      bool Emulate = any_of(EmulateHints, [&](StringRef P) {
+      bool Emulate = !NativeHints || any_of(EmulateHints, [&](StringRef P) {
                        return Key.starts_with(P);
                      });
       if (Value *R = !Emulate ? nativeHint(B, *CI, Key) : nullptr) {

@@ -657,10 +657,9 @@ then loads ``xyzw``.
 In a loop that writes no memory and exits only at its latch, a device load in
 a block that runs exactly when ``j != i`` (``i`` loop-invariant, the test run
 every iteration) moves to the loop header when the same address with ``i``
-for ``j`` was loaded before the loop (``AGXHoistGuardedLoads``,
-``-agx-hoist-skipped-loads``): an all-pairs loop that skips its own element
-then issues the loads of its unrolled copies together instead of one after
-another.
+for ``j`` was loaded before the loop (``AGXHoistGuardedLoads``): an all-pairs
+loop that skips its own element then issues the loads of its unrolled copies
+together instead of one after another.
 
 A block-stride or grid-stride loop as a PTX front end gives it steps a 32-bit
 index by a runtime amount with an ``add`` that may wrap, so its iterations
