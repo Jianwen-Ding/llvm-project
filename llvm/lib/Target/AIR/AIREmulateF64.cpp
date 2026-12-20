@@ -783,6 +783,7 @@ private:
                             ArrayRef<Value *> Args);
   void replaceOperations(Function &F);
   void doublesToBits();
+  class EmulationBody;
   void emulate(Function &F, StringRef Key);
   void linkSoftF64();
   void inlineEmulations();
@@ -1499,30 +1500,64 @@ static Value *fmodBits(IRBuilder<> &B, Value *X, Value *Y) {
   return Result;
 }
 
-/// The body of emulation F, of the operation Key.
-void EmulateF64::emulate(Function &F, StringRef Key) {
-  F.setLinkage(GlobalValue::InternalLinkage);
-  BasicBlock *BB = BasicBlock::Create(Ctx, "", &F);
-  IRBuilder<> B(BB);
+/// The writer of one emulation's body (EmulateF64::emulate): the builder,
+/// the operation's key and arguments, and the helpers its cases share.
+class EmulateF64::EmulationBody {
+  EmulateF64 &Pass;
+  Module &M;
+  LLVMContext &Ctx;
+  Function &F;
+  StringRef Key;
+  BasicBlock *BB;
+  IRBuilder<> B;
   SmallVector<Value *, 4> A;
-  for (Argument &Arg : F.args())
-    A.push_back(&Arg);
-  Type *Ret = F.getReturnType();
-  Type *I32 = B.getInt32Ty(), *I64 = B.getInt64Ty(), *F32 = B.getFloatTy();
-  auto Lib = [&](StringRef Name, Type *R, ArrayRef<Value *> Args) -> Value * {
+  Type *Ret;
+  Type *I32, *I64, *F32;
+  SmallVector<StringRef, 4> Parts;
+  StringRef Op, Mask;
+  // The rounding direction (see run()) and the operation, once known.
+  unsigned RoundingMode = 1;
+  Value *Rounding = nullptr;
+  bool Nearest = true;
+  StringRef Base;
+  /// The double precision operation (fcmps as fcmp).
+  StringRef B2;
+  static constexpr uint64_t SignBit = 0x8000000000000000ull;
+  static constexpr uint64_t AbsMask = 0x7fffffffffffffffull;
+
+public:
+  EmulationBody(EmulateF64 &Pass, Function &F, StringRef Key)
+      : Pass(Pass), M(Pass.M), Ctx(Pass.Ctx), F(F), Key(Key),
+        BB(BasicBlock::Create(Ctx, "", &F)), B(BB) {
+    for (Argument &Arg : F.args())
+      A.push_back(&Arg);
+    Ret = F.getReturnType();
+    I32 = B.getInt32Ty();
+    I64 = B.getInt64Ty();
+    F32 = B.getFloatTy();
+  }
+  /// Writes the body.
+  void run();
+
+private:
+  /// A call of soft-f64's function Name.
+  Value *lib(StringRef Name, Type *R, ArrayRef<Value *> Args) {
     // A declaration, which linkSoftF64 defines once the bodies are written.
-    NeedSoftF64 = true;
+    Pass.NeedSoftF64 = true;
     return B.CreateCall(
         M.getOrInsertFunction(Name, FunctionType::get(R, typesOf(Args), false)),
         Args);
-  };
-  auto Fin = [&](Value *V) {
+  }
+  /// Returns V (poison where it is null), or nothing from a void emulation.
+  void fin(Value *V) {
     if (Ret->isVoidTy())
       B.CreateRetVoid();
     else
       B.CreateRet(V ? V : PoisonValue::get(Ret));
-  };
-  auto NoEmulation = [&] {
+  }
+  /// A body that only returns, and an error at a call: there is no
+  /// emulation of the key.
+  void noEmulation() {
     while (!BB->empty())
       BB->back().eraseFromParent();
     for (BasicBlock &Other : make_early_inc_range(drop_begin(F)))
@@ -1530,184 +1565,22 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
     B.SetInsertPoint(BB);
     for (User *U : F.users())
       if (auto *CI = dyn_cast<CallInst>(U)) {
-        error(CI->getFunction(), "no emulation of " + Key);
+        Pass.error(CI->getFunction(), "no emulation of " + Key);
         break;
       }
-    Fin(nullptr);
-  };
-
-  SmallVector<StringRef, 4> Parts;
-  Key.split(Parts, '|');
-  StringRef Op = Parts[0], Mask = Parts.size() > 1 ? Parts[1] : "";
-  // What follows Prefix in the last of the key's parts after the mask that
-  // starts with it.
-  auto Part = [&](StringRef Prefix) {
+    fin(nullptr);
+  }
+  /// What follows Prefix in the last of the key's parts after the mask that
+  /// starts with it.
+  std::optional<StringRef> part(StringRef Prefix) {
     std::optional<StringRef> Found;
     for (StringRef P : drop_begin(Parts, 2))
       if (P.consume_front(Prefix))
         Found = P;
     return Found;
-  };
-  if (StringRef Name = Op; Name.consume_front("ieee32:")) {
-    // The hardware's result where no operand is a denormal and the result is
-    // normal (an exponent field that is not zero: also infinities and NaNs),
-    // where flushing changes nothing; else soft-f64 on the exact operands,
-    // rounded to odd (toward zero, the last bit set where rounding away from
-    // zero differs) and then to nearest f32, which rounds once (53 >= 24 + 2
-    // bits).
-    auto Bits = [&](Value *V) { return B.CreateBitCast(V, I32); };
-    Value *Fast;
-    if (Name == "div.approx") {
-      FastMathFlags FMF;
-      FMF.setApproxFunc();
-      FMF.setAllowReciprocal();
-      Fast = B.CreateFDivFMF(A[0], A[1], FMF);
-    } else if (!(Fast = plainIEEEF32(B, Name, A))) {
-      return NoEmulation();
-    }
-    // (an operand is denormal when its magnitude's bits minus one, unsigned,
-    // are below 0x7fffff: one minimum over the operands and one comparison,
-    // where testing each operand's exponent and fraction made a loop of f32
-    // operations six times slower on the M2 Max)
-    Value *Least = nullptr;
-    for (Value *X : A) {
-      Value *M = B.CreateSub(B.CreateAnd(Bits(X), 0x7fffffff), B.getInt32(1));
-      Least = Least ? B.CreateBinaryIntrinsic(Intrinsic::umin, Least, M) : M;
-    }
-    Value *Ok = B.CreateAnd(
-        B.CreateICmpNE(B.CreateAnd(Bits(Fast), 0x7f800000), B.getInt32(0)),
-        B.CreateICmpUGE(Least, B.getInt32(0x7fffff)));
-    BasicBlock *Zero = BasicBlock::Create(Ctx, "ieee32.zero", &F);
-    BasicBlock *Slow = BasicBlock::Create(Ctx, "ieee32.slow", &F);
-    BasicBlock *Done = BasicBlock::Create(Ctx, "ieee32.done", &F);
-    BasicBlock *FastEnd = B.GetInsertBlock();
-    B.CreateCondBr(Ok, Done, Zero);
-    // A zero result the hardware computed exactly (no denormal operand): a
-    // product with a zero factor, a quotient of zero, the root of zero, or a
-    // sum of operands whose nonzero results would all be normal (exponent
-    // fields of at least 24: their smallest nonzero difference is 2^-126).
-    // Without this test every zero result went to soft-f64, 24-30 times the
-    // hardware's time on the M2 Max (convolutions, padding, ReLU outputs).
-    B.SetInsertPoint(Zero);
-    auto IsZero = [&](Value *X) {
-      return B.CreateICmpEQ(B.CreateAnd(Bits(X), 0x7fffffff), B.getInt32(0));
-    };
-    Value *NoDenormal = B.CreateICmpUGE(Least, B.getInt32(0x7fffff));
-    StringRef Base = Name.split('.').first;
-    Value *Exact;
-    if (Base == "mul" || Base == "fma")
-      Exact = B.CreateOr(IsZero(A[0]), IsZero(A[1]));
-    else if (Base == "div")
-      Exact = B.CreateAnd(IsZero(A[0]), B.CreateNot(IsZero(A[1])));
-    else if (Base == "sqrt")
-      Exact = IsZero(A[0]);
-    else {
-      Exact = B.getTrue();
-      for (Value *X : A) {
-        Value *E = B.CreateLShr(B.CreateAnd(Bits(X), 0x7f800000), 23);
-        Exact = B.CreateAnd(Exact, B.CreateOr(IsZero(X), B.CreateICmpUGE(E, B.getInt32(24))));
-      }
-    }
-    Value *ExactZero =
-        B.CreateAnd(B.CreateAnd(IsZero(Fast), NoDenormal), Exact);
-    B.CreateCondBr(ExactZero, Done, Slow);
-    B.SetInsertPoint(Slow);
-    SmallVector<Value *, 4> D;
-    for (Value *X : A)
-      D.push_back(Lib("__air_f64_from_f32", I64, {Bits(X)}));
-    // (div.approx: its exact result where a denormal is involved, as div's)
-    std::string Lname = ("__air_f64_" + Name.split('.').first + "_r").str();
-    auto Call = [&](Value *Rounding) {
-      SmallVector<Value *, 4> Args(D);
-      Args.push_back(Rounding);
-      return Lib(Lname, I64, Args);
-    };
-    Value *TZ = Call(B.getInt32(0));
-    Value *Away = Call(B.CreateSelect(B.CreateICmpSLT(TZ, B.getInt64(0)),
-                                      B.getInt32(3), B.getInt32(2)));
-    Value *Odd = B.CreateOr(TZ, B.CreateZExt(B.CreateICmpNE(TZ, Away), I64));
-    // (the paths meet on the bits: a flushing GPU may flush a float on its
-    // way through a phi)
-    Value *SlowR = Lib("__air_f64_to_f32_r", I32, {Odd, B.getInt32(1)});
-    BasicBlock *SlowEnd = B.GetInsertBlock();
-    B.CreateBr(Done);
-    B.SetInsertPoint(FastEnd->getTerminator());
-    Value *FastBits = Bits(Fast);
-    B.SetInsertPoint(Done);
-    PHINode *P = B.CreatePHI(I32, 3);
-    P->addIncoming(FastBits, FastEnd);
-    P->addIncoming(FastBits, Zero);
-    P->addIncoming(SlowR, SlowEnd);
-    return Fin(B.CreateBitCast(P, F32));
   }
-  if (StringRef RMW = Op; RMW.consume_front("atomic:")) {
-    // A double precision read-modify-write as a compare-exchange loop of its
-    // bits, with the operation in soft-f64 (LLVM's 64-bit cmpxchg, which
-    // the AIR consumers have or emulate).
-    unsigned Order = 0, Alignment = 8;
-    if (Parts.size() != 5 || Parts[2].getAsInteger(10, Order) ||
-        Parts[4].getAsInteger(10, Alignment) || A.size() != 2 ||
-        !is_contained({"fadd", "fsub", "fmax", "fmin", "xchg"}, RMW))
-      return NoEmulation();
-    Value *Ptr = A[0], *X = A[1];
-    auto Ordering = AtomicOrdering(Order);
-    SyncScope::ID Scope = Ctx.getOrInsertSyncScopeID(Parts[3]);
-    if (RMW == "xchg")
-      return Fin(B.CreateAtomicRMW(AtomicRMWInst::Xchg, Ptr, X,
-                                   Align(Alignment), Ordering, Scope));
-    Value *Init = B.CreateAlignedLoad(I64, Ptr, Align(Alignment), true);
-    BasicBlock *Loop = BasicBlock::Create(Ctx, "loop", &F);
-    BasicBlock *Done = BasicBlock::Create(Ctx, "done", &F);
-    B.CreateBr(Loop);
-    B.SetInsertPoint(Loop);
-    PHINode *Old = B.CreatePHI(I64, 2);
-    Old->addIncoming(Init, BB);
-    Value *New;
-    if (RMW == "fadd" || RMW == "fsub") {
-      New = Lib(RMW == "fadd" ? "__air_f64_add" : "__air_f64_sub", I64,
-                {Old, X});
-    } else {
-      // maxnum / minnum: the other operand of a NaN.
-      Value *Lt = B.CreateICmpNE(
-          Lib("__air_f64_lt", I32,
-              RMW == "fmin" ? ArrayRef<Value *>{X, Old}
-                            : ArrayRef<Value *>{Old, X}),
-          B.getInt32(0));
-      Value *OldNaN = B.CreateICmpNE(Lib("__air_f64_unord", I32, {Old, Old}),
-                                     B.getInt32(0));
-      New = B.CreateSelect(B.CreateOr(Lt, OldNaN), X, Old);
-    }
-    AtomicCmpXchgInst *CX =
-        B.CreateAtomicCmpXchg(Ptr, Old, New, Align(Alignment), Ordering,
-                              AtomicOrdering::Monotonic, Scope);
-    Value *Loaded = B.CreateExtractValue(CX, 0);
-    Old->addIncoming(Loaded, Loop);
-    B.CreateCondBr(B.CreateExtractValue(CX, 1), Done, Loop);
-    B.SetInsertPoint(Done);
-    return Fin(Loaded);
-  }
-  bool DblIn = Mask.size() > 1 && Mask[1] == 'd';
-  bool DblOut = !Mask.empty() && Mask[0] == 'd';
-  // The rounding direction, numbered like FLT_ROUNDS (0 toward zero, 1 to
-  // nearest even, 2 upward, 3 downward): the metadata's. AIR has no
-  // floating point environment: a dynamic rounding is to nearest.
-  unsigned RoundingMode = 1;
-  if (auto P = Part("round."))
-    RoundingMode = StringSwitch<unsigned>(*P)
-                       .Case("towardzero", 0)
-                       .Case("upward", 2)
-                       .Case("downward", 3)
-                       .Default(1);
-  Value *Rounding = B.getInt32(RoundingMode);
-  bool Nearest = RoundingMode == 1;
-  // The operation of an intrinsic or of an instruction.
-  StringRef Base = Op;
-  if (Base.consume_front("call:"))
-    Base = doubleOpBase(Base);
-  else
-    Base.consume_front("inst:");
-
-  auto Pred = [&]() -> CmpInst::Predicate {
+  /// The comparison's predicate.
+  CmpInst::Predicate pred() {
     // fcmp/fcmps metadata operand ("oeq"), or the instruction's predicate
     StringRef P = Op.contains("constrained.fcmp")
                       ? (Parts.size() > 2 ? Parts[2] : StringRef())
@@ -1716,493 +1589,748 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
       if (CmpInst::getPredicateName(Q) == P)
         return Q;
     return CmpInst::BAD_FCMP_PREDICATE;
-  };
+  }
+  /// The function rounded to nearest, or its _r form in the rounding
+  /// direction.
+  Value *rlib(StringRef Name, Type *R, ArrayRef<Value *> Args) {
+    if (Nearest)
+      return lib(Name, R, Args);
+    SmallVector<Value *, 4> RArgs(Args);
+    RArgs.push_back(Rounding);
+    return lib((Name + "_r").str(), R, RArgs);
+  }
+  /// Whether i32 V is not zero.
+  Value *nonZero(Value *V) { return B.CreateICmpNE(V, B.getInt32(0)); }
+  /// floor, trunc and ceil of the bits of a double.
+  Value *floorBits(Value *X) { return lib("__air_f64_floor", I64, {X}); }
+  Value *truncBits(Value *X) {
+    return B.CreateOr(floorBits(B.CreateAnd(X, B.getInt64(AbsMask))),
+                      B.CreateAnd(X, B.getInt64(SignBit)));
+  }
+  Value *ceilBits(Value *X) {
+    return B.CreateXor(floorBits(B.CreateXor(X, B.getInt64(SignBit))),
+                       B.getInt64(SignBit));
+  }
+  /// Whether the bits of a double are a NaN.
+  Value *isNaN(Value *V) {
+    return B.CreateICmpUGT(B.CreateAnd(V, B.getInt64(AbsMask)),
+                           B.getInt64(0x7ff0000000000000ull));
+  }
+
+  /// An f32 operation keeping denormals (an "ieee32:" key).
+  void ieee32(StringRef Name);
+  /// A double precision atomic read-modify-write (an "atomic:" key).
+  void atomic(StringRef RMW);
+  /// The result of a double precision operation, or null.
+  Value *doublePrecision();
+  /// llvm.is.fpclass of a double.
+  Value *isFPClass();
+  /// llvm.powi of a double.
+  Value *powi();
+  /// llvm.round of a double.
+  Value *round();
+  /// The minimum and maximum operations on doubles.
+  Value *minMax();
+  /// fcmp of doubles, by its predicate.
+  Value *fcmp();
+  /// A double to an integer of at most 32 bits.
+  Value *fpToInt32();
+  /// A double to an integer of at most 64 bits.
+  Value *fpToInt64();
+  /// An integer of at most 32 bits to a double.
+  Value *intToFP32();
+  /// An integer of at most 64 bits to a double.
+  Value *intToFP64();
+  /// A constrained intrinsic of a format other than double.
+  void otherFormat();
+  /// The constrained operation as the plain one on X, of type RetTy, or
+  /// null.
+  Value *plainOperation(ArrayRef<Value *> X, Type *RetTy);
+};
+
+void EmulateF64::EmulationBody::run() {
+  Key.split(Parts, '|');
+  Op = Parts[0];
+  Mask = Parts.size() > 1 ? Parts[1] : "";
+  if (StringRef Name = Op; Name.consume_front("ieee32:"))
+    return ieee32(Name);
+  if (StringRef RMW = Op; RMW.consume_front("atomic:"))
+    return atomic(RMW);
+  bool DblIn = Mask.size() > 1 && Mask[1] == 'd';
+  bool DblOut = !Mask.empty() && Mask[0] == 'd';
+  // The rounding direction, numbered like FLT_ROUNDS (0 toward zero, 1 to
+  // nearest even, 2 upward, 3 downward): the metadata's. AIR has no
+  // floating point environment: a dynamic rounding is to nearest.
+  if (auto P = part("round."))
+    RoundingMode = StringSwitch<unsigned>(*P)
+                       .Case("towardzero", 0)
+                       .Case("upward", 2)
+                       .Case("downward", 3)
+                       .Default(1);
+  Rounding = B.getInt32(RoundingMode);
+  Nearest = RoundingMode == 1;
+  // The operation of an intrinsic or of an instruction.
+  Base = Op;
+  if (Base.consume_front("call:"))
+    Base = doubleOpBase(Base);
+  else
+    Base.consume_front("inst:");
 
   if (DblIn || DblOut) {
     // Double precision, in the soft-f64 library.
-    StringRef B2 = Base.starts_with("fcmp") ? "fcmp" : Base;
-    Value *R = nullptr;
-    auto Bool = [&](Value *V) { return B.CreateICmpNE(V, B.getInt32(0)); };
-    const uint64_t SignBit = 0x8000000000000000ull;
-    const uint64_t AbsMask = 0x7fffffffffffffffull;
-    // The function rounded to nearest, or its _r form in the rounding
-    // direction.
-    auto RLib = [&](StringRef Name, Type *R, ArrayRef<Value *> Args) {
-      if (Nearest)
-        return Lib(Name, R, Args);
-      SmallVector<Value *, 4> RArgs(Args);
-      RArgs.push_back(Rounding);
-      return Lib((Name + "_r").str(), R, RArgs);
-    };
-    auto Floor = [&](Value *X) { return Lib("__air_f64_floor", I64, {X}); };
-    auto Trunc = [&](Value *X) {
-      return B.CreateOr(Floor(B.CreateAnd(X, B.getInt64(AbsMask))),
-                        B.CreateAnd(X, B.getInt64(SignBit)));
-    };
-    auto Ceil = [&](Value *X) {
-      return B.CreateXor(Floor(B.CreateXor(X, B.getInt64(SignBit))),
-                         B.getInt64(SignBit));
-    };
-    auto IsNaN = [&](Value *V) {
-      return B.CreateICmpUGT(B.CreateAnd(V, B.getInt64(AbsMask)),
-                             B.getInt64(0x7ff0000000000000ull));
-    };
-    if (B2 == "fadd")
-      R = RLib("__air_f64_add", I64, {A[0], A[1]});
-    else if (B2 == "fsub")
-      R = RLib("__air_f64_sub", I64, {A[0], A[1]});
-    else if (B2 == "fmul")
-      R = RLib("__air_f64_mul", I64, {A[0], A[1]});
-    else if (B2 == "fdiv")
-      R = RLib("__air_f64_div", I64, {A[0], A[1]});
-    else if (B2 == "fma" || B2 == "fmuladd")
-      R = RLib("__air_f64_fma", I64, {A[0], A[1], A[2]});
-    else if (B2 == "frem")
-      R = fmodBits(B, A[0], A[1]);
-    else if (B2 == "is" && Ret->isIntegerTy(1) && A.size() == 2) {
-      // llvm.is.fpclass: the classes of the bits, each where the test mask
-      // (A[1], an immediate) has it.
-      Value *X = A[0];
-      Value *Abs = B.CreateAnd(X, B.getInt64(AbsMask));
-      Value *Neg = B.CreateICmpSLT(X, B.getInt64(0));
-      const uint64_t Inf = 0x7ff0000000000000ull;
-      Value *NaN = B.CreateICmpUGT(Abs, B.getInt64(Inf));
-      Value *QNaN = B.CreateICmpUGE(Abs, B.getInt64(0x7ff8000000000000ull));
-      Value *IsInf = B.CreateICmpEQ(Abs, B.getInt64(Inf));
-      Value *Zero = B.CreateICmpEQ(Abs, B.getInt64(0));
-      Value *Sub = B.CreateAnd(B.CreateNot(Zero),
-                               B.CreateICmpULT(Abs, B.getInt64(1ull << 52)));
-      Value *Normal = B.CreateAnd(B.CreateICmpUGE(Abs, B.getInt64(1ull << 52)),
-                                  B.CreateICmpULT(Abs, B.getInt64(Inf)));
-      Value *Pos = B.CreateNot(Neg);
-      // in FPClassTest's order: sNaN, qNaN, -inf, -normal, -subnormal, -0,
-      // +0, +subnormal, +normal, +inf
-      Value *Classes[] = {B.CreateAnd(NaN, B.CreateNot(QNaN)), QNaN,
-                          B.CreateAnd(IsInf, Neg), B.CreateAnd(Normal, Neg),
-                          B.CreateAnd(Sub, Neg), B.CreateAnd(Zero, Neg),
-                          B.CreateAnd(Zero, Pos), B.CreateAnd(Sub, Pos),
-                          B.CreateAnd(Normal, Pos), B.CreateAnd(IsInf, Pos)};
-      // A test of classes the same for both signs and adjacent in magnitude
-      // (zero, subnormal, normal, infinity, sNaN, qNaN: the ranges of |x|
-      // [0], [1, 2^52), [2^52, inf), [inf], (inf, 2^63 - 2^51), [2^63 -
-      // 2^51, 2^63)): one range test of |x|.
-      unsigned Test = 0;
-      bool Known = false;
-      if (auto P = Part("test:"))
-        Known = !P->getAsInteger(10, Test);
-      // the classes by magnitude, as (negative, positive) FPClassTest bits
-      const std::pair<unsigned, unsigned> ByMagnitude[] = {
-          {fcNegZero, fcPosZero}, {fcNegSubnormal, fcPosSubnormal},
-          {fcNegNormal, fcPosNormal}, {fcNegInf, fcPosInf},
-          {fcSNan, fcSNan}, {fcQNan, fcQNan}};
-      const uint64_t Lower[] = {0, 1, 1ull << 52, Inf, Inf + 1,
-                                0x7ff8000000000000ull, 1ull << 63};
-      int First = -1, Last = -1;
-      bool Symmetric = Known && (Test & ~unsigned(fcAllFlags)) == 0;
-      for (auto [K, NP] : enumerate(ByMagnitude)) {
-        bool N = Test & NP.first, P = Test & NP.second;
-        if (N != P)
-          Symmetric = false;
-        if (P) {
-          if (First < 0)
-            First = K;
-          else if (Last != int(K) - 1)
-            Symmetric = false;
-          Last = K;
-        }
-      }
-      if (Known && Test == 0) {
-        R = B.getFalse();
-      } else if (Symmetric && First >= 0) {
-        uint64_t Lo = Lower[First], Hi = Lower[Last + 1]; // [Lo, Hi)
-        if (Lo == 0)
-          R = B.CreateICmpULT(Abs, B.getInt64(Hi));
-        else if (Hi == (1ull << 63)) // up to the largest NaN
-          R = B.CreateICmpUGE(Abs, B.getInt64(Lo));
-        else if (Hi - Lo == 1)
-          R = B.CreateICmpEQ(Abs, B.getInt64(Lo));
-        else
-          R = B.CreateICmpULT(B.CreateSub(Abs, B.getInt64(Lo)),
-                              B.getInt64(Hi - Lo));
-      } else {
-        R = B.getFalse();
-        for (auto [K, C] : enumerate(Classes))
-          R = B.CreateOr(R, B.CreateAnd(C, B.CreateTrunc(B.CreateLShr(A[1], K),
-                                                         B.getInt1Ty())));
-      }
-    } else if (B2 == "powi" && A.size() == 2 && A[1]->getType()->isIntegerTy()) {
-      // compiler-rt's __powidf2: r = 1; for |n|: r *= x where the bit is
-      // set, x *= x while bits remain; 1 / r for a negative n.
-      Function *Fn = B.GetInsertBlock()->getParent();
-      BasicBlock *Entry = B.GetInsertBlock();
-      BasicBlock *Loop = BasicBlock::Create(Ctx, "powi.loop", Fn);
-      BasicBlock *Done = BasicBlock::Create(Ctx, "powi.done", Fn);
-      Value *N = A[1];
-      Type *NT = N->getType();
-      Value *One = B.getInt64(0x3ff0000000000000ull);
-      B.CreateBr(Loop);
-      B.SetInsertPoint(Loop);
-      PHINode *RP = B.CreatePHI(I64, 2), *XP = B.CreatePHI(I64, 2),
-              *NP = B.CreatePHI(NT, 2);
-      RP->addIncoming(One, Entry);
-      XP->addIncoming(A[0], Entry);
-      NP->addIncoming(N, Entry);
-      // r *= x where the bit is set (a branch: the multiplication is long)
-      BasicBlock *MulBB = BasicBlock::Create(Ctx, "powi.mul", Fn);
-      BasicBlock *Step = BasicBlock::Create(Ctx, "powi.step", Fn);
-      B.CreateCondBr(B.CreateTrunc(NP, B.getInt1Ty()), MulBB, Step);
-      B.SetInsertPoint(MulBB);
-      Value *Prod = Lib("__air_f64_mul", I64, {RP, XP});
-      B.CreateBr(Step);
-      B.SetInsertPoint(Step);
-      PHINode *RN = B.CreatePHI(I64, 2);
-      RN->addIncoming(Prod, MulBB);
-      RN->addIncoming(RP, Loop);
-      // n / 2 rounded toward zero, as C's
-      Value *Half = B.CreateSDiv(NP, ConstantInt::get(NT, 2));
-      BasicBlock *Next = BasicBlock::Create(Ctx, "powi.next", Fn);
-      B.CreateCondBr(B.CreateICmpEQ(Half, ConstantInt::get(NT, 0)), Done, Next);
-      B.SetInsertPoint(Next);
-      Value *XN = Lib("__air_f64_mul", I64, {XP, XP});
-      B.CreateBr(Loop);
-      RP->addIncoming(RN, Next);
-      XP->addIncoming(XN, Next);
-      NP->addIncoming(Half, Next);
-      B.SetInsertPoint(Done);
-      Value *Recip = Lib("__air_f64_div", I64, {One, RN});
-      R = B.CreateSelect(B.CreateICmpSLT(N, ConstantInt::get(NT, 0)), Recip, RN);
-    }
-    else if (B2 == "sqrt")
-      R = RLib("__air_f64_sqrt", I64, {A[0]});
-    else if (B2 == "fneg")
-      R = B.CreateXor(A[0], B.getInt64(SignBit));
-    else if (B2 == "fabs")
-      R = B.CreateAnd(A[0], B.getInt64(AbsMask));
-    else if (B2 == "copysign")
-      R = B.CreateOr(B.CreateAnd(A[0], B.getInt64(AbsMask)),
-                     B.CreateAnd(A[1], B.getInt64(SignBit)));
-    else if (B2 == "canonicalize")
-      R = A[0];
-    else if (B2 == "floor")
-      R = Floor(A[0]);
-    else if (B2 == "ceil")
-      R = Ceil(A[0]);
-    else if (B2 == "trunc")
-      R = Trunc(A[0]);
-    else if (B2 == "round") {
-      // Half way cases away from zero, on the bits: at or above 2^52 (or
-      // infinite) x itself (a NaN quieted); below 1 a zero or one of x's
-      // sign (one from 1/2); otherwise the k = 1075 - e fraction bits
-      // cleared and one unit of the lowest integral bit added to the
-      // magnitude where they are at least half of it (a carry into the
-      // exponent is right).
-      Value *X = A[0];
-      Value *E = B.CreateAnd(B.CreateLShr(X, 52), B.getInt64(0x7ff));
-      Value *Mag = B.CreateAnd(X, B.getInt64(AbsMask));
-      Value *Sign = B.CreateAnd(X, B.getInt64(SignBit));
-      Value *EC = B.CreateBinaryIntrinsic(
-          Intrinsic::umin,
-          B.CreateBinaryIntrinsic(Intrinsic::umax, E, B.getInt64(1023)),
-          B.getInt64(1074));
-      Value *Unit = B.CreateShl(B.getInt64(1), B.CreateSub(B.getInt64(1075), EC));
-      Value *Low = B.CreateSub(Unit, B.getInt64(1));
-      Value *Frac = B.CreateAnd(X, Low);
-      Value *T = B.CreateAnd(X, B.CreateNot(Low));
-      Value *Up = B.CreateICmpUGE(Frac, B.CreateLShr(Unit, 1));
-      Value *Mid = B.CreateAdd(T, B.CreateSelect(Up, Unit, B.getInt64(0)));
-      Value *Small = B.CreateSelect(
-          B.CreateICmpUGE(Mag, B.getInt64(0x3fe0000000000000ull)),
-          B.CreateOr(Sign, B.getInt64(0x3ff0000000000000ull)), Sign);
-      Value *Big = B.CreateSelect(
-          B.CreateICmpUGT(Mag, B.getInt64(0x7ff0000000000000ull)),
-          B.CreateOr(X, B.getInt64(0x0008000000000000ull)), X);
-      R = B.CreateSelect(B.CreateICmpUGE(E, B.getInt64(1075)), Big,
-                         B.CreateSelect(B.CreateICmpULT(E, B.getInt64(1023)),
-                                        Small, Mid));
-    } else if (B2 == "roundeven")
-      R = Lib("__air_f64_roundeven", I64, {A[0]});
-    else if (B2 == "rint" || B2 == "nearbyint") {
-      // In the rounding direction.
-      R = Lib("__air_f64_roundeven", I64, {A[0]});
-      if (!Nearest)
-        R = RoundingMode == 0 ? Trunc(A[0])
-            : RoundingMode == 2 ? Ceil(A[0])
-                                : Floor(A[0]);
-    } else if (B2 == "minnum" || B2 == "maxnum" || B2 == "minimum" ||
-               B2 == "maximum" || B2 == "minimumnum" || B2 == "maximumnum") {
-      // On the bits: x ^ ((x >> 63) & 0x7fff...) orders doubles as signed
-      // integers (-0 below +0, as minimum / maximum need and minnum / maxnum
-      // allow). A NaN operand: minimum / maximum return it (quiet), the
-      // other forms the other operand.
-      bool Min = B2.starts_with("min");
-      Value *X = A[0], *Y = A[1];
-      auto Key = [&](Value *V) {
-        return B.CreateXor(
-            V, B.CreateAnd(B.CreateAShr(V, 63), B.getInt64(AbsMask)));
-      };
-      Value *PickX = Min ? B.CreateICmpSLT(Key(X), Key(Y))
-                         : B.CreateICmpSGT(Key(X), Key(Y));
-      Value *XNaN = IsNaN(X), *YNaN = IsNaN(Y);
-      R = B.CreateSelect(PickX, X, Y);
-      Value *Quiet = B.getInt64(0x0008000000000000ull);
-      if (B2 == "minimum" || B2 == "maximum") {
-        R = B.CreateSelect(YNaN, B.CreateOr(Y, Quiet), R);
-        R = B.CreateSelect(XNaN, B.CreateOr(X, Quiet), R);
-      } else {
-        R = B.CreateSelect(YNaN, X, R);
-        R = B.CreateSelect(XNaN, Y, R);
-      }
-    } else if (B2 == "fcmp") {
-      Value *Uno = Bool(Lib("__air_f64_unord", I32, {A[0], A[1]}));
-      Value *Eq = Bool(Lib("__air_f64_eq", I32, {A[0], A[1]}));
-      Value *Lt = Bool(Lib("__air_f64_lt", I32, {A[0], A[1]}));
-      Value *Gt = Bool(Lib("__air_f64_lt", I32, {A[1], A[0]}));
-      switch (Pred()) {
-      case CmpInst::FCMP_FALSE: R = B.getFalse(); break;
-      case CmpInst::FCMP_OEQ: R = Eq; break;
-      case CmpInst::FCMP_OGT: R = Gt; break;
-      case CmpInst::FCMP_OGE: R = B.CreateOr(Gt, Eq); break;
-      case CmpInst::FCMP_OLT: R = Lt; break;
-      case CmpInst::FCMP_OLE: R = B.CreateOr(Lt, Eq); break;
-      case CmpInst::FCMP_ONE: R = B.CreateOr(Lt, Gt); break;
-      case CmpInst::FCMP_ORD: R = B.CreateNot(Uno); break;
-      case CmpInst::FCMP_UNO: R = Uno; break;
-      case CmpInst::FCMP_UEQ: R = B.CreateOr(Uno, Eq); break;
-      case CmpInst::FCMP_UGT: R = B.CreateOr(Uno, Gt); break;
-      case CmpInst::FCMP_UGE: R = B.CreateNot(Lt); break;
-      case CmpInst::FCMP_ULT: R = B.CreateOr(Uno, Lt); break;
-      case CmpInst::FCMP_ULE: R = B.CreateNot(Gt); break;
-      case CmpInst::FCMP_UNE: R = B.CreateNot(Eq); break;
-      case CmpInst::FCMP_TRUE: R = B.getTrue(); break;
-      default: break;
-      }
-    } else if ((B2 == "fptosi" || B2 == "fptoui") && Ret->isIntegerTy() &&
-               Ret->getIntegerBitWidth() <= 32) {
-      // Saturating, NaN to 0, in 32-bit integer operations: the top 32 bits
-      // of the significand (leading one at bit 31) shifted down by 31 - e
-      // for an unbiased exponent e in [0, 31]; 0 below, the limit above.
-      bool Signed = B2 == "fptosi";
-      unsigned W = Ret->getIntegerBitWidth();
-      // With the air.round mark of replaceOperations (the value was rounded
-      // to nearest even, down or up before), the conversion rounds itself
-      // from the bits it shifts out.
-      enum { RTZ, RNE, RDown, RUp } Mode = RTZ;
-      if (auto P = Part("round:"))
-        Mode = *P == "rne" ? RNE : *P == "down" ? RDown : RUp;
-      Value *X0 = A[0];
-      Value *Wrap = B.getFalse();
-      Value *Hi = B.CreateTrunc(B.CreateLShr(X0, 32), I32);
-      Value *Lo = B.CreateTrunc(X0, I32);
-      Value *Neg = B.CreateICmpSLT(Hi, B.getInt32(0));
-      Value *E = B.CreateSub(B.CreateAnd(B.CreateLShr(Hi, 20), 0x7ff),
-                             B.getInt32(1023));
-      Value *M =
-          B.CreateOr(B.CreateOr(B.CreateShl(Hi, 11), B.CreateLShr(Lo, 21)),
-                     B.getInt32(0x80000000u));
-      Value *Mag = B.CreateSelect(
-          B.CreateICmpULE(E, B.getInt32(31)),
-          B.CreateLShr(M, B.CreateAnd(B.CreateSub(B.getInt32(31), E), 31)),
-          B.getInt32(0));
-      if (Mode != RTZ) {
-        // the bits shifted out, top-aligned (shift s = 31 - e, s = 32 for
-        // e = -1, everything for e < -1), the 21 low bits of the
-        // significand below them
-        Value *S = B.CreateSub(B.getInt32(31), E);
-        Value *InRange = B.CreateICmpULE(B.CreateAdd(E, B.getInt32(1)),
-                                         B.getInt32(32)); // e in [-1, 31]
-        // (s = 0, e = 31: nothing of the top word shifted out, the 21 low
-        // bits the fraction, guard bit first)
-        Value *S0 = B.CreateICmpEQ(S, B.getInt32(0));
-        Value *Out = B.CreateSelect(
-            S0, B.CreateShl(Lo, 11),
-            B.CreateShl(M, B.CreateAnd(B.CreateSub(B.getInt32(32), S), 31)));
-        Value *LoBits = B.CreateAnd(
-            B.CreateNot(S0),
-            B.CreateICmpNE(B.CreateAnd(Lo, 0x1fffff), B.getInt32(0)));
-        Value *NonZero = B.CreateICmpNE(B.CreateAnd(X0, B.getInt64(AbsMask)),
-                                        B.getInt64(0));
-        Value *Inc;
-        if (Mode == RNE) {
-          // e < -1: |x| < 1/2, to zero
-          Value *Guard = B.CreateAnd(
-              InRange, B.CreateICmpSLT(Out, B.getInt32(0)));
-          Value *Sticky = B.CreateOr(
-              B.CreateICmpNE(B.CreateShl(Out, 1), B.getInt32(0)), LoBits);
-          Value *Odd = B.CreateTrunc(Mag, B.getInt1Ty());
-          Inc = B.CreateAnd(Guard, B.CreateOr(Sticky, Odd));
-        } else {
-          // inexact: bits shifted out, or (e < -1) any nonzero value
-          Value *Inexact = B.CreateSelect(
-              InRange,
-              B.CreateOr(B.CreateICmpNE(Out, B.getInt32(0)), LoBits),
-              B.CreateAnd(NonZero, B.CreateICmpSLT(E, B.getInt32(0))));
-          Inc = B.CreateAnd(Inexact, Mode == RDown ? Neg : B.CreateNot(Neg));
-        }
-        // (2^32 - 1 rounded up: past every limit)
-        Wrap = B.CreateAnd(Inc, B.CreateICmpEQ(Mag, B.getInt32(-1)));
-        Mag = B.CreateAdd(Mag, B.CreateZExt(Inc, I32));
-      }
-      Value *Over = B.CreateOr(B.CreateICmpSGT(E, B.getInt32(31)), Wrap);
-      Value *NaN = IsNaN(X0);
-      Value *Lim;
-      if (Signed) {
-        uint32_t Max = uint32_t(APInt::getSignedMaxValue(W).getZExtValue());
-        Lim = B.CreateSelect(Neg, B.getInt32(Max + 1), B.getInt32(Max));
-      } else {
-        Lim = B.getInt32(uint32_t(APInt::getMaxValue(W).getZExtValue()));
-      }
-      Value *C = B.CreateSelect(
-          Over, Lim, B.CreateBinaryIntrinsic(Intrinsic::umin, Mag, Lim));
-      C = Signed ? B.CreateSelect(Neg, B.CreateNeg(C), C)
-                 : B.CreateSelect(Neg, B.getInt32(0), C);
-      R = B.CreateTrunc(B.CreateSelect(NaN, B.getInt32(0), C), Ret);
-    } else if ((B2 == "fptosi" || B2 == "fptoui") && Ret->isIntegerTy() &&
-               Ret->getIntegerBitWidth() <= 64) {
-      // Saturating, NaN to 0 (llvm.fpto[su]i.sat; out of range values are
-      // poison for the instructions).
-      bool Signed = B2 == "fptosi";
-      R = Lib(Signed ? "__air_f64_to_i64" : "__air_f64_to_u64", I64, {A[0]});
-      // With the air.round mark (see the 32-bit form), the truncated value
-      // and a unit more in magnitude from the fraction's bits: a value with
-      // a fraction is below 2^52, so the unit never overflows.
-      StringRef RMode = Part("round:").value_or("");
-      if (!RMode.empty()) {
-        Value *X = A[0];
-        Value *Neg = B.CreateICmpSLT(X, B.getInt64(0));
-        Value *Ex = B.CreateAnd(B.CreateLShr(X, 52), 0x7ff);
-        // e = Ex - 1023; the fraction has 52 - e bits for e in [0, 51]
-        Value *Mant = B.CreateOr(B.CreateAnd(X, B.getInt64(0xfffffffffffffull)),
-                                 B.getInt64(1ull << 52));
-        Value *Frac0 = B.CreateICmpULT(Ex, B.getInt64(1023)); // |x| < 1
-        Value *HasFrac = B.CreateICmpULT(Ex, B.getInt64(1075)); // e < 52
-        Value *FB = B.CreateSub(B.getInt64(1075), Ex);          // 52 - e
-        Value *FBc = B.CreateAnd(FB, 63);
-        Value *FMask = B.CreateSub(B.CreateShl(B.getInt64(1), FBc), B.getInt64(1));
-        Value *Frac = B.CreateAnd(Mant, FMask);
-        Value *Half = B.CreateLShr(B.CreateAdd(FMask, B.getInt64(1)), 1);
-        Value *NonZero = B.CreateICmpNE(B.CreateAnd(X, B.getInt64(AbsMask)),
-                                        B.getInt64(0));
-        Value *NaN = IsNaN(X);
-        Value *Inc;
-        if (RMode == "rne") {
-          // |x| < 1: a unit where |x| > 1/2 (e = -1 and a nonzero fraction
-          // below the leading one)
-          Value *Small = B.CreateAnd(
-              B.CreateICmpEQ(Ex, B.getInt64(1022)),
-              B.CreateICmpNE(B.CreateAnd(X, B.getInt64(0xfffffffffffffull)),
-                             B.getInt64(0)));
-          Value *Odd = B.CreateICmpNE(
-              B.CreateAnd(B.CreateLShr(Mant, FBc), B.getInt64(1)),
-              B.getInt64(0));
-          Value *Above = B.CreateICmpUGT(Frac, Half);
-          Value *Tie = B.CreateAnd(B.CreateICmpEQ(Frac, Half), Odd);
-          Value *Big = B.CreateAnd(HasFrac, B.CreateOr(Above, Tie));
-          Inc = B.CreateSelect(Frac0, Small, Big);
-        } else {
-          Value *Inexact = B.CreateSelect(
-              Frac0, NonZero,
-              B.CreateAnd(HasFrac, B.CreateICmpNE(Frac, B.getInt64(0))));
-          Inc = B.CreateAnd(Inexact,
-                            RMode == "down" ? Neg : B.CreateNot(Neg));
-        }
-        Inc = B.CreateAnd(Inc, B.CreateNot(NaN));
-        Value *Unit = B.CreateZExt(Inc, I64);
-        R = Signed ? B.CreateSelect(Neg, B.CreateSub(R, Unit), B.CreateAdd(R, Unit))
-                   : B.CreateSelect(Neg, R, B.CreateAdd(R, Unit));
-      }
-      unsigned W = Ret->getIntegerBitWidth();
-      if (W < 64) {
-        R = Signed
-                ? B.CreateBinaryIntrinsic(
-                      Intrinsic::smax,
-                      B.CreateBinaryIntrinsic(
-                          Intrinsic::smin, R,
-                          B.getInt64(APInt::getSignedMaxValue(W).getSExtValue())),
-                      B.getInt64(APInt::getSignedMinValue(W).getSExtValue()))
-                : B.CreateBinaryIntrinsic(
-                      Intrinsic::umin, R,
-                      B.getInt64(APInt::getMaxValue(W).getZExtValue()));
-        R = B.CreateTrunc(R, Ret);
-      }
-    } else if ((B2 == "sitofp" || B2 == "uitofp") &&
-               A[0]->getType()->getIntegerBitWidth() <= 32) {
-      bool Signed = B2 == "sitofp";
-      // Exact, from 32-bit integer operations: the magnitude normalized by
-      // its leading zeros (exponent 1054 - zeros), the bits below the
-      // leading one split between the two words.
-      Value *X = Signed ? B.CreateSExt(A[0], I32) : B.CreateZExt(A[0], I32);
-      Value *Neg = Signed ? B.CreateICmpSLT(X, B.getInt32(0)) : B.getFalse();
-      Value *Mag = Signed ? B.CreateSelect(Neg, B.CreateNeg(X), X) : X;
-      Value *LZ = B.CreateAnd(
-          B.CreateBinaryIntrinsic(Intrinsic::ctlz, Mag, B.getFalse()), 31);
-      Value *F = B.CreateShl(B.CreateShl(Mag, LZ), 1);
-      Value *HiW = B.CreateOr(
-          B.CreateOr(B.CreateShl(B.CreateSub(B.getInt32(1054), LZ), 20),
-                     B.CreateLShr(F, 12)),
-          B.CreateSelect(Neg, B.getInt32(0x80000000u), B.getInt32(0)));
-      Value *Bits = B.CreateOr(B.CreateShl(B.CreateZExt(HiW, I64), 32),
-                               B.CreateZExt(B.CreateShl(F, 20), I64));
-      R = B.CreateSelect(B.CreateICmpEQ(Mag, B.getInt32(0)), B.getInt64(0),
-                         Bits);
-    } else if ((B2 == "sitofp" || B2 == "uitofp") &&
-               A[0]->getType()->getIntegerBitWidth() <= 64) {
-      bool Signed = B2 == "sitofp";
-      Value *X = Signed ? B.CreateSExt(A[0], I64) : B.CreateZExt(A[0], I64);
-      // An integer of at most 53 bits is a double exactly, in every rounding:
-      // built inline from its leading zeros (sign, exponent 1086 - zeros, the
-      // bits below the leading one) instead of the library's 64-bit
-      // conversion (texel channels and texture sizes in the texture sampler).
-      const DataLayout &DL = B.GetInsertBlock()->getModule()->getDataLayout();
-      bool Fits = Signed ? ComputeNumSignBits(X, DL) >= 12
-                         : computeKnownBits(X, DL).countMinLeadingZeros() >= 11;
-      if (Fits) {
-        Value *Neg = Signed ? B.CreateICmpSLT(X, B.getInt64(0)) : B.getFalse();
-        Value *Mag = Signed ? B.CreateSelect(Neg, B.CreateNeg(X), X) : X;
-        Value *LZ = B.CreateBinaryIntrinsic(Intrinsic::ctlz, Mag, B.getTrue());
-        // the leading one shifted out: (Mag << LZ) << 1, then the top 52 bits
-        Value *Frac = B.CreateLShr(B.CreateShl(B.CreateShl(Mag, LZ), 1), 12);
-        Value *Exp = B.CreateShl(B.CreateSub(B.getInt64(1086), LZ), 52);
-        Value *Bits = B.CreateOr(B.CreateOr(Exp, Frac),
-                                 B.CreateSelect(Neg, B.getInt64(SignBit),
-                                                B.getInt64(0)));
-        R = B.CreateSelect(B.CreateICmpEQ(Mag, B.getInt64(0)), B.getInt64(0),
-                           Bits);
-      } else {
-        R = RLib(Signed ? "__air_f64_from_i64" : "__air_f64_from_u64", I64,
-                 {X});
-      }
-    } else if (B2 == "fpext") {
-      Value *X = A[0];
-      if (X->getType()->isBFloatTy())
-        X = bf16ToF32(B, X);
-      else if (!X->getType()->isFloatTy())
-        X = B.CreateFPExt(X, F32);
-      R = Lib("__air_f64_from_f32", I64, {B.CreateBitCast(X, I32)});
-    } else if (B2 == "fptrunc") {
-      // Rounded once, to the result's format.
-      if (Ret->isFloatTy())
-        R = B.CreateBitCast(RLib("__air_f64_to_f32", I32, {A[0]}), F32);
-      else if (Ret->isHalfTy() || Ret->isBFloatTy())
-        R = B.CreateBitCast(
-            B.CreateTrunc(Lib(Ret->isHalfTy() ? "__air_f64_to_f16_r"
-                                              : "__air_f64_to_bf16_r",
-                              I32, {A[0], Rounding}),
-                          B.getInt16Ty()),
-            Ret);
-    }
+    Value *R = doublePrecision();
     if (!R)
-      return NoEmulation();
-    return Fin(R);
+      return noEmulation();
+    return fin(R);
   }
+  otherFormat();
+}
 
+void EmulateF64::EmulationBody::ieee32(StringRef Name) {
+  // The hardware's result where no operand is a denormal and the result is
+  // normal (an exponent field that is not zero: also infinities and NaNs),
+  // where flushing changes nothing; else soft-f64 on the exact operands,
+  // rounded to odd (toward zero, the last bit set where rounding away from
+  // zero differs) and then to nearest f32, which rounds once (53 >= 24 + 2
+  // bits).
+  auto Bits = [&](Value *V) { return B.CreateBitCast(V, I32); };
+  Value *Fast;
+  if (Name == "div.approx") {
+    FastMathFlags FMF;
+    FMF.setApproxFunc();
+    FMF.setAllowReciprocal();
+    Fast = B.CreateFDivFMF(A[0], A[1], FMF);
+  } else if (!(Fast = plainIEEEF32(B, Name, A))) {
+    return noEmulation();
+  }
+  // (an operand is denormal when its magnitude's bits minus one, unsigned,
+  // are below 0x7fffff: one minimum over the operands and one comparison,
+  // where testing each operand's exponent and fraction made a loop of f32
+  // operations six times slower on the M2 Max)
+  Value *Least = nullptr;
+  for (Value *X : A) {
+    Value *M = B.CreateSub(B.CreateAnd(Bits(X), 0x7fffffff), B.getInt32(1));
+    Least = Least ? B.CreateBinaryIntrinsic(Intrinsic::umin, Least, M) : M;
+  }
+  Value *Ok = B.CreateAnd(
+      B.CreateICmpNE(B.CreateAnd(Bits(Fast), 0x7f800000), B.getInt32(0)),
+      B.CreateICmpUGE(Least, B.getInt32(0x7fffff)));
+  BasicBlock *Zero = BasicBlock::Create(Ctx, "ieee32.zero", &F);
+  BasicBlock *Slow = BasicBlock::Create(Ctx, "ieee32.slow", &F);
+  BasicBlock *Done = BasicBlock::Create(Ctx, "ieee32.done", &F);
+  BasicBlock *FastEnd = B.GetInsertBlock();
+  B.CreateCondBr(Ok, Done, Zero);
+  // A zero result the hardware computed exactly (no denormal operand): a
+  // product with a zero factor, a quotient of zero, the root of zero, or a
+  // sum of operands whose nonzero results would all be normal (exponent
+  // fields of at least 24: their smallest nonzero difference is 2^-126).
+  // Without this test every zero result went to soft-f64, 24-30 times the
+  // hardware's time on the M2 Max (convolutions, padding, ReLU outputs).
+  B.SetInsertPoint(Zero);
+  auto IsZero = [&](Value *X) {
+    return B.CreateICmpEQ(B.CreateAnd(Bits(X), 0x7fffffff), B.getInt32(0));
+  };
+  Value *NoDenormal = B.CreateICmpUGE(Least, B.getInt32(0x7fffff));
+  StringRef Base = Name.split('.').first;
+  Value *Exact;
+  if (Base == "mul" || Base == "fma")
+    Exact = B.CreateOr(IsZero(A[0]), IsZero(A[1]));
+  else if (Base == "div")
+    Exact = B.CreateAnd(IsZero(A[0]), B.CreateNot(IsZero(A[1])));
+  else if (Base == "sqrt")
+    Exact = IsZero(A[0]);
+  else {
+    Exact = B.getTrue();
+    for (Value *X : A) {
+      Value *E = B.CreateLShr(B.CreateAnd(Bits(X), 0x7f800000), 23);
+      Exact = B.CreateAnd(
+          Exact, B.CreateOr(IsZero(X), B.CreateICmpUGE(E, B.getInt32(24))));
+    }
+  }
+  Value *ExactZero = B.CreateAnd(B.CreateAnd(IsZero(Fast), NoDenormal), Exact);
+  B.CreateCondBr(ExactZero, Done, Slow);
+  B.SetInsertPoint(Slow);
+  SmallVector<Value *, 4> D;
+  for (Value *X : A)
+    D.push_back(lib("__air_f64_from_f32", I64, {Bits(X)}));
+  // (div.approx: its exact result where a denormal is involved, as div's)
+  std::string Lname = ("__air_f64_" + Name.split('.').first + "_r").str();
+  auto Call = [&](Value *Rounding) {
+    SmallVector<Value *, 4> Args(D);
+    Args.push_back(Rounding);
+    return lib(Lname, I64, Args);
+  };
+  Value *TZ = Call(B.getInt32(0));
+  Value *Away = Call(B.CreateSelect(B.CreateICmpSLT(TZ, B.getInt64(0)),
+                                    B.getInt32(3), B.getInt32(2)));
+  Value *Odd = B.CreateOr(TZ, B.CreateZExt(B.CreateICmpNE(TZ, Away), I64));
+  // (the paths meet on the bits: a flushing GPU may flush a float on its
+  // way through a phi)
+  Value *SlowR = lib("__air_f64_to_f32_r", I32, {Odd, B.getInt32(1)});
+  BasicBlock *SlowEnd = B.GetInsertBlock();
+  B.CreateBr(Done);
+  B.SetInsertPoint(FastEnd->getTerminator());
+  Value *FastBits = Bits(Fast);
+  B.SetInsertPoint(Done);
+  PHINode *P = B.CreatePHI(I32, 3);
+  P->addIncoming(FastBits, FastEnd);
+  P->addIncoming(FastBits, Zero);
+  P->addIncoming(SlowR, SlowEnd);
+  return fin(B.CreateBitCast(P, F32));
+}
+
+void EmulateF64::EmulationBody::atomic(StringRef RMW) {
+  // A double precision read-modify-write as a compare-exchange loop of its
+  // bits, with the operation in soft-f64 (LLVM's 64-bit cmpxchg, which
+  // the AIR consumers have or emulate).
+  unsigned Order = 0, Alignment = 8;
+  if (Parts.size() != 5 || Parts[2].getAsInteger(10, Order) ||
+      Parts[4].getAsInteger(10, Alignment) || A.size() != 2 ||
+      !is_contained({"fadd", "fsub", "fmax", "fmin", "xchg"}, RMW))
+    return noEmulation();
+  Value *Ptr = A[0], *X = A[1];
+  auto Ordering = AtomicOrdering(Order);
+  SyncScope::ID Scope = Ctx.getOrInsertSyncScopeID(Parts[3]);
+  if (RMW == "xchg")
+    return fin(B.CreateAtomicRMW(AtomicRMWInst::Xchg, Ptr, X, Align(Alignment),
+                                 Ordering, Scope));
+  Value *Init = B.CreateAlignedLoad(I64, Ptr, Align(Alignment), true);
+  BasicBlock *Loop = BasicBlock::Create(Ctx, "loop", &F);
+  BasicBlock *Done = BasicBlock::Create(Ctx, "done", &F);
+  B.CreateBr(Loop);
+  B.SetInsertPoint(Loop);
+  PHINode *Old = B.CreatePHI(I64, 2);
+  Old->addIncoming(Init, BB);
+  Value *New;
+  if (RMW == "fadd" || RMW == "fsub") {
+    New = lib(RMW == "fadd" ? "__air_f64_add" : "__air_f64_sub", I64, {Old, X});
+  } else {
+    // maxnum / minnum: the other operand of a NaN.
+    Value *Lt = B.CreateICmpNE(lib("__air_f64_lt", I32,
+                                   RMW == "fmin" ? ArrayRef<Value *>{X, Old}
+                                                 : ArrayRef<Value *>{Old, X}),
+                               B.getInt32(0));
+    Value *OldNaN =
+        B.CreateICmpNE(lib("__air_f64_unord", I32, {Old, Old}), B.getInt32(0));
+    New = B.CreateSelect(B.CreateOr(Lt, OldNaN), X, Old);
+  }
+  AtomicCmpXchgInst *CX =
+      B.CreateAtomicCmpXchg(Ptr, Old, New, Align(Alignment), Ordering,
+                            AtomicOrdering::Monotonic, Scope);
+  Value *Loaded = B.CreateExtractValue(CX, 0);
+  Old->addIncoming(Loaded, Loop);
+  B.CreateCondBr(B.CreateExtractValue(CX, 1), Done, Loop);
+  B.SetInsertPoint(Done);
+  return fin(Loaded);
+}
+
+Value *EmulateF64::EmulationBody::doublePrecision() {
+  B2 = Base.starts_with("fcmp") ? "fcmp" : Base;
+  if (B2 == "fadd")
+    return rlib("__air_f64_add", I64, {A[0], A[1]});
+  if (B2 == "fsub")
+    return rlib("__air_f64_sub", I64, {A[0], A[1]});
+  if (B2 == "fmul")
+    return rlib("__air_f64_mul", I64, {A[0], A[1]});
+  if (B2 == "fdiv")
+    return rlib("__air_f64_div", I64, {A[0], A[1]});
+  if (B2 == "fma" || B2 == "fmuladd")
+    return rlib("__air_f64_fma", I64, {A[0], A[1], A[2]});
+  if (B2 == "frem")
+    return fmodBits(B, A[0], A[1]);
+  if (B2 == "is" && Ret->isIntegerTy(1) && A.size() == 2)
+    return isFPClass();
+  if (B2 == "powi" && A.size() == 2 && A[1]->getType()->isIntegerTy())
+    return powi();
+  if (B2 == "sqrt")
+    return rlib("__air_f64_sqrt", I64, {A[0]});
+  if (B2 == "fneg")
+    return B.CreateXor(A[0], B.getInt64(SignBit));
+  if (B2 == "fabs")
+    return B.CreateAnd(A[0], B.getInt64(AbsMask));
+  if (B2 == "copysign")
+    return B.CreateOr(B.CreateAnd(A[0], B.getInt64(AbsMask)),
+                      B.CreateAnd(A[1], B.getInt64(SignBit)));
+  if (B2 == "canonicalize")
+    return A[0];
+  if (B2 == "floor")
+    return floorBits(A[0]);
+  if (B2 == "ceil")
+    return ceilBits(A[0]);
+  if (B2 == "trunc")
+    return truncBits(A[0]);
+  if (B2 == "round")
+    return round();
+  if (B2 == "roundeven")
+    return lib("__air_f64_roundeven", I64, {A[0]});
+  if (B2 == "rint" || B2 == "nearbyint") {
+    Value *R = nullptr;
+    // In the rounding direction.
+    R = lib("__air_f64_roundeven", I64, {A[0]});
+    if (!Nearest)
+      R = RoundingMode == 0   ? truncBits(A[0])
+          : RoundingMode == 2 ? ceilBits(A[0])
+                              : floorBits(A[0]);
+    return R;
+  }
+  if (B2 == "minnum" || B2 == "maxnum" || B2 == "minimum" || B2 == "maximum" ||
+      B2 == "minimumnum" || B2 == "maximumnum")
+    return minMax();
+  if (B2 == "fcmp")
+    return fcmp();
+  if ((B2 == "fptosi" || B2 == "fptoui") && Ret->isIntegerTy() &&
+      Ret->getIntegerBitWidth() <= 32)
+    return fpToInt32();
+  if ((B2 == "fptosi" || B2 == "fptoui") && Ret->isIntegerTy() &&
+      Ret->getIntegerBitWidth() <= 64)
+    return fpToInt64();
+  if ((B2 == "sitofp" || B2 == "uitofp") &&
+      A[0]->getType()->getIntegerBitWidth() <= 32)
+    return intToFP32();
+  if ((B2 == "sitofp" || B2 == "uitofp") &&
+      A[0]->getType()->getIntegerBitWidth() <= 64)
+    return intToFP64();
+  Value *R = nullptr;
+  if (B2 == "fpext") {
+    Value *X = A[0];
+    if (X->getType()->isBFloatTy())
+      X = bf16ToF32(B, X);
+    else if (!X->getType()->isFloatTy())
+      X = B.CreateFPExt(X, F32);
+    R = lib("__air_f64_from_f32", I64, {B.CreateBitCast(X, I32)});
+  } else if (B2 == "fptrunc") {
+    // Rounded once, to the result's format.
+    if (Ret->isFloatTy())
+      R = B.CreateBitCast(rlib("__air_f64_to_f32", I32, {A[0]}), F32);
+    else if (Ret->isHalfTy() || Ret->isBFloatTy())
+      R = B.CreateBitCast(
+          B.CreateTrunc(lib(Ret->isHalfTy() ? "__air_f64_to_f16_r"
+                                            : "__air_f64_to_bf16_r",
+                            I32, {A[0], Rounding}),
+                        B.getInt16Ty()),
+          Ret);
+  }
+  return R;
+}
+
+Value *EmulateF64::EmulationBody::isFPClass() {
+  Value *R = nullptr;
+  // llvm.is.fpclass: the classes of the bits, each where the test mask
+  // (A[1], an immediate) has it.
+  Value *X = A[0];
+  Value *Abs = B.CreateAnd(X, B.getInt64(AbsMask));
+  Value *Neg = B.CreateICmpSLT(X, B.getInt64(0));
+  const uint64_t Inf = 0x7ff0000000000000ull;
+  Value *NaN = B.CreateICmpUGT(Abs, B.getInt64(Inf));
+  Value *QNaN = B.CreateICmpUGE(Abs, B.getInt64(0x7ff8000000000000ull));
+  Value *IsInf = B.CreateICmpEQ(Abs, B.getInt64(Inf));
+  Value *Zero = B.CreateICmpEQ(Abs, B.getInt64(0));
+  Value *Sub = B.CreateAnd(B.CreateNot(Zero),
+                           B.CreateICmpULT(Abs, B.getInt64(1ull << 52)));
+  Value *Normal = B.CreateAnd(B.CreateICmpUGE(Abs, B.getInt64(1ull << 52)),
+                              B.CreateICmpULT(Abs, B.getInt64(Inf)));
+  Value *Pos = B.CreateNot(Neg);
+  // in FPClassTest's order: sNaN, qNaN, -inf, -normal, -subnormal, -0,
+  // +0, +subnormal, +normal, +inf
+  Value *Classes[] = {B.CreateAnd(NaN, B.CreateNot(QNaN)),
+                      QNaN,
+                      B.CreateAnd(IsInf, Neg),
+                      B.CreateAnd(Normal, Neg),
+                      B.CreateAnd(Sub, Neg),
+                      B.CreateAnd(Zero, Neg),
+                      B.CreateAnd(Zero, Pos),
+                      B.CreateAnd(Sub, Pos),
+                      B.CreateAnd(Normal, Pos),
+                      B.CreateAnd(IsInf, Pos)};
+  // A test of classes the same for both signs and adjacent in magnitude
+  // (zero, subnormal, normal, infinity, sNaN, qNaN: the ranges of |x|
+  // [0], [1, 2^52), [2^52, inf), [inf], (inf, 2^63 - 2^51), [2^63 -
+  // 2^51, 2^63)): one range test of |x|.
+  unsigned Test = 0;
+  bool Known = false;
+  if (auto P = part("test:"))
+    Known = !P->getAsInteger(10, Test);
+  // the classes by magnitude, as (negative, positive) FPClassTest bits
+  const std::pair<unsigned, unsigned> ByMagnitude[] = {
+      {fcNegZero, fcPosZero},     {fcNegSubnormal, fcPosSubnormal},
+      {fcNegNormal, fcPosNormal}, {fcNegInf, fcPosInf},
+      {fcSNan, fcSNan},           {fcQNan, fcQNan}};
+  const uint64_t Lower[] = {
+      0, 1, 1ull << 52, Inf, Inf + 1, 0x7ff8000000000000ull, 1ull << 63};
+  int First = -1, Last = -1;
+  bool Symmetric = Known && (Test & ~unsigned(fcAllFlags)) == 0;
+  for (auto [K, NP] : enumerate(ByMagnitude)) {
+    bool N = Test & NP.first, P = Test & NP.second;
+    if (N != P)
+      Symmetric = false;
+    if (P) {
+      if (First < 0)
+        First = K;
+      else if (Last != int(K) - 1)
+        Symmetric = false;
+      Last = K;
+    }
+  }
+  if (Known && Test == 0) {
+    R = B.getFalse();
+  } else if (Symmetric && First >= 0) {
+    uint64_t Lo = Lower[First], Hi = Lower[Last + 1]; // [Lo, Hi)
+    if (Lo == 0)
+      R = B.CreateICmpULT(Abs, B.getInt64(Hi));
+    else if (Hi == (1ull << 63)) // up to the largest NaN
+      R = B.CreateICmpUGE(Abs, B.getInt64(Lo));
+    else if (Hi - Lo == 1)
+      R = B.CreateICmpEQ(Abs, B.getInt64(Lo));
+    else
+      R = B.CreateICmpULT(B.CreateSub(Abs, B.getInt64(Lo)),
+                          B.getInt64(Hi - Lo));
+  } else {
+    R = B.getFalse();
+    for (auto [K, C] : enumerate(Classes))
+      R = B.CreateOr(R, B.CreateAnd(C, B.CreateTrunc(B.CreateLShr(A[1], K),
+                                                     B.getInt1Ty())));
+  }
+  return R;
+}
+
+Value *EmulateF64::EmulationBody::powi() {
+  // compiler-rt's __powidf2: r = 1; for |n|: r *= x where the bit is
+  // set, x *= x while bits remain; 1 / r for a negative n.
+  Function *Fn = B.GetInsertBlock()->getParent();
+  BasicBlock *Entry = B.GetInsertBlock();
+  BasicBlock *Loop = BasicBlock::Create(Ctx, "powi.loop", Fn);
+  BasicBlock *Done = BasicBlock::Create(Ctx, "powi.done", Fn);
+  Value *N = A[1];
+  Type *NT = N->getType();
+  Value *One = B.getInt64(0x3ff0000000000000ull);
+  B.CreateBr(Loop);
+  B.SetInsertPoint(Loop);
+  PHINode *RP = B.CreatePHI(I64, 2), *XP = B.CreatePHI(I64, 2),
+          *NP = B.CreatePHI(NT, 2);
+  RP->addIncoming(One, Entry);
+  XP->addIncoming(A[0], Entry);
+  NP->addIncoming(N, Entry);
+  // r *= x where the bit is set (a branch: the multiplication is long)
+  BasicBlock *MulBB = BasicBlock::Create(Ctx, "powi.mul", Fn);
+  BasicBlock *Step = BasicBlock::Create(Ctx, "powi.step", Fn);
+  B.CreateCondBr(B.CreateTrunc(NP, B.getInt1Ty()), MulBB, Step);
+  B.SetInsertPoint(MulBB);
+  Value *Prod = lib("__air_f64_mul", I64, {RP, XP});
+  B.CreateBr(Step);
+  B.SetInsertPoint(Step);
+  PHINode *RN = B.CreatePHI(I64, 2);
+  RN->addIncoming(Prod, MulBB);
+  RN->addIncoming(RP, Loop);
+  // n / 2 rounded toward zero, as C's
+  Value *Half = B.CreateSDiv(NP, ConstantInt::get(NT, 2));
+  BasicBlock *Next = BasicBlock::Create(Ctx, "powi.next", Fn);
+  B.CreateCondBr(B.CreateICmpEQ(Half, ConstantInt::get(NT, 0)), Done, Next);
+  B.SetInsertPoint(Next);
+  Value *XN = lib("__air_f64_mul", I64, {XP, XP});
+  B.CreateBr(Loop);
+  RP->addIncoming(RN, Next);
+  XP->addIncoming(XN, Next);
+  NP->addIncoming(Half, Next);
+  B.SetInsertPoint(Done);
+  Value *Recip = lib("__air_f64_div", I64, {One, RN});
+  return B.CreateSelect(B.CreateICmpSLT(N, ConstantInt::get(NT, 0)), Recip, RN);
+}
+
+Value *EmulateF64::EmulationBody::round() {
+  // Half way cases away from zero, on the bits: at or above 2^52 (or
+  // infinite) x itself (a NaN quieted); below 1 a zero or one of x's
+  // sign (one from 1/2); otherwise the k = 1075 - e fraction bits
+  // cleared and one unit of the lowest integral bit added to the
+  // magnitude where they are at least half of it (a carry into the
+  // exponent is right).
+  Value *X = A[0];
+  Value *E = B.CreateAnd(B.CreateLShr(X, 52), B.getInt64(0x7ff));
+  Value *Mag = B.CreateAnd(X, B.getInt64(AbsMask));
+  Value *Sign = B.CreateAnd(X, B.getInt64(SignBit));
+  Value *EC = B.CreateBinaryIntrinsic(
+      Intrinsic::umin,
+      B.CreateBinaryIntrinsic(Intrinsic::umax, E, B.getInt64(1023)),
+      B.getInt64(1074));
+  Value *Unit = B.CreateShl(B.getInt64(1), B.CreateSub(B.getInt64(1075), EC));
+  Value *Low = B.CreateSub(Unit, B.getInt64(1));
+  Value *Frac = B.CreateAnd(X, Low);
+  Value *T = B.CreateAnd(X, B.CreateNot(Low));
+  Value *Up = B.CreateICmpUGE(Frac, B.CreateLShr(Unit, 1));
+  Value *Mid = B.CreateAdd(T, B.CreateSelect(Up, Unit, B.getInt64(0)));
+  Value *Small =
+      B.CreateSelect(B.CreateICmpUGE(Mag, B.getInt64(0x3fe0000000000000ull)),
+                     B.CreateOr(Sign, B.getInt64(0x3ff0000000000000ull)), Sign);
+  Value *Big =
+      B.CreateSelect(B.CreateICmpUGT(Mag, B.getInt64(0x7ff0000000000000ull)),
+                     B.CreateOr(X, B.getInt64(0x0008000000000000ull)), X);
+  return B.CreateSelect(
+      B.CreateICmpUGE(E, B.getInt64(1075)), Big,
+      B.CreateSelect(B.CreateICmpULT(E, B.getInt64(1023)), Small, Mid));
+}
+
+Value *EmulateF64::EmulationBody::minMax() {
+  Value *R = nullptr;
+  // On the bits: x ^ ((x >> 63) & 0x7fff...) orders doubles as signed
+  // integers (-0 below +0, as minimum / maximum need and minnum / maxnum
+  // allow). A NaN operand: minimum / maximum return it (quiet), the
+  // other forms the other operand.
+  bool Min = B2.starts_with("min");
+  Value *X = A[0], *Y = A[1];
+  auto Key = [&](Value *V) {
+    return B.CreateXor(V,
+                       B.CreateAnd(B.CreateAShr(V, 63), B.getInt64(AbsMask)));
+  };
+  Value *PickX =
+      Min ? B.CreateICmpSLT(Key(X), Key(Y)) : B.CreateICmpSGT(Key(X), Key(Y));
+  Value *XNaN = isNaN(X), *YNaN = isNaN(Y);
+  R = B.CreateSelect(PickX, X, Y);
+  Value *Quiet = B.getInt64(0x0008000000000000ull);
+  if (B2 == "minimum" || B2 == "maximum") {
+    R = B.CreateSelect(YNaN, B.CreateOr(Y, Quiet), R);
+    R = B.CreateSelect(XNaN, B.CreateOr(X, Quiet), R);
+  } else {
+    R = B.CreateSelect(YNaN, X, R);
+    R = B.CreateSelect(XNaN, Y, R);
+  }
+  return R;
+}
+
+Value *EmulateF64::EmulationBody::fcmp() {
+  Value *R = nullptr;
+  Value *Uno = nonZero(lib("__air_f64_unord", I32, {A[0], A[1]}));
+  Value *Eq = nonZero(lib("__air_f64_eq", I32, {A[0], A[1]}));
+  Value *Lt = nonZero(lib("__air_f64_lt", I32, {A[0], A[1]}));
+  Value *Gt = nonZero(lib("__air_f64_lt", I32, {A[1], A[0]}));
+  switch (pred()) {
+  case CmpInst::FCMP_FALSE: R = B.getFalse(); break;
+  case CmpInst::FCMP_OEQ: R = Eq; break;
+  case CmpInst::FCMP_OGT: R = Gt; break;
+  case CmpInst::FCMP_OGE: R = B.CreateOr(Gt, Eq); break;
+  case CmpInst::FCMP_OLT: R = Lt; break;
+  case CmpInst::FCMP_OLE: R = B.CreateOr(Lt, Eq); break;
+  case CmpInst::FCMP_ONE: R = B.CreateOr(Lt, Gt); break;
+  case CmpInst::FCMP_ORD: R = B.CreateNot(Uno); break;
+  case CmpInst::FCMP_UNO: R = Uno; break;
+  case CmpInst::FCMP_UEQ: R = B.CreateOr(Uno, Eq); break;
+  case CmpInst::FCMP_UGT: R = B.CreateOr(Uno, Gt); break;
+  case CmpInst::FCMP_UGE: R = B.CreateNot(Lt); break;
+  case CmpInst::FCMP_ULT: R = B.CreateOr(Uno, Lt); break;
+  case CmpInst::FCMP_ULE: R = B.CreateNot(Gt); break;
+  case CmpInst::FCMP_UNE: R = B.CreateNot(Eq); break;
+  case CmpInst::FCMP_TRUE: R = B.getTrue(); break;
+  default: break;
+  }
+  return R;
+}
+
+Value *EmulateF64::EmulationBody::fpToInt32() {
+  // Saturating, NaN to 0, in 32-bit integer operations: the top 32 bits
+  // of the significand (leading one at bit 31) shifted down by 31 - e
+  // for an unbiased exponent e in [0, 31]; 0 below, the limit above.
+  bool Signed = B2 == "fptosi";
+  unsigned W = Ret->getIntegerBitWidth();
+  // With the air.round mark of replaceOperations (the value was rounded
+  // to nearest even, down or up before), the conversion rounds itself
+  // from the bits it shifts out.
+  enum { RTZ, RNE, RDown, RUp } Mode = RTZ;
+  if (auto P = part("round:"))
+    Mode = *P == "rne" ? RNE : *P == "down" ? RDown : RUp;
+  Value *X0 = A[0];
+  Value *Wrap = B.getFalse();
+  Value *Hi = B.CreateTrunc(B.CreateLShr(X0, 32), I32);
+  Value *Lo = B.CreateTrunc(X0, I32);
+  Value *Neg = B.CreateICmpSLT(Hi, B.getInt32(0));
+  Value *E =
+      B.CreateSub(B.CreateAnd(B.CreateLShr(Hi, 20), 0x7ff), B.getInt32(1023));
+  Value *M = B.CreateOr(B.CreateOr(B.CreateShl(Hi, 11), B.CreateLShr(Lo, 21)),
+                        B.getInt32(0x80000000u));
+  Value *Mag = B.CreateSelect(
+      B.CreateICmpULE(E, B.getInt32(31)),
+      B.CreateLShr(M, B.CreateAnd(B.CreateSub(B.getInt32(31), E), 31)),
+      B.getInt32(0));
+  if (Mode != RTZ) {
+    // the bits shifted out, top-aligned (shift s = 31 - e, s = 32 for
+    // e = -1, everything for e < -1), the 21 low bits of the
+    // significand below them
+    Value *S = B.CreateSub(B.getInt32(31), E);
+    Value *InRange = B.CreateICmpULE(B.CreateAdd(E, B.getInt32(1)),
+                                     B.getInt32(32)); // e in [-1, 31]
+    // (s = 0, e = 31: nothing of the top word shifted out, the 21 low
+    // bits the fraction, guard bit first)
+    Value *S0 = B.CreateICmpEQ(S, B.getInt32(0));
+    Value *Out = B.CreateSelect(
+        S0, B.CreateShl(Lo, 11),
+        B.CreateShl(M, B.CreateAnd(B.CreateSub(B.getInt32(32), S), 31)));
+    Value *LoBits =
+        B.CreateAnd(B.CreateNot(S0),
+                    B.CreateICmpNE(B.CreateAnd(Lo, 0x1fffff), B.getInt32(0)));
+    Value *NonZero =
+        B.CreateICmpNE(B.CreateAnd(X0, B.getInt64(AbsMask)), B.getInt64(0));
+    Value *Inc;
+    if (Mode == RNE) {
+      // e < -1: |x| < 1/2, to zero
+      Value *Guard = B.CreateAnd(InRange, B.CreateICmpSLT(Out, B.getInt32(0)));
+      Value *Sticky = B.CreateOr(
+          B.CreateICmpNE(B.CreateShl(Out, 1), B.getInt32(0)), LoBits);
+      Value *Odd = B.CreateTrunc(Mag, B.getInt1Ty());
+      Inc = B.CreateAnd(Guard, B.CreateOr(Sticky, Odd));
+    } else {
+      // inexact: bits shifted out, or (e < -1) any nonzero value
+      Value *Inexact = B.CreateSelect(
+          InRange, B.CreateOr(B.CreateICmpNE(Out, B.getInt32(0)), LoBits),
+          B.CreateAnd(NonZero, B.CreateICmpSLT(E, B.getInt32(0))));
+      Inc = B.CreateAnd(Inexact, Mode == RDown ? Neg : B.CreateNot(Neg));
+    }
+    // (2^32 - 1 rounded up: past every limit)
+    Wrap = B.CreateAnd(Inc, B.CreateICmpEQ(Mag, B.getInt32(-1)));
+    Mag = B.CreateAdd(Mag, B.CreateZExt(Inc, I32));
+  }
+  Value *Over = B.CreateOr(B.CreateICmpSGT(E, B.getInt32(31)), Wrap);
+  Value *NaN = isNaN(X0);
+  Value *Lim;
+  if (Signed) {
+    uint32_t Max = uint32_t(APInt::getSignedMaxValue(W).getZExtValue());
+    Lim = B.CreateSelect(Neg, B.getInt32(Max + 1), B.getInt32(Max));
+  } else {
+    Lim = B.getInt32(uint32_t(APInt::getMaxValue(W).getZExtValue()));
+  }
+  Value *C = B.CreateSelect(Over, Lim,
+                            B.CreateBinaryIntrinsic(Intrinsic::umin, Mag, Lim));
+  C = Signed ? B.CreateSelect(Neg, B.CreateNeg(C), C)
+             : B.CreateSelect(Neg, B.getInt32(0), C);
+  return B.CreateTrunc(B.CreateSelect(NaN, B.getInt32(0), C), Ret);
+}
+
+Value *EmulateF64::EmulationBody::fpToInt64() {
+  Value *R = nullptr;
+  // Saturating, NaN to 0 (llvm.fpto[su]i.sat; out of range values are
+  // poison for the instructions).
+  bool Signed = B2 == "fptosi";
+  R = lib(Signed ? "__air_f64_to_i64" : "__air_f64_to_u64", I64, {A[0]});
+  // With the air.round mark (see the 32-bit form), the truncated value
+  // and a unit more in magnitude from the fraction's bits: a value with
+  // a fraction is below 2^52, so the unit never overflows.
+  StringRef RMode = part("round:").value_or("");
+  if (!RMode.empty()) {
+    Value *X = A[0];
+    Value *Neg = B.CreateICmpSLT(X, B.getInt64(0));
+    Value *Ex = B.CreateAnd(B.CreateLShr(X, 52), 0x7ff);
+    // e = Ex - 1023; the fraction has 52 - e bits for e in [0, 51]
+    Value *Mant = B.CreateOr(B.CreateAnd(X, B.getInt64(0xfffffffffffffull)),
+                             B.getInt64(1ull << 52));
+    Value *Frac0 = B.CreateICmpULT(Ex, B.getInt64(1023));   // |x| < 1
+    Value *HasFrac = B.CreateICmpULT(Ex, B.getInt64(1075)); // e < 52
+    Value *FB = B.CreateSub(B.getInt64(1075), Ex);          // 52 - e
+    Value *FBc = B.CreateAnd(FB, 63);
+    Value *FMask = B.CreateSub(B.CreateShl(B.getInt64(1), FBc), B.getInt64(1));
+    Value *Frac = B.CreateAnd(Mant, FMask);
+    Value *Half = B.CreateLShr(B.CreateAdd(FMask, B.getInt64(1)), 1);
+    Value *NonZero =
+        B.CreateICmpNE(B.CreateAnd(X, B.getInt64(AbsMask)), B.getInt64(0));
+    Value *NaN = isNaN(X);
+    Value *Inc;
+    if (RMode == "rne") {
+      // |x| < 1: a unit where |x| > 1/2 (e = -1 and a nonzero fraction
+      // below the leading one)
+      Value *Small = B.CreateAnd(
+          B.CreateICmpEQ(Ex, B.getInt64(1022)),
+          B.CreateICmpNE(B.CreateAnd(X, B.getInt64(0xfffffffffffffull)),
+                         B.getInt64(0)));
+      Value *Odd = B.CreateICmpNE(
+          B.CreateAnd(B.CreateLShr(Mant, FBc), B.getInt64(1)), B.getInt64(0));
+      Value *Above = B.CreateICmpUGT(Frac, Half);
+      Value *Tie = B.CreateAnd(B.CreateICmpEQ(Frac, Half), Odd);
+      Value *Big = B.CreateAnd(HasFrac, B.CreateOr(Above, Tie));
+      Inc = B.CreateSelect(Frac0, Small, Big);
+    } else {
+      Value *Inexact = B.CreateSelect(
+          Frac0, NonZero,
+          B.CreateAnd(HasFrac, B.CreateICmpNE(Frac, B.getInt64(0))));
+      Inc = B.CreateAnd(Inexact, RMode == "down" ? Neg : B.CreateNot(Neg));
+    }
+    Inc = B.CreateAnd(Inc, B.CreateNot(NaN));
+    Value *Unit = B.CreateZExt(Inc, I64);
+    R = Signed ? B.CreateSelect(Neg, B.CreateSub(R, Unit), B.CreateAdd(R, Unit))
+               : B.CreateSelect(Neg, R, B.CreateAdd(R, Unit));
+  }
+  unsigned W = Ret->getIntegerBitWidth();
+  if (W < 64) {
+    R = Signed
+            ? B.CreateBinaryIntrinsic(
+                  Intrinsic::smax,
+                  B.CreateBinaryIntrinsic(
+                      Intrinsic::smin, R,
+                      B.getInt64(APInt::getSignedMaxValue(W).getSExtValue())),
+                  B.getInt64(APInt::getSignedMinValue(W).getSExtValue()))
+            : B.CreateBinaryIntrinsic(
+                  Intrinsic::umin, R,
+                  B.getInt64(APInt::getMaxValue(W).getZExtValue()));
+    R = B.CreateTrunc(R, Ret);
+  }
+  return R;
+}
+
+Value *EmulateF64::EmulationBody::intToFP32() {
+  bool Signed = B2 == "sitofp";
+  // Exact, from 32-bit integer operations: the magnitude normalized by
+  // its leading zeros (exponent 1054 - zeros), the bits below the
+  // leading one split between the two words.
+  Value *X = Signed ? B.CreateSExt(A[0], I32) : B.CreateZExt(A[0], I32);
+  Value *Neg = Signed ? B.CreateICmpSLT(X, B.getInt32(0)) : B.getFalse();
+  Value *Mag = Signed ? B.CreateSelect(Neg, B.CreateNeg(X), X) : X;
+  Value *LZ = B.CreateAnd(
+      B.CreateBinaryIntrinsic(Intrinsic::ctlz, Mag, B.getFalse()), 31);
+  Value *F = B.CreateShl(B.CreateShl(Mag, LZ), 1);
+  Value *HiW =
+      B.CreateOr(B.CreateOr(B.CreateShl(B.CreateSub(B.getInt32(1054), LZ), 20),
+                            B.CreateLShr(F, 12)),
+                 B.CreateSelect(Neg, B.getInt32(0x80000000u), B.getInt32(0)));
+  Value *Bits = B.CreateOr(B.CreateShl(B.CreateZExt(HiW, I64), 32),
+                           B.CreateZExt(B.CreateShl(F, 20), I64));
+  return B.CreateSelect(B.CreateICmpEQ(Mag, B.getInt32(0)), B.getInt64(0),
+                        Bits);
+}
+
+Value *EmulateF64::EmulationBody::intToFP64() {
+  Value *R = nullptr;
+  bool Signed = B2 == "sitofp";
+  Value *X = Signed ? B.CreateSExt(A[0], I64) : B.CreateZExt(A[0], I64);
+  // An integer of at most 53 bits is a double exactly, in every rounding:
+  // built inline from its leading zeros (sign, exponent 1086 - zeros, the
+  // bits below the leading one) instead of the library's 64-bit
+  // conversion (texel channels and texture sizes in the texture sampler).
+  const DataLayout &DL = B.GetInsertBlock()->getModule()->getDataLayout();
+  bool Fits = Signed ? ComputeNumSignBits(X, DL) >= 12
+                     : computeKnownBits(X, DL).countMinLeadingZeros() >= 11;
+  if (Fits) {
+    Value *Neg = Signed ? B.CreateICmpSLT(X, B.getInt64(0)) : B.getFalse();
+    Value *Mag = Signed ? B.CreateSelect(Neg, B.CreateNeg(X), X) : X;
+    Value *LZ = B.CreateBinaryIntrinsic(Intrinsic::ctlz, Mag, B.getTrue());
+    // the leading one shifted out: (Mag << LZ) << 1, then the top 52 bits
+    Value *Frac = B.CreateLShr(B.CreateShl(B.CreateShl(Mag, LZ), 1), 12);
+    Value *Exp = B.CreateShl(B.CreateSub(B.getInt64(1086), LZ), 52);
+    Value *Bits =
+        B.CreateOr(B.CreateOr(Exp, Frac),
+                   B.CreateSelect(Neg, B.getInt64(SignBit), B.getInt64(0)));
+    R = B.CreateSelect(B.CreateICmpEQ(Mag, B.getInt64(0)), B.getInt64(0), Bits);
+  } else {
+    R = rlib(Signed ? "__air_f64_from_i64" : "__air_f64_from_u64", I64, {X});
+  }
+  return R;
+}
+
+void EmulateF64::EmulationBody::otherFormat() {
+  auto Lib = [this](StringRef Name, Type *R, ArrayRef<Value *> Args) {
+    return lib(Name, R, Args);
+  };
   // A constrained intrinsic of another format: to nearest the AIR
   // operation; directed, computed in double precision in that direction and
   // rounded again in it (exact: the values of the format are doubles).
   if (!Op.starts_with("call:llvm.experimental.constrained."))
-    return NoEmulation();
+    return noEmulation();
   if (!Nearest)
     if (Value *R = directed(B, Base, A, Ret, Rounding, Lib))
-      return Fin(R);
+      return fin(R);
   // bfloat: in float, exactly (the operands are floats, and a result of an
   // operation of bfloat operands rounded to float and then to bfloat is
   // rounded once), or soft-f64 (fma, from integers).
@@ -2211,9 +2339,9 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
               Ret->getScalarType()->isBFloatTy();
   if (BF16) {
     if (Base == "fpext" && Ret->getScalarType()->isFloatTy())
-      return Fin(bf16ToF32(B, A[0]));
+      return fin(bf16ToF32(B, A[0]));
     if (Base == "fptrunc" && ArgTy->getScalarType()->isFloatTy())
-      return Fin(f32ToBF16(B, A[0]));
+      return fin(f32ToBF16(B, A[0]));
     // In float, a bfloat denormal (a float denormal) would flush where the
     // function's float denormals do; bfloat has no such mode. There the
     // arithmetic is soft-f64's.
@@ -2223,8 +2351,8 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
         Base == "uitofp" || Base == "fptrunc" ||
         (Arith && !FloatKeepsDenormals)) {
       if (Value *R = directed(B, Base, A, Ret, Rounding, Lib))
-        return Fin(R);
-      return NoEmulation();
+        return fin(R);
+      return noEmulation();
     }
   }
   SmallVector<Value *, 4> X(A);
@@ -2236,6 +2364,16 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
     if (Ret->getScalarType()->isBFloatTy())
       RetTy = Ret->getWithNewType(F32);
   }
+  Value *R = plainOperation(X, RetTy);
+  if (!R)
+    return noEmulation();
+  if (RetTy != Ret)
+    R = f32ToBF16(B, R);
+  return fin(R);
+}
+
+Value *EmulateF64::EmulationBody::plainOperation(ArrayRef<Value *> X,
+                                                 Type *RetTy) {
   Value *R = nullptr;
   if (Base == "fadd")
     R = B.CreateFAdd(X[0], X[1]);
@@ -2260,17 +2398,17 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
   else if (Base == "fptrunc")
     R = B.CreateFPTrunc(X[0], RetTy);
   else if (Base == "fcmp" || Base == "fcmps")
-    R = B.CreateFCmp(Pred(), X[0], X[1]);
+    R = B.CreateFCmp(pred(), X[0], X[1]);
   else {
     // The intrinsic of the same name (the AIR function it becomes): fma,
     // sqrt, the roundings to integers, min / max, and the functions that
     // do not round exactly (exp2, sin ...).
-    Intrinsic::ID IID = StringSwitch<Intrinsic::ID>(Base)
-                            .Case("fmuladd", Intrinsic::fma)
-                            .Case("rint", Intrinsic::roundeven)
-                            .Case("nearbyint", Intrinsic::roundeven)
-                            .Default(Intrinsic::lookupIntrinsicID(
-                                ("llvm." + Base).str()));
+    Intrinsic::ID IID =
+        StringSwitch<Intrinsic::ID>(Base)
+            .Case("fmuladd", Intrinsic::fma)
+            .Case("rint", Intrinsic::roundeven)
+            .Case("nearbyint", Intrinsic::roundeven)
+            .Default(Intrinsic::lookupIntrinsicID(("llvm." + Base).str()));
     SmallVector<Type *, 4> Overloads;
     if (IID != Intrinsic::not_intrinsic &&
         Intrinsic::isSignatureValid(
@@ -2278,11 +2416,13 @@ void EmulateF64::emulate(Function &F, StringRef Key) {
       R = B.CreateCall(Intrinsic::getOrInsertDeclaration(&M, IID, Overloads),
                        X);
   }
-  if (!R)
-    return NoEmulation();
-  if (RetTy != Ret)
-    R = f32ToBF16(B, R);
-  return Fin(R);
+  return R;
+}
+
+/// The body of emulation F, of the operation Key.
+void EmulateF64::emulate(Function &F, StringRef Key) {
+  F.setLinkage(GlobalValue::InternalLinkage);
+  EmulationBody(*this, F, Key).run();
 }
 
 void EmulateF64::linkSoftF64() {
