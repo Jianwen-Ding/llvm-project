@@ -21,7 +21,8 @@ functional executor (its default trace skips `rcp` / `convert`: loop bounds comp
 ## How to verify an entry
 
 1. Build `llc` from this branch. Each entry gives an **A/B switch**: an `llc` option (both settings in one
-   binary) or, where there is none, the commit to revert.
+   binary) or, where there is none, the commit to revert (for the switches since retired, see
+   [Retired switches](#retired-switches)).
 2. Compile the named kernels both ways: `llc -mtriple=agx -mcpu=agx-g14g -filetype=obj K.ll` (`agx-g14x` for an
    M2 Max/Pro, `agx-g13g` for an M1). `kernels/cuda_*.ll` come from `cuda/*.cu`, whose first line gives the
    launch the model assumed (sizes, grid, workgroup).
@@ -36,6 +37,14 @@ functional executor (its default trace skips `rcp` / `convert`: loop bounds comp
 Kernel sets used: **rw** = `kernels/*.ll` (8 shapes + 27 real-world CUDA kernels), **co** = the PTX front end's tests
 (195 kernels compiled by zoc), **lb** = the `agx_libs` MLIR libraries. Percentages are the change in summed
 cycles over a set (negative = faster) unless stated.
+
+## Retired switches
+
+The A/B switches of adopted experiments (and the switches of rejected prototypes that were off) are no
+longer options: the default is all that is left. To compare against an entry's other side, build `llc` with
+the commit below that retired its switch reverted (`git revert --no-commit <commit>`).
+
+- b97ff05daae4: `-agx-add-high-words`, `-agx-addressing-modes`, `-agx-bounded-field-insert`, `-agx-branch-low-bit-xor`, `-agx-bswap-rotates`, `-agx-copysign-bfi`, `-agx-decompose-mul-more`, `-agx-fdiv-bounded-operands`, `-agx-fdiv-int-divisor`, `-agx-fdiv-known-not-nan`, `-agx-field-mask-any-low`, `-agx-freeze-truth-chain-links`, `-agx-freeze-truth-logic`, `-agx-half-compares`, `-agx-headroom-gprs`, `-agx-high-half-compares`, `-agx-int-to-half-sources`, `-agx-narrow-truth-selects`, `-agx-paired-half-stores`, `-agx-select-boolean-logic`, `-agx-select-boolean-logic16`, `-agx-select-count-half`, `-agx-select-implied-arms`, `-agx-shifted-field-insert`, `-agx-shlhi-shift`, `-agx-sign-mask-muls`, `-agx-signed-byte-pairs`, `-agx-signed-bytes-alu16`, `-agx-signed-bytes-half-lanes`, `-agx-sqrt-scale-select`, `-agx-stack-offset-fold`, `-agx-truncated-compares`, `-agx-wide-byte-loads`, `-agx-wide-half-loads`, `-agx-wide-half-loads-divergent`, `-agx-chain-constant-adds`, `-agx-fold-nan-operand-selects`, `-agx-fold-uniform-copy-chains`, `-agx-fold-widened-branch-conds`, `-agx-half-constant-fma-sources`, `-agx-aggregate-atomics-neighbor-test`, `-agx-cas-batch`, `-agx-wide-atomics-batch`, `-agx-ranged-compares-bounds`, `-agx-simd-scans`, `-agx-loop-pointers-advance-first`, `-agx-wide-byte-vectors`, `-agx-minmax-compare-no-zero-fix`, `-agx-scattered-loads`, `-agx-freeze-truth-budget`, `-agx-air-native-f64`, `-agx-atomic-optimizer`, `-agx-simd-reductions`
 
 ## Adopted (in the default pipeline)
 
