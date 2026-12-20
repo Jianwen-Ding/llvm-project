@@ -793,8 +793,7 @@ def : Pat<(i32 (sra AGXIntSrc32:$a, AGXIntSrc32:$s)),
 def agx_low_mask32 : PatLeaf<(imm), [{
   uint32_t V = N->getZExtValue();
   return N->hasOneUse() && V > 0xff && isMask_32(V) && V != ~0u &&
-         !(llvm::AGX::uniformConstantsEnabled() &&
-           llvm::AGX::lowMaskAndInUniforms());
+         !llvm::AGX::uniformConstantsEnabled();
 }]>;
 def AGXMaskWidth : SDNodeXForm<imm, [{
   return CurDAG->getTargetConstant(llvm::popcount(uint32_t(N->getZExtValue())),
@@ -2816,8 +2815,7 @@ def : Pat<(i32 (srl i32:$x, agx_sign_shift)),
 // uniform (with the constants in uniforms; in a register otherwise: a mov_imm
 // held for it), not an asr on the shared unit (L15-E562)
 def agx_sign_splat : PatLeaf<(i32 imm), [{
-  return N->getZExtValue() == 31 && llvm::AGX::uniformConstantsEnabled() &&
-         llvm::AGX::signSplatCompares();
+  return N->getZExtValue() == 31 && llvm::AGX::uniformConstantsEnabled();
 }]>;
 def : Pat<(i32 (sra i32:$x, agx_sign_splat)),
           (ICMPSEL_I32 IC_SLT, 0, $x, 0, (i32 0), 0, (MOV_IMM32 -1), 0,

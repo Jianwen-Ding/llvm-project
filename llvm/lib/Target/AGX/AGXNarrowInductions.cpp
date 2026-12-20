@@ -669,18 +669,6 @@ static cl::opt<bool> AGXPointersFromCounters(
              "power-of-two multiple of an integer counter's step as an index "
              "of that counter"));
 
-/// LSR walks an array with a pointer induction p (p += s bytes, a 64-bit add
-/// each iteration) next to a 32-bit counter j (j += t) that another access
-/// already takes as its index. Where s = t * 4 * 2^k (k at most 2: the
-/// index's shift field) for 32-bit elements, and scalar evolution keeps j in
-/// [0, 2^31), p = p0 + (s / t) (j - j0): the accesses take the base
-/// p0 - (s / t) j0 and zext(j) << (2 + k) as their index, and p and its add
-/// go (one 64-bit add and a register pair less).
-static cl::opt<bool> AGXSignedCounterIndices(
-    "agx-signed-counter-indices", cl::init(true), cl::Hidden,
-    cl::desc("pointerFromCounter also for a counter from below zero, as a "
-             "signed index"));
-
 static cl::opt<unsigned> AGXCounterBaseOffsets(
     "agx-counter-base-offsets", cl::init(1), cl::Hidden,
     cl::desc("pointerFromCounter for an i64 address only where its accesses "
@@ -696,6 +684,13 @@ static cl::opt<bool> AGXRuntimeCounterStarts(
     cl::desc("pointerFromCounter also for a counter whose start is not a "
              "constant"));
 
+/// LSR walks an array with a pointer induction p (p += s bytes, a 64-bit add
+/// each iteration) next to a 32-bit counter j (j += t) that another access
+/// already takes as its index. Where s = t * 4 * 2^k (k at most 2: the
+/// index's shift field) for 32-bit elements, and scalar evolution keeps j in
+/// [0, 2^31), p = p0 + (s / t) (j - j0): the accesses take the base
+/// p0 - (s / t) j0 and zext(j) << (2 + k) as their index, and p and its add
+/// go (one 64-bit add and a register pair less).
 static bool pointerFromCounter(PHINode &P, Loop &L, ScalarEvolution &SE) {
   BasicBlock *Pre = L.getLoopPreheader(), *Latch = L.getLoopLatch();
   if (!Pre || !Latch || P.getNumIncomingValues() != 2)
@@ -819,8 +814,7 @@ static bool pointerFromCounter(PHINode &P, Loop &L, ScalarEvolution &SE) {
     bool Signed = false;
     if (!Relative && !fitsSigned32(SE, &J)) {
       auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(&J));
-      if (!AGXSignedCounterIndices || !AR || AR->getLoop() != &L ||
-          !AR->hasNoSignedWrap())
+      if (!AR || AR->getLoop() != &L || !AR->hasNoSignedWrap())
         continue;
       Signed = true;
     }

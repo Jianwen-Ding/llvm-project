@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare -agx-silu-quotient=0 < %s | FileCheck %s --check-prefix=OFF
 ;
 ; silu's x / (e^-x + 1): d in [1, +inf], scaled with x by 2^-64 past 2^64,
 ; E282's reciprocal step and Markstein's correction (its residual negated,
@@ -12,8 +11,6 @@
 ; CHECK-NOT: fdiv
 ; CHECK: fcmp uno
 ; CHECK: ret void
-; OFF-LABEL: @silu(
-; OFF: fdiv float %x, %d
 define agx_kernel void @silu(ptr addrspace(1) %p, float %x) {
   %n = fneg float %x
   %e = call float @llvm.exp.f32(float %n)

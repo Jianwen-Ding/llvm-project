@@ -33,7 +33,8 @@ exit:
   ret void
 }
 
-; Both operands defined in the loop: one test of both (-agx-ieee-add-small-or).
+; Both operands defined in the loop: one test of both (both small, not both
+; zero).
 ; CHECK-LABEL: @var(
 ; CHECK: loop:
 ; CHECK: fadd float [[A:%.*]], [[B:%.*]]

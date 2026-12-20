@@ -50,31 +50,19 @@
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Utils/Local.h"
-#include "llvm/Transforms/Utils/LoopUtils.h"
 
 using namespace llvm;
 
 #define DEBUG_TYPE "agx-pipeline-loop-loads"
 
-static cl::opt<unsigned> PipelineLoopLoadsMax(
-    "agx-loads-trip-ahead", cl::init(8), cl::Hidden,
-    cl::desc("Most device loads of a one-block loop of double arithmetic "
-             "issued a trip ahead (0: off)"));
+/// Most device loads of a one-block loop of double arithmetic issued a trip
+/// ahead.
+static constexpr unsigned PipelineLoopLoadsMax = 8;
 
 static cl::opt<unsigned> PipelineLoopLoadsMinSize(
     "agx-loads-trip-ahead-min-size", cl::init(0), cl::Hidden,
     cl::desc("Also a loop of at least this many instructions without double "
              "arithmetic (0: only double arithmetic)"));
-
-static cl::opt<unsigned> PipelineLoopLoadsMultiMinSize(
-    "agx-loads-trip-ahead-multi-block-min-size", cl::init(0), cl::Hidden,
-    cl::desc("Also a loop of several blocks and at least this many "
-             "instructions whose header loads (0: off)"));
-
-static cl::opt<unsigned> PipelineLoopLoadsMultiMax(
-    "agx-loads-trip-ahead-multi-block-max", cl::init(2), cl::Hidden,
-    cl::desc("Most header loads of a loop of several blocks issued a trip "
-             "ahead"));
 
 namespace {
 
@@ -86,7 +74,6 @@ public:
   bool runOnFunction(Function &F) override;
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     AU.addRequired<LoopInfoWrapperPass>();
-    AU.addRequired<DominatorTreeWrapperPass>();
     AU.addPreserved<LoopInfoWrapperPass>();
     AU.addPreserved<DominatorTreeWrapperPass>();
   }
@@ -99,7 +86,6 @@ char AGXPipelineLoopLoads::ID = 0;
 INITIALIZE_PASS_BEGIN(AGXPipelineLoopLoads, DEBUG_TYPE,
                       "AGX Pipeline Loop Loads", false, false)
 INITIALIZE_PASS_DEPENDENCY(LoopInfoWrapperPass)
-INITIALIZE_PASS_DEPENDENCY(DominatorTreeWrapperPass)
 INITIALIZE_PASS_END(AGXPipelineLoopLoads, DEBUG_TYPE, "AGX Pipeline Loop Loads",
                     false, false)
 
@@ -164,12 +150,13 @@ static bool writesOrSynchronizes(const Instruction &I) {
   return I.mayWriteToMemory() || I.isFenceLike() || I.mayHaveSideEffects();
 }
 
-/// Picks into Ahead the first Max of Loads whose addresses are pure
-/// arithmetic of L's header phis, and collects into Slice and Phis those
-/// addresses' slices, the continue test Cond's and the phis' next values'.
+/// Picks into Ahead the first PipelineLoopLoadsMax of Loads whose addresses
+/// are pure arithmetic of L's header phis, and collects into Slice and Phis
+/// those addresses' slices, the continue test Cond's and the phis' next
+/// values'.
 /// False if there is no such load or one of the slices is not pure.
 static bool collectAhead(Loop *L, Value *Cond, ArrayRef<LoadInst *> Loads,
-                         unsigned Max, SmallPtrSetImpl<Instruction *> &Slice,
+                         SmallPtrSetImpl<Instruction *> &Slice,
                          SmallSetVector<PHINode *, 4> &Phis,
                          SmallVectorImpl<LoadInst *> &Ahead) {
   if (!loopSliceOf(Cond, L, Slice, Phis))
@@ -180,7 +167,7 @@ static bool collectAhead(Loop *L, Value *Cond, ArrayRef<LoadInst *> Loads,
     // (a gather, or an address of no phi, stays)
     if (!loopSliceOf(LdI->getPointerOperand(), L, S, P) || P.empty())
       continue;
-    if (Ahead.size() == Max)
+    if (Ahead.size() == PipelineLoopLoadsMax)
       break;
     Ahead.push_back(LdI);
     Slice.insert(S.begin(), S.end());
@@ -209,15 +196,14 @@ static Value *createAheadSelect(IRBuilder<> &B, Value *Cont,
                         ContinueOnTrue ? P : Next, P->getName() + ".ahead");
 }
 
-/// Replaces each load of Ahead by a phi in H of the first trip's load, made
-/// at the end of PH (its address the slice under FirstMap), and the next
-/// trip's, made before InsertPt (under NextMap).
+/// Replaces each load of Ahead by a phi in the loop's block BB of the first
+/// trip's load, made at the end of PH (its address the slice under FirstMap),
+/// and the next trip's, made before InsertPt (under NextMap).
 static void issueAhead(ArrayRef<LoadInst *> Ahead,
                        const SmallPtrSetImpl<Instruction *> &Slice,
                        DenseMap<Value *, Value *> &FirstMap,
                        DenseMap<Value *, Value *> &NextMap, BasicBlock *PH,
-                       BasicBlock *H, BasicBlock *Latch,
-                       Instruction *InsertPt) {
+                       BasicBlock *BB, Instruction *InsertPt) {
   for (LoadInst *LdI : Ahead) {
     Value *Ptr = LdI->getPointerOperand();
     auto *First = cast<LoadInst>(LdI->clone());
@@ -230,9 +216,9 @@ static void issueAhead(ArrayRef<LoadInst *> Ahead,
     Next->setName(LdI->getName() + ".next");
     Next->setMetadata("agx.load.ahead", MDNode::get(Next->getContext(), {}));
     PHINode *V = PHINode::Create(LdI->getType(), 2, LdI->getName() + ".ahead",
-                                 H->begin());
+                                 BB->begin());
     V->addIncoming(First, PH);
-    V->addIncoming(Next, Latch);
+    V->addIncoming(Next, BB);
     LdI->replaceAllUsesWith(V);
   }
   for (LoadInst *LdI : Ahead) {
@@ -278,8 +264,7 @@ static bool pipelineLoop(Loop *L) {
   SmallPtrSet<Instruction *, 16> Slice;
   SmallSetVector<PHINode *, 4> Phis;
   SmallVector<LoadInst *, 8> Ahead;
-  if (!collectAhead(L, Br->getCondition(), Loads, PipelineLoopLoadsMax, Slice,
-                    Phis, Ahead))
+  if (!collectAhead(L, Br->getCondition(), Loads, Slice, Phis, Ahead))
     return false;
 
   // The slice moves ahead of the first load (in order: it is pure, and its
@@ -303,90 +288,17 @@ static bool pipelineLoop(Loop *L) {
     NextMap[P] = createAheadSelect(B, Cont, ContinueOnTrue, Next, P);
     FirstMap[P] = P->getIncomingValueForBlock(PH);
   }
-  issueAhead(Ahead, Slice, FirstMap, NextMap, PH, BB, BB, InsertPt);
-  return true;
-}
-
-/// A loop of several blocks whose work is heavy (a strict mode helper's
-/// branches inlined into it: softmax's correctly rounded exponentials), its
-/// latch the only exit, and whose header loads at addresses that follow from
-/// the header's phis: the same transformation, the next trip's address and
-/// continue test computed again at the top of the header (copies of their
-/// pure slices: their own instructions may sit in later blocks).
-static bool pipelineMultiBlockLoop(Loop *L, DominatorTree &DT, LoopInfo &LI) {
-  if (!PipelineLoopLoadsMultiMinSize || !PipelineLoopLoadsMultiMax)
-    return false;
-  BasicBlock *H = L->getHeader();
-  // (a preheader is made below where the loop has a single outside
-  // predecessor that branches elsewhere too, the loop's guard)
-  BasicBlock *PH = L->getLoopPredecessor();
-  BasicBlock *Latch = L->getLoopLatch();
-  if (L->getNumBlocks() == 1 || !PH || !Latch ||
-      L->getExitingBlock() != Latch)
-    return false;
-  auto *Br = dyn_cast<CondBrInst>(Latch->getTerminator());
-  if (!Br)
-    return false;
-  bool ContinueOnTrue = Br->getSuccessor(0) == H;
-  if (Br->getSuccessor(ContinueOnTrue ? 1 : 0) == H)
-    return false;
-
-  unsigned Size = 0;
-  SmallVector<LoadInst *, 8> Loads;
-  for (BasicBlock *BB : L->blocks())
-    for (Instruction &I : *BB) {
-      ++Size;
-      if (auto *LdI = dyn_cast<LoadInst>(&I)) {
-        if (!LdI->isSimple())
-          return false;
-        if (BB == H && LdI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS)
-          Loads.push_back(LdI);
-        continue;
-      }
-      if (writesOrSynchronizes(I))
-        return false;
-    }
-  if (Size < PipelineLoopLoadsMultiMinSize || Loads.empty())
-    return false;
-
-  SmallPtrSet<Instruction *, 16> Slice;
-  SmallSetVector<PHINode *, 4> Phis;
-  SmallVector<LoadInst *, 8> Ahead;
-  if (!collectAhead(L, Br->getCondition(), Loads, PipelineLoopLoadsMultiMax,
-                    Slice, Phis, Ahead))
-    return false;
-  if (!L->getLoopPreheader()) {
-    PH = InsertPreheaderForLoop(L, &DT, &LI, nullptr, false);
-    if (!PH)
-      return false;
-  }
-
-  // copies at the top of the header: the phis' next values, the continue
-  // test, the next trip's addresses and loads
-  Instruction *InsertPt = &*H->getFirstNonPHIIt();
-  DenseMap<Value *, Value *> CurMap, NextMap, FirstMap;
-  for (PHINode *P : Phis)
-    CurMap[P] = P;
-  IRBuilder<> B(InsertPt);
-  Value *Cont = cloneSlice(Br->getCondition(), Slice, CurMap, InsertPt);
-  for (PHINode *P : Phis) {
-    Value *Next = cloneSlice(P->getIncomingValueForBlock(Latch), Slice, CurMap,
-                             InsertPt);
-    NextMap[P] = createAheadSelect(B, Cont, ContinueOnTrue, Next, P);
-    FirstMap[P] = P->getIncomingValueForBlock(PH);
-  }
-  issueAhead(Ahead, Slice, FirstMap, NextMap, PH, H, Latch, InsertPt);
+  issueAhead(Ahead, Slice, FirstMap, NextMap, PH, BB, InsertPt);
   return true;
 }
 
 bool AGXPipelineLoopLoads::runOnFunction(Function &F) {
-  if (!PipelineLoopLoadsMax || F.getCallingConv() != CallingConv::AGX_KERNEL)
+  if (F.getCallingConv() != CallingConv::AGX_KERNEL)
     return false;
   LoopInfo &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
-  DominatorTree &DT = getAnalysis<DominatorTreeWrapperPass>().getDomTree();
   bool Changed = false;
   for (Loop *L : LI.getLoopsInPreorder())
     if (L->isInnermost())
-      Changed |= pipelineLoop(L) || pipelineMultiBlockLoop(L, DT, LI);
+      Changed |= pipelineLoop(L);
   return Changed;
 }

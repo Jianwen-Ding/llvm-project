@@ -1,7 +1,7 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -verify-machineinstrs < %s -o /dev/null
 
-; Keep-denormals additions (-agx-ieee-add-exact-tests): x - x keeps the
+; Keep-denormals additions: x - x keeps the
 ; hardware's +0; x + x of a never-denormal x keeps the hardware's 2x, and
 ; tests a denormal x otherwise; operands never denormal take the exact path
 ; only for a zero sum of x != y (not for zeros or tiny normal operands, which

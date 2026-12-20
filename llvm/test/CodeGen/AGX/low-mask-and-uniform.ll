@@ -1,6 +1,5 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s --check-prefix=IMM
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants -agx-low-mask-and-uniform=0 < %s | FileCheck %s --check-prefix=IMM
 
 ; x & (2^k - 1) beyond the 8-bit immediates: a bfeil (the shared unit's)
 ; without a mov_imm for the mask; with the constants in uniforms, an and

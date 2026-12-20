@@ -1,8 +1,6 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-rare-fallbacks-unlikely=0 < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s --check-prefix=COLD
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-rare-fallbacks-unlikely=0 < %s | FileCheck %s --check-prefix=SINS
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-rare-fallbacks-unlikely=0 -agx-rare-hardware-branch=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-rare-fallbacks-unlikely=0 -agx-rare-fallbacks-min=1 < %s | FileCheck %s --check-prefix=ONE
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-rare-fallbacks-unlikely=0 -agx-rare-fallbacks-merge=0 < %s | FileCheck %s --check-prefix=APART
 
 ; sin and cos past 2^22 take the hardware's reduction (L15-E504): sincos's
@@ -46,24 +44,9 @@
 ; CHECK: rcp
 ; CHECK: device_store
 
-; OFF-LABEL: sincos_f32:
-; OFF-NOT: jmp_exec_none
-; OFF: sin_pt_1
-; OFF-NOT: jmp_exec_none
-; OFF: fcmpsel lt
-; OFF: device_store
-
 ; CHECK-LABEL: two_sins:
 ; CHECK-NOT: if_
 ; CHECK: stop
-; ONE-LABEL: two_sins:
-; ONE: if_fcmp
-; ONE: sin_pt_1
-; ONE: pop_exec
-; ONE: if_
-; ONE: sin_pt_1
-; ONE: pop_exec
-; ONE: stop
 
 ; Four sins of four arguments in one block (an unrolled loop's): four
 ; conditions, one fallback each, too few apart; merged, one branch to a block
@@ -127,11 +110,8 @@ define agx_kernel void @tan_f32(ptr addrspace(1) %p) {
   ret void
 }
 
-; Two sins of two arguments in one block: two conditions, a group each. With
-; one fallback a group enough, the first group's split of the block moves the
-; second's selects to its tail (after the first store, the second load and
-; sin stay behind the first's selects), where the second branches from (that
-; split once asserted on the stale block).
+; Two sins of two arguments in one block: two conditions, a group each, of
+; one fallback: too few, neither is branched around.
 define agx_kernel void @two_sins(ptr addrspace(1) %p) {
   %i = call i32 @llvm.agx.thread.position.in.grid.x()
   %a = getelementptr float, ptr addrspace(1) %p, i32 %i

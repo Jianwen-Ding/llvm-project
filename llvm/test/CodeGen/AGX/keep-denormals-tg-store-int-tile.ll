@@ -3,9 +3,9 @@
 
 ; An n-body style tile: the threadgroup array is filled with integer-typed
 ; stores of float bits (<2 x i64>) and read back
-; as floats whose uses are subtractions (-agx-ieee-load-group-add-uses). The
-; load group reads only the stored array, so it tests the threadgroup flag
-; (-agx-ieee-load-group-stored-any) instead of a key per loaded value.
+; as floats whose uses are subtractions (which a load group counts as uses).
+; The load group reads only the stored array, so it tests the threadgroup flag
+; instead of a key per loaded value.
 
 ; CHECK:         @nbody.agx_tiny_stored = internal addrspace(3) global [2 x i32] undef
 ; CHECK-LABEL: define agx_kernel void @nbody(

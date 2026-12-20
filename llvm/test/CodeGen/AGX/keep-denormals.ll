@@ -4,7 +4,7 @@
 ; !agx.keep-denormals: a float operation that keeps denormals in a function
 ; that flushes them, without ieee-fp32. It gets the IEEE lowering (the hardware
 ; instruction, recomputed with integers when both operands are below 2^-95 and
-; not both zero, -agx-ieee-add-small-or);
+; not both zero);
 ; the untagged addition stays a hardware addition.
 
 ; CHECK-LABEL: define agx_kernel void @tagged(

@@ -40,11 +40,6 @@ using namespace llvm;
 
 #define DEBUG_TYPE "agx-cold-regions"
 
-static cl::opt<bool> EnableColdRegions(
-    "agx-move-cold-regions", cl::init(true), cl::Hidden,
-    cl::desc("Move if-bodies entered with an unlikely edge to the end of the "
-             "function, so that skipping them is a jump not taken"));
-
 static cl::opt<unsigned> ColdRegionsPercent(
     "agx-cold-regions-percent", cl::init(1), cl::Hidden,
     cl::desc("Largest probability (in percent) of the edge into an if-body "
@@ -89,12 +84,6 @@ static bool endsWithoutFallthrough(const MachineBasicBlock &MBB) {
   return jumpsAlways(MBB) != nullptr;
 }
 
-static cl::opt<bool> ColdElseBodies(
-    "agx-cold-else-bodies", cl::init(true), cl::Hidden,
-    cl::desc("Also move an else-body out of line where its if's then-body is "
-             "entered with a likely edge (the structurizer's flow block that "
-             "heads the else keeps no probabilities, L15-E859)"));
-
 /// Whether the IR block of B begins with an instruction marked !agx.cold (the
 /// cold side of a branch whose probabilities the structurizer may drop:
 /// a bypassed division's 64-bit side, aggregated atomics' rounds; L15-E860).
@@ -133,7 +122,7 @@ static bool elseOfLikelyThen(const MachineBasicBlock &H,
 }
 
 bool AGXColdRegions::runOnMachineFunction(MachineFunction &MF) {
-  if (!EnableColdRegions || skipFunction(MF.getFunction()))
+  if (skipFunction(MF.getFunction()))
     return false;
   // Not with ieee-fp32: its float operations' exact paths are "unlikely"
   // but taken for zero operands (an addition of two values below 2^-101),
@@ -163,9 +152,11 @@ bool AGXColdRegions::runOnMachineFunction(MachineFunction &MF) {
     MachineBasicBlock *B = &*BodyBegin;
     if (!H->isSuccessor(B) || !H->isSuccessor(T) || H->succ_size() != 2)
       continue;
+    // (also an else-body where its if's then-body is entered with a likely
+    // edge: the structurizer's flow block that heads the else keeps no
+    // probabilities, L15-E859)
     if (H->getSuccProbability(llvm::find(H->successors(), B)) > Cold &&
-        !(ColdElseBodies && elseOfLikelyThen(*H, Cold)) &&
-        !(ColdElseBodies && markedCold(*B)))
+        !elseOfLikelyThen(*H, Cold) && !markedCold(*B))
       continue;
     // The body: the blocks from B up to T in layout, entered from H only and
     // left to T only.

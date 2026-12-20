@@ -5,7 +5,7 @@
 ; signed range fits 32 bits, so it is a 32-bit counter with sign-extended uses,
 ; and its compare with 508 a 32-bit compare (no 64-bit add and three selects).
 ; The pointers it steps are then its signed index from their starts plus 16
-; (pointerFromCounter, -agx-signed-counter-indices): no 64-bit adds in the loop.
+; (pointerFromCounter): no 64-bit adds in the loop.
 
 declare i32 @llvm.agx.thread.position.in.grid.x()
 

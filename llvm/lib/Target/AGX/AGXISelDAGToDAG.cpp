@@ -355,7 +355,7 @@ bool AGXDAGToDAGISel::trySelectFieldBase(SDNode *N) {
         continue;
       Shift = SC->getZExtValue();
       X = X.getOperand(0);
-    } else if (!Masked || !AGX::fieldBaseAnd()) {
+    } else if (!Masked) {
       continue;
     }
     KnownBits KB = CurDAG->computeKnownBits(F);

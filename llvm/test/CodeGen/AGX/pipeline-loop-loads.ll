@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-pipeline-loop-loads < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-pipeline-loop-loads -agx-loads-trip-ahead=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s | FileCheck %s --check-prefix=ASM
 
 ; A grid-stride dot product of doubles (software arithmetic, not unrolled):
@@ -20,11 +19,6 @@
 ; CHECK:         %b.next = load double, ptr addrspace(1) {{.*}} !agx.load.ahead
 ; CHECK:         call double @llvm.fma.f64(double %a.ahead, double %b.ahead, double %s)
 ; CHECK:         br i1 %cont, label %loop, label %exit
-
-; OFF-LABEL: define agx_kernel void @ddot(
-; OFF:       loop:
-; OFF:         %a = load double
-; OFF-NOT:     .ahead
 
 ; The next trip's loads come right after the index's arithmetic at the top
 ; of the loop, ahead of the software fma (not at the trip's end, where the

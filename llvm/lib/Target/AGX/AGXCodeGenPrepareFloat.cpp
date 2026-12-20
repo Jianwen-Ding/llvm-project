@@ -293,11 +293,6 @@ bool AGXCGP::diagnoseDoubles(Function &F) {
   return true;
 }
 
-static cl::opt<bool> BFloatSqrtProduct(
-    "agx-bfloat-sqrt-product",
-    cl::desc("bfloat sqrt as the float x rsqrt_special(x) rounded to bfloat"),
-    cl::init(true), cl::Hidden);
-
 /// A bfloat square root (computed in float, the float one correctly rounded
 /// with its remainder correction and small-argument scaling, then rounded):
 /// the float product x rsqrt_special(x) rounded to bfloat is the same for
@@ -305,7 +300,7 @@ static cl::opt<bool> BFloatSqrtProduct(
 /// L15-E335). rsqrt_special gives 1 for 0 and infinity, so zeros,
 /// infinities and NaNs come out of the product.
 bool AGXCGP::bfloatSqrts(Function &F, const AGXSubtarget &ST) {
-  if (!BFloatSqrtProduct || ST.hasIEEEFP32())
+  if (ST.hasIEEEFP32())
     return false;
   SmallVector<IntrinsicInst *, 4> Sqrts;
   for (Instruction &I : instructions(F))
@@ -447,11 +442,6 @@ static cl::opt<bool> AGXHalfInexactCompares(
              "constant inexact in half done on the half, with the half next "
              "to the constant"));
 
-static cl::opt<bool> AGXHalfSelects(
-    "agx-half-selects", cl::init(true), cl::Hidden,
-    cl::desc("A select or compare of halves extended to float (or of float "
-             "constants exact in half) done on the halves"));
-
 /// select(c, ext a, ext b) is ext(select(c, a, b)) and fcmp(ext a, ext b) is
 /// fcmp(a, b), a and b halves (or, on one side, a float constant exact in
 /// half): the extension is exact, keeps NaNs and the order. The select's
@@ -462,8 +452,6 @@ static cl::opt<bool> AGXHalfSelects(
 /// fmas, half truncations, compares and selects turned to half here, and
 /// negations of those.
 bool AGXCGP::halfSelects(Function &F) {
-  if (!AGXHalfSelects)
-    return false;
   using namespace PatternMatch;
   const DataLayout &DL = F.getDataLayout();
   Type *H = Type::getHalfTy(F.getContext());
@@ -705,11 +693,6 @@ bool AGXCGP::halfSelects(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXByteFloatsALU(
-    "agx-byte-floats-alu", cl::init(true), cl::Hidden,
-    cl::desc("A signed byte's float as (b ^ 0x6480) read as a half less "
-             "1152, on the ALU, instead of the shared unit's convert"));
-
 /// sitofp(i8 b) to float or half: the 16-bit b ^ 0x6480, b's high byte zero,
 /// is the half 1024 + (b ^ 128) = 1152 + s (s the signed byte, exact: one
 /// unit apart in [1024, 2048)), and less 1152 it is s exactly. An xor and a
@@ -717,8 +700,6 @@ static cl::opt<bool> AGXByteFloatsALU(
 /// the shared integer-multiply / bit-field / convert unit (one per two
 /// schedulers): gemv_q8f's weights (L15-E533).
 bool AGXCGP::byteFloatsALU(Function &F) {
-  if (!AGXByteFloatsALU)
-    return false;
   bool Changed = false;
   std::optional<DominatorTree> DT;
   std::optional<LoopInfo> LI;
@@ -799,11 +780,6 @@ bool AGXCGP::byteFloatsALU(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXConditionalSums(
-    "agx-conditional-sums", cl::init(true), cl::Hidden,
-    cl::desc("A running value's select(c, p + v, p) as p + select(c, v, -0) "
-             "(and p * select(c, v, 1) for p * v)"));
-
 /// select(c, p + v, p) as p + select(c, v, -0), and select(c, p * v, p) as
 /// p * select(c, v, 1) (either side), where p is a running value: a phi of
 /// such selects, other float arithmetic and constants (numbers, not
@@ -814,8 +790,6 @@ static cl::opt<bool> AGXConditionalSums(
 /// (and the compare's operands), not p and p + v: a compare-select of two
 /// registers, not three, the add after it (L15-E700).
 bool AGXCGP::conditionalSums(Function &F) {
-  if (!AGXConditionalSums)
-    return false;
   struct Cand {
     SelectInst *S;
     BinaryOperator *Op;
@@ -1040,11 +1014,6 @@ static cl::opt<bool> AGXIntToBFloatOnce(
     cl::desc("Convert integers of more than 24 bits to bfloat with one "
              "rounding (rounded to odd at 24 bits first)"));
 
-static cl::opt<bool> AGXIntToBFloatRTZ(
-    "agx-int-to-bf16-rtz", cl::init(true), cl::Hidden,
-    cl::desc("A 32-bit integer to bfloat rounded to odd through the float "
-             "conversion toward zero"));
-
 /// sitofp / uitofp of an integer of more than 24 bits to bfloat, rounded once:
 /// instruction selection converts to float (rounded) and rounds that to
 /// bfloat again, which is wrong where the first rounding lands on a bfloat
@@ -1072,7 +1041,7 @@ static bool convertIntsToBFloatOnce(Function &F) {
     // inexact (the conversion back differs), is x rounded to odd at 24 bits,
     // signed or not (toward zero rounds the magnitude); then its bits
     // rounded to nearest bfloat (never a NaN) (L15-E316).
-    if (W == 32 && AGXIntToBFloatRTZ) {
+    if (W == 32) {
       Value *F = B.CreateIntrinsic(Signed ? Intrinsic::agx_sitofp_rtz
                                           : Intrinsic::agx_uitofp_rtz,
                                    {}, {X});
@@ -1139,12 +1108,6 @@ static bool expandRoundToInt(Function &F) {
   return !Calls.empty();
 }
 
-static cl::opt<bool> AGXExpBelowLoopMax(
-    "agx-exp-below-loop-max",
-    cl::desc("exp(x - m) without its overflow tests where m is an earlier "
-             "loop's maximum of the values x reads"),
-    cl::init(true), cl::Hidden);
-
 /// m with its single-incoming phis (LCSSA) looked through.
 static Value *stripSinglePhis(Value *V) {
   while (auto *P = dyn_cast<PHINode>(V)) {
@@ -1157,18 +1120,14 @@ static Value *stripSinglePhis(Value *V) {
 
 static cl::opt<bool> AGXExpExtendedLoads(
     "agx-exp-extended-loads", cl::init(true), cl::Hidden,
-    cl::desc("agx-exp-below-loop-max also where both loops extend their "
-             "loads (halves) to float"));
+    cl::desc("exp(x - m) below an earlier loop's maximum also where both "
+             "loops extend their loads (halves) to float"));
 
 static cl::opt<bool> AGXExpMaskedMax(
     "agx-exp-masked-max", cl::init(true), cl::Hidden,
-    cl::desc("agx-exp-below-loop-max also for a maximum of select(c, -inf, "
-             "x) whose exp is used only where the same c is false"));
-
-static cl::opt<bool> AGXExpInPlaceStores(
-    "agx-exp-in-place-stores", cl::init(true), cl::Hidden,
-    cl::desc("exp(x - m) below an earlier loop's maximum also where x's "
-             "loop stores to the address it loaded x from"));
+    cl::desc("exp(x - m) below an earlier loop's maximum also for a maximum "
+             "of select(c, -inf, x) whose exp is used only where the same c "
+             "is false"));
 
 /// The addresses P takes in L's iterations, each accessing Size bytes, do
 /// not overlap: P is invariant terms plus one of an affine recurrence of L
@@ -1476,14 +1435,14 @@ static bool expBelowLoopMax(IntrinsicInst *E, LoopInfo &LI,
   const DataLayout &DL = E->getDataLayout();
   auto OwnStore = [&](Instruction &I) {
     auto *St = dyn_cast<StoreInst>(&I);
-    return AGXExpInPlaceStores && St && St->isSimple() && L2->contains(St) &&
+    return St && St->isSimple() && L2->contains(St) &&
            SE.getSCEV(St->getPointerOperand()) == P2 &&
            DT.dominates(L2Load, St) &&
-           disjointIterations(P2, L2, SE,
-                              std::max(DL.getTypeStoreSize(X->getType()),
-                                       DL.getTypeStoreSize(
-                                           St->getValueOperand()->getType()))
-                                  .getFixedValue());
+           disjointIterations(
+               P2, L2, SE,
+               std::max(DL.getTypeStoreSize(X->getType()),
+                        DL.getTypeStoreSize(St->getValueOperand()->getType()))
+                   .getFixedValue());
   };
   BasicBlock *H1 = L1->getHeader(), *To = L2Load->getParent();
   for (BasicBlock &BB : *E->getFunction()) {
@@ -1505,7 +1464,7 @@ static bool expBelowLoopMax(IntrinsicInst *E, LoopInfo &LI,
 /// of the pass: the deferred maximum reductions rewrite the loop's maximum
 /// that it matches (L15-E450).
 void AGXCGP::markExpsBelowLoopMax(Function &F) {
-  if (!AGXExpBelowLoopMax || F.isDeclaration())
+  if (F.isDeclaration())
     return;
   SmallVector<IntrinsicInst *, 4> Exps;
   for (Instruction &I : instructions(F))
@@ -1523,15 +1482,9 @@ void AGXCGP::markExpsBelowLoopMax(Function &F) {
       II->setMetadata("agx.exp.below.max", MDNode::get(F.getContext(), {}));
 }
 
-static cl::opt<bool> AGXMarkExpsBelowMaxEarly(
-    "agx-mark-exps-below-max-early", cl::init(true), cl::Hidden,
-    cl::desc("Mark the exps below another loop's maximum in opt, before the "
-             "loop unroller (whose copies of the loops it does not match)"));
-
 PreservedAnalyses AGXMarkExpsBelowMaxPass::run(Function &F,
                                                FunctionAnalysisManager &) {
-  if (AGXMarkExpsBelowMaxEarly)
-    markExpsBelowLoopMax(F);
+  markExpsBelowLoopMax(F);
   // (metadata only)
   return PreservedAnalyses::all();
 }
@@ -1546,49 +1499,6 @@ static cl::opt<bool> AGXQuotientAboveOne(
     cl::desc("(c' - e) / (e + c), e an exponential of a non-positive value, "
              "as Markstein's quotient step without the division's scaling"));
 
-static cl::opt<bool> AGXSiluQuotient(
-    "agx-silu-quotient", cl::init(true), cl::Hidden,
-    cl::desc("x / (e^-x + 1) as a scaled Markstein quotient step"));
-
-/// The final NaN select of silu's quotient and 1 / sqrt's reciprocal on the
-/// result being a NaN instead of the residual: the same values (a finite
-/// residual's step is finite there), and a compare-select of two registers,
-/// not three (L15-E699).
-static cl::opt<bool> AGXQuotientNaNSelect(
-    "agx-quotient-nan-select", cl::init(true), cl::Hidden,
-    cl::desc("silu's and 1 / sqrt's NaN select on the result, not the "
-             "residual"));
-
-static cl::opt<bool> AGXReciprocalFiniteExp(
-    "agx-reciprocal-finite-exp", cl::init(true), cl::Hidden,
-    cl::desc("1 / (e^x + c): e^x past its overflow bound as 2^127, not +inf, "
-             "and no select of the reciprocal past 2^126"));
-
-static cl::opt<bool> AGXReciprocalConverted(
-    "agx-reciprocal-converted", cl::init(true), cl::Hidden,
-    cl::desc("1 / (a converted 32-bit integer or widened half) as the "
-             "reciprocal step without the division's scaling"));
-
-static cl::opt<bool> AGXReciprocalSqrt(
-    "agx-reciprocal-sqrt", cl::init(true), cl::Hidden,
-    cl::desc("1 / sqrt(v) as the reciprocal step without the division's "
-             "scaling"));
-
-/// 1 / d for d = e^x + c (exp, exp2 or exp10; c >= 1 a constant): d is at
-/// least 1 or a NaN, so the division's scaling of d's exponent (whose rcp and
-/// fmas scale with it while 1 / d is a normal float) and its NaN select
-/// (rcp's NaN goes through the fmas) are not needed: the correctly rounded
-/// reciprocal y0 + y0 (1 - d y0) (as in tanh), and +0 past 2^126 where the
-/// quotient flushes (+inf included) (L15-E282).
-///
-/// 1 / sqrt(v) (math.rsqrt) likewise: a square root is +-0, +inf, a NaN or a
-/// normal float in [2^-75, 2^64], whose reciprocal is normal; at +-0 and +inf
-/// the step's residual 1 - d y0 is a NaN, and rcp's own +-inf and +0 are the
-/// quotient (as for a NaN d): rcp, two fmas and a select (L15-E283).
-static cl::opt<bool> AGXTanhPlusOne(
-    "agx-tanh-plus-one", cl::init(true), cl::Hidden,
-    cl::desc("1 + tanh(t) as 2 / (1 + e^-2t), 1 - tanh(t) as 2 / (1 + e^2t)"));
-
 /// 1 + tanh(t) (GELU's tanh form, 0.5 a (1 + tanh(t)); a sigmoid through
 /// tanh) is 2 / (1 + e^-2t), and 1 - tanh(t) is 2 / (1 + e^2t): one
 /// exponential and the reciprocal of e^x + 1 (reciprocalsAboveOne's,
@@ -1600,8 +1510,6 @@ static cl::opt<bool> AGXTanhPlusOne(
 /// same values (2, +0, NaN); -2t is exact. Only for a float tanh whose one
 /// use is the add (L15-E788).
 bool AGXCGP::tanhPlusOnes(Function &F) {
-  if (!AGXTanhPlusOne)
-    return false;
   using namespace PatternMatch;
   SmallVector<std::tuple<Instruction *, IntrinsicInst *, bool>, 4> Work;
   for (Instruction &I : instructions(F)) {
@@ -1639,6 +1547,18 @@ bool AGXCGP::tanhPlusOnes(Function &F) {
   return !Work.empty();
 }
 
+/// 1 / d for d = e^x + c (exp, exp2 or exp10; c >= 1 a constant): d is at
+/// least 1 or a NaN, so the division's scaling of d's exponent (whose rcp and
+/// fmas scale with it while 1 / d is a normal float) and its NaN select
+/// (rcp's NaN goes through the fmas) are not needed: the correctly rounded
+/// reciprocal y0 + y0 (1 - d y0) (as in tanh), and +0 past 2^126 where the
+/// quotient flushes (+inf included) (L15-E282).
+///
+/// 1 / sqrt(v) (math.rsqrt) likewise: a square root is +-0, +inf, a NaN or a
+/// normal float in [2^-75, 2^64], whose reciprocal is normal; at +-0 and +inf
+/// the step's residual 1 - d y0 is a NaN, and rcp's own +-inf and +0 are the
+/// quotient (as for a NaN d): rcp, two fmas and a select (L15-E283).
+
 static bool reciprocalsAboveOne(Function &F) {
   using namespace PatternMatch;
   auto IsExp = [](Intrinsic::ID ID) {
@@ -1652,7 +1572,7 @@ static bool reciprocalsAboveOne(Function &F) {
     if (!I.getType()->isFloatTy() || !match(&I, m_FDiv(m_FPOne(), m_Value(D))) ||
         cast<FPMathOperator>(I).getFastMathFlags().any())
       continue;
-    if (AGXReciprocalSqrt && match(D, m_Intrinsic<Intrinsic::sqrt>(m_Value()))) {
+    if (match(D, m_Intrinsic<Intrinsic::sqrt>(m_Value()))) {
       Divs.push_back({&I, true});
       continue;
     }
@@ -1661,11 +1581,10 @@ static bool reciprocalsAboveOne(Function &F) {
     // floats), whose reciprocal is normal, as a square root's: the same
     // sequence (L15-E295).
     Value *Src;
-    if (AGXReciprocalConverted &&
-        (((match(D, m_SIToFP(m_Value(Src))) ||
-           match(D, m_UIToFP(m_Value(Src)))) &&
-          Src->getType()->getScalarSizeInBits() <= 32) ||
-         (match(D, m_FPExt(m_Value(Src))) && Src->getType()->isHalfTy()))) {
+    if (((match(D, m_SIToFP(m_Value(Src))) ||
+          match(D, m_UIToFP(m_Value(Src)))) &&
+         Src->getType()->getScalarSizeInBits() <= 32) ||
+        (match(D, m_FPExt(m_Value(Src))) && Src->getType()->isHalfTy())) {
       Divs.push_back({&I, true});
       continue;
     }
@@ -1739,19 +1658,18 @@ static bool reciprocalsAboveOne(Function &F) {
   // at d = +inf and x = +inf, q0.
   // The quotient of one value: checked for every float x (L15-E483).
   SmallVector<Instruction *, 4> Silus;
-  if (AGXSiluQuotient)
-    for (Instruction &I : instructions(F)) {
-      Value *X, *D, *E, *A;
-      if (!I.getType()->isFloatTy() ||
-          !match(&I, m_FDiv(m_Value(X), m_Value(D))) ||
-          cast<FPMathOperator>(I).getFastMathFlags().any() ||
-          !match(D, m_c_FAdd(m_Value(E), m_FPOne())) ||
-          !match(E, m_Intrinsic<Intrinsic::exp>(m_Value(A))) ||
-          cast<FPMathOperator>(E)->getFastMathFlags().any() ||
-          !match(A, m_FNeg(m_Specific(X))))
-        continue;
-      Silus.push_back(&I);
-    }
+  for (Instruction &I : instructions(F)) {
+    Value *X, *D, *E, *A;
+    if (!I.getType()->isFloatTy() ||
+        !match(&I, m_FDiv(m_Value(X), m_Value(D))) ||
+        cast<FPMathOperator>(I).getFastMathFlags().any() ||
+        !match(D, m_c_FAdd(m_Value(E), m_FPOne())) ||
+        !match(E, m_Intrinsic<Intrinsic::exp>(m_Value(A))) ||
+        cast<FPMathOperator>(E)->getFastMathFlags().any() ||
+        !match(A, m_FNeg(m_Specific(X))))
+      continue;
+    Silus.push_back(&I);
+  }
   for (Instruction *I : Silus) {
     IRBuilder<> B(I);
     Value *X = I->getOperand(0), *D = I->getOperand(1);
@@ -1778,8 +1696,10 @@ static bool reciprocalsAboveOne(Function &F) {
                                  {DS, Q0, B.CreateFNeg(XS)});
     Value *Q = B.CreateIntrinsic(Intrinsic::fma, {Ty},
                                  {B.CreateFNeg(R), Y, Q0});
-    Value *RN = AGXQuotientNaNSelect ? Q : R;
-    Q = B.CreateSelect(B.CreateFCmpUNO(RN, RN), Q0, Q);
+    // (the final NaN select on the result being a NaN, not the residual:
+    // the same values, a finite residual's step being finite there, and a
+    // compare-select of two registers, not three, L15-E699)
+    Q = B.CreateSelect(B.CreateFCmpUNO(Q, Q), Q0, Q);
     AGX::replaceAndErase(I, Q);
   }
   for (Instruction *I : Quots) {
@@ -1804,13 +1724,12 @@ static bool reciprocalsAboveOne(Function &F) {
     Value *E = B.CreateIntrinsic(Intrinsic::fma, {Ty},
                                  {B.CreateFNeg(D), Y0, ConstantFP::get(Ty, 1.0)});
     Value *Y = B.CreateIntrinsic(Intrinsic::fma, {Ty}, {E, Y0, Y0});
-    Value *EN = AGXQuotientNaNSelect ? Y : E;
     // (d = e^x + c with e^x used only there: e^x past its overflow bound
     // as 2^127, not +inf, so that d is finite and y0 = rcp(d) flushes to
     // +0 past 2^126, y = +0 then by itself, as the select gave: no select,
     // L15-E719)
     IntrinsicInst *EOnly = nullptr;
-    if (AGXReciprocalFiniteExp && !Sqrt) {
+    if (!Sqrt) {
       Value *E;
       const APFloat *C;
       if (match(D, m_c_FAdd(m_Value(E), m_APFloat(C))) && C->isFinite())
@@ -1822,10 +1741,12 @@ static bool reciprocalsAboveOne(Function &F) {
     if (EOnly)
       EOnly->setMetadata("agx.exp.overflow.finite",
                          MDNode::get(EOnly->getContext(), {}));
-    Value *R = Sqrt ? B.CreateSelect(B.CreateFCmpUNO(EN, EN), Y0, Y)
-               : EOnly ? Y
-                       : B.CreateSelect(
-                             B.CreateFCmpOGT(D, ConstantFP::get(Ty, 0x1p126)),
+    // (1 / sqrt's NaN select on the result, as silu's above)
+    Value *R =
+        Sqrt ? B.CreateSelect(B.CreateFCmpUNO(Y, Y), Y0, Y)
+        : EOnly
+            ? Y
+            : B.CreateSelect(B.CreateFCmpOGT(D, ConstantFP::get(Ty, 0x1p126)),
                              ConstantFP::get(Ty, 0.0), Y);
     AGX::replaceAndErase(I, R);
   }
@@ -1891,11 +1812,6 @@ static bool onlyFlushingUses(Value *V) {
   return true;
 }
 
-static cl::opt<bool> AGXExpSelectedNonNegative(
-    "agx-exp-selected-non-negative", cl::init(true), cl::Hidden,
-    cl::desc("e^(a - b) whose only uses are selects that take it where a > b "
-             "(or a >= b) without the underflow clamp and +0 select"));
-
 /// e^(a - b) whose every use is a select taking it only where a > b or
 /// a >= b (ordered: then a - b is at least 0, or +0 by a flush): where the
 /// value is used its argument is not negative, and elsewhere the select
@@ -1947,22 +1863,19 @@ bool AGXCGP::expandMath(Function &F, const AGXSubtarget &ST) {
   // (before the expansions below: the analysis needs the loops and loads
   // as they are)
   SmallPtrSet<IntrinsicInst *, 4> ExpNoOverflow;
-  if (AGXExpBelowLoopMax) {
-    SmallVector<IntrinsicInst *, 4> Exps;
-    for (Instruction &I : instructions(F))
-      if (auto *II = dyn_cast<IntrinsicInst>(&I);
-          II && isExpOfAnyBase(II->getIntrinsicID()))
-        Exps.push_back(II);
-    if (!Exps.empty()) {
-      DominatorTree DT(F);
-      LoopInfo LI(DT);
-      OwnScalarEvolution OwnSE(F, DT, LI);
-      ScalarEvolution &SE = OwnSE.SE;
-      for (IntrinsicInst *II : Exps)
-        if (II->getMetadata("agx.exp.below.max") ||
-            expBelowLoopMax(II, LI, SE))
-          ExpNoOverflow.insert(II);
-    }
+  SmallVector<IntrinsicInst *, 4> Exps;
+  for (Instruction &I : instructions(F))
+    if (auto *II = dyn_cast<IntrinsicInst>(&I);
+        II && isExpOfAnyBase(II->getIntrinsicID()))
+      Exps.push_back(II);
+  if (!Exps.empty()) {
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
+    OwnScalarEvolution OwnSE(F, DT, LI);
+    ScalarEvolution &SE = OwnSE.SE;
+    for (IntrinsicInst *II : Exps)
+      if (II->getMetadata("agx.exp.below.max") || expBelowLoopMax(II, LI, SE))
+        ExpNoOverflow.insert(II);
   }
   // An expansion may use functions that are expanded in turn (tan's sin).
   for (;;) {
@@ -1986,17 +1899,13 @@ bool AGXCGP::expandMath(Function &F, const AGXSubtarget &ST) {
       IRBuilder<> B(II);
       B.setFastMathFlags(II->getFastMathFlags());
       SmallVector<Value *, 2> Args(II->args());
-      Value *R = AGX::expandMath(B, II->getIntrinsicID(), Args,
-                                 !ST.hasIEEEFP32(), ExpNoOverflow.count(II),
-                                 !ST.hasCanonicalNaN(),
-                                 !ST.hasIEEEFP32() &&
-                                     II->getIntrinsicID() == Intrinsic::exp &&
-                                     onlyFlushingUses(II),
-                                 !ST.hasIEEEFP32() &&
-                                     II->getMetadata("agx.exp.overflow.finite"),
-                                 AGXExpSelectedNonNegative &&
-                                     II->getIntrinsicID() == Intrinsic::exp &&
-                                     expSelectedNonNegative(II));
+      Value *R = AGX::expandMath(
+          B, II->getIntrinsicID(), Args, !ST.hasIEEEFP32(),
+          ExpNoOverflow.count(II), !ST.hasCanonicalNaN(),
+          !ST.hasIEEEFP32() && II->getIntrinsicID() == Intrinsic::exp &&
+              onlyFlushingUses(II),
+          !ST.hasIEEEFP32() && II->getMetadata("agx.exp.overflow.finite"),
+          II->getIntrinsicID() == Intrinsic::exp && expSelectedNonNegative(II));
       R->takeName(II);
       II->replaceAllUsesWith(R);
       ExpNoOverflow.erase(II);

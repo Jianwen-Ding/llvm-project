@@ -19,7 +19,7 @@ define agx_kernel void @sigmoid_den(ptr addrspace(1) %out, float %x) #0 {
 }
 
 ; Another use keeps the scaling, for denormal results only: n <= -151 gives +0
-; first (-agx-ieee-exp2-underflow-zero).
+; first.
 ; CHECK-LABEL: define agx_kernel void @kept(
 ; CHECK:         [[N:%[0-9]+]] = fptosi float
 ; CHECK:         [[B:%[0-9]+]] = add i32 [[N]], 126

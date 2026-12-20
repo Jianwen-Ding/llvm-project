@@ -1998,13 +1998,6 @@ static cl::opt<bool> Exp2FastScale(
     cl::desc("IEEE exp2: the exponent add where the result is normal, the "
              "integer scaling behind an unlikely branch for denormal results"));
 
-static cl::opt<bool> Exp2UnderflowZero(
-    "agx-ieee-exp2-underflow-zero", cl::init(true), cl::Hidden,
-    cl::desc("IEEE exp2 with a denormal-range result: +0 for n <= -151 (a "
-             "masked softmax's or attention's exponent of a huge negative "
-             "value) before the integer scaling, which is only for the "
-             "denormal results"));
-
 static cl::opt<bool> Exp2Approx(
     "agx-ieee-exp2-approx", cl::init(true), cl::Hidden,
     cl::desc("IEEE afn exp2 (fast mode's ex2.approx): the hardware's 2^x, "
@@ -2017,21 +2010,6 @@ static cl::opt<bool> Exp2RunRange(
     cl::desc("IEEE exp2 in a run checked together: the run's exact path for "
              "x outside [-126, 128) or NaN, so no clamp of x and no select of "
              "the hardware's result for infinities and NaN"));
-
-static cl::opt<bool> AddExactTests(
-    "agx-ieee-add-exact-tests", cl::init(true), cl::Hidden,
-    cl::desc("IEEE additions: x - x and x + x of a never denormal x keep "
-             "the hardware's; x + x tests x for a denormal; operands never "
-             "denormal test a zero sum with x != -y (no false alarms for "
-             "zeros and tiny normal operands)"));
-
-static cl::opt<bool> AddSmallOr(
-    "agx-ieee-add-small-or", cl::init(true), cl::Hidden,
-    cl::desc("IEEE additions: the test of both operands small as "
-             "1 - ((x | y) << 1) >u 2^32 - 2^29 + 1 (both below 2^-95, not both "
-             "zero), so sums of zeros (a SIMD-group reduction's idle lanes, "
-             "padding) stay on the fast path instead of a far jump to the "
-             "slow path's zero test"));
 
 static cl::opt<bool> AddZeroSelect(
     "agx-ieee-add-zero-select", cl::init(true), cl::Hidden,
@@ -2151,10 +2129,10 @@ static bool lowerIEEEAdd(Instruction &I) {
     }
   }
   // x - x: +0 (or NaN) in both, a denormal x flushed or not.
-  if (AddExactTests && X == Y && Sub)
+  if (X == Y && Sub)
     return false;
   // x + x: 2x, exact; wrong only for a denormal x.
-  if (AddExactTests && X == Y && operandNotDenormal(I, 0))
+  if (X == Y && operandNotDenormal(I, 0))
     return false;
   // The hardware result is right unless both operands are below 2^-101:
   // otherwise the result is above 2^-102, so a denormal operand is below
@@ -2168,15 +2146,11 @@ static bool lowerIEEEAdd(Instruction &I) {
         if (Value *T = granSafe(I, B))
           return orChained(B, T);
         // (x + x: only a denormal x)
-        if (AddExactTests && X == Y) {
+        if (X == Y) {
           Value *T = SF.isDenormal(SF.bits(X));
           return orChained(B, T);
         }
         Value *Limit = SF.fconst(0x1p-101f);
-        auto Small = [&](Value *V) {
-          return B.CreateFCmpOLT(B.CreateUnaryIntrinsic(Intrinsic::fabs, V),
-                                 Limit);
-        };
         // (a loop-invariant operand: its limit, selected before the loop,
         // and one comparison of the other operand in the loop)
         if (auto It = InvariantAddOperand.find(&I);
@@ -2198,29 +2172,24 @@ static bool lowerIEEEAdd(Instruction &I) {
         // (operands never denormal: the hardware's sum is the exact one
         // unless the exact one is denormal, which the hardware flushes to
         // zero; a zero sum is right where x = -y, the zeros included)
-        if (AddExactTests && operandNotDenormal(I, 0) &&
-            operandNotDenormal(I, 1)) {
+        if (operandNotDenormal(I, 0) && operandNotDenormal(I, 1)) {
           Value *Zero = B.CreateFCmpOEQ(&I, ConstantFP::get(I.getType(), 0.0));
           Value *Ne = B.CreateFCmpUNE(X, Sub ? Y : B.CreateFNeg(Y));
           if (Value *P = chainPrev())
             return B.CreateSelect(Zero, B.CreateSelect(Ne, B.getTrue(), P), P);
           return B.CreateAnd(Zero, Ne);
         }
-        if (AddSmallOr) {
-          // (2^-95 > 2^-101: more false alarms only for two operands
-          // below 2^-95. k = 1 - ((x | y) << 1), one isub of a shifted
-          // operand: two zeros' is 1, and v = (x | y) << 1 in [2, 2^29)
-          // gives 2^32 + 1 - v, above 2^32 - 2^29 + 1)
-          Value *T = B.CreateICmpUGT(
-              B.CreateSub(SF.c32(1),
-                          B.CreateShl(B.CreateOr(SF.bits(X), SF.bits(Y)), 1)),
-              SF.c32(0xE0000001));
-          return orChained(B, T);
-        }
-        if (Value *P = chainPrev())
-          return B.CreateSelect(Small(X),
-                                B.CreateSelect(Small(Y), B.getTrue(), P), P);
-        return B.CreateAnd(Small(X), Small(Y));
+        // (both operands small, below 2^-95, not both zero, so that sums
+        // of zeros (a SIMD-group reduction's idle lanes, padding) stay on
+        // the fast path. 2^-95 > 2^-101: more false alarms only for two
+        // operands below 2^-95. k = 1 - ((x | y) << 1), one isub of a
+        // shifted operand: two zeros' is 1, and v = (x | y) << 1 in
+        // [2, 2^29) gives 2^32 + 1 - v, above 2^32 - 2^29 + 1)
+        Value *T = B.CreateICmpUGT(
+            B.CreateSub(SF.c32(1),
+                        B.CreateShl(B.CreateOr(SF.bits(X), SF.bits(Y)), 1)),
+            SF.c32(0xE0000001));
+        return orChained(B, T);
       },
       [&](SoftFloat &SF, IRBuilderBase &B) {
         return scaledAdd(SF, B, I, X, Y, Sub);
@@ -2657,24 +2626,18 @@ static bool lowerIEEEExp2Scaled(Instruction &I, Value *X, Intrinsic::ID ID,
         MDBuilder(I.getContext()).createUnlikelyBranchWeights());
     BasicBlock *Then = Term0->getParent(), *Head = Then->getSinglePredecessor();
     IRBuilder<> TB(Term0);
-    Value *Slow;
-    if (Exp2UnderflowZero) {
-      // (n <= -151: 2^f 2^n <= 2^-150, half the least denormal at most,
-      // rounds to +0 (a tie to even): the integer scaling only above)
-      Instruction *Term1 = SplitBlockAndInsertIfThen(
-          TB.CreateICmpSGT(NI, TB.getInt32(-151)), Term0->getIterator(), false);
-      IRBuilder<> SB(Term1);
-      SoftFloat SSF(SB);
-      Value *S = SSF.scaleByPow2(P, NI);
-      TB.SetInsertPoint(Term0);
-      PHINode *P1 = TB.CreatePHI(TB.getFloatTy(), 2);
-      P1->addIncoming(SSF.fconst(0.0f), Then);
-      P1->addIncoming(S, Term1->getParent());
-      Slow = P1;
-      Then = Term0->getParent();
-    } else {
-      Slow = SoftFloat(TB).scaleByPow2(P, NI);
-    }
+    // (n <= -151: 2^f 2^n <= 2^-150, half the least denormal at most,
+    // rounds to +0 (a tie to even): the integer scaling only above)
+    Instruction *Term1 = SplitBlockAndInsertIfThen(
+        TB.CreateICmpSGT(NI, TB.getInt32(-151)), Term0->getIterator(), false);
+    IRBuilder<> SB(Term1);
+    SoftFloat SSF(SB);
+    Value *S = SSF.scaleByPow2(P, NI);
+    TB.SetInsertPoint(Term0);
+    PHINode *Slow = TB.CreatePHI(TB.getFloatTy(), 2);
+    Slow->addIncoming(SSF.fconst(0.0f), Then);
+    Slow->addIncoming(S, Term1->getParent());
+    Then = Term0->getParent();
     BasicBlock *Join = Term0->getSuccessor(0);
     B.SetInsertPoint(Join, Join->getFirstInsertionPt());
     PHINode *Phi = B.CreatePHI(B.getFloatTy(), 2);
@@ -3425,12 +3388,6 @@ static bool lowerIEEEGroups(Function &F, SmallVectorImpl<Instruction *> &Ops,
 }
 
 
-static cl::opt<bool> CSEExactFMAs(
-    "agx-ieee-cse-fmas", cl::init(true), cl::Hidden,
-    cl::desc("Hardware fmas of a run's exact path that its fast path computed "
-             "already (operands from before the run) reuse those: MachineCSE "
-             "keeps both"));
-
 /// Replaces each float fma call by an identical one that dominates it.
 static void cseFMAs(Function &F) {
   DominatorTree DT(F);
@@ -3460,22 +3417,6 @@ static void cseFMAs(Function &F) {
       L.push_back(II);
     }
 }
-
-static cl::opt<bool> GranSafeMul(
-    "agx-ieee-gran-safe-mul", cl::init(true), cl::Hidden,
-    cl::desc("Products, sums and differences whose results are multiples of "
-             "2^-126 while the taint is clear test the taint, as such fmas "
-             "do"));
-
-static cl::opt<bool> LoadGroupAddUses(
-    "agx-ieee-load-group-add-uses", cl::init(true), cl::Hidden,
-    cl::desc("Load groups count additions and subtractions of the loaded "
-             "values as uses too (their granularities under the taint)"));
-
-static cl::opt<bool> LoadGroupStoredAny(
-    "agx-ieee-load-group-stored-any", cl::init(true), cl::Hidden,
-    cl::desc("A load group of threadgroup arrays whose stores are tested "
-             "(one flag load) forms at any number of uses"));
 
 static cl::opt<bool> LoadGroupConvFactors(
     "agx-ieee-load-group-conv-factors", cl::init(true), cl::Hidden,
@@ -3584,9 +3525,9 @@ static void granularities(Function &F, bool Groups,
     }
   }
   for (Instruction *I : Vals) {
-    bool Mul = GranSafeMul && (I->getOpcode() == Instruction::FMul ||
-                               I->getOpcode() == Instruction::FAdd ||
-                               I->getOpcode() == Instruction::FSub);
+    bool Mul = I->getOpcode() == Instruction::FMul ||
+               I->getOpcode() == Instruction::FAdd ||
+               I->getOpcode() == Instruction::FSub;
     if (!AGX::isFMA(getIntrinsicID(*I)) && !Mul)
       continue;
     bool Ok = Of(I) >= -126;
@@ -4044,8 +3985,8 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
     if (I->hasMetadata(KeepDenormalsTag) && isF32(I) &&
         (I->getOpcode() == Instruction::FMul ||
          AGX::isFMA(getIntrinsicID(*I)) ||
-         (LoadGroupAddUses && (I->getOpcode() == Instruction::FAdd ||
-                               I->getOpcode() == Instruction::FSub))))
+         I->getOpcode() == Instruction::FAdd ||
+         I->getOpcode() == Instruction::FSub))
       Ops.insert(I);
   if (Ops.empty())
     return false;
@@ -4090,7 +4031,7 @@ static bool groupLoadTests(Function &F, ArrayRef<Instruction *> Worklist) {
       });
     };
     auto Flush = [&]() {
-      bool Stored = LoadGroupStoredAny && AllStoreTested();
+      bool Stored = AllStoreTested();
       bool Conv = LoadGroupConvFactors && ConvUses >= Lanes.size();
       // (a group only the new rules form, additions' uses or a tested
       // store's flag at few uses, stays only where an operation of its
@@ -4419,7 +4360,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
     PromoteMemToReg({Taint}, DT);
     Taint = nullptr;
   }
-  if (Changed && CSEExactFMAs)
+  if (Changed)
     cseFMAs(F);
   return Changed;
 }

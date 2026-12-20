@@ -5,8 +5,8 @@
 ; for tiny ones into the thread's taint) times halves extended to float
 ; (multiples of 2^-24) and integers converted to
 ; float (multiples of 1). Products and sums are multiples of 2^-87 while the
-; taint is clear, so the fmul, the fma and the fadd test the taint
-; (-agx-ieee-gran-safe-mul), not their results or operands.
+; taint is clear, so the fmul, the fma and the fadd test the taint, not their
+; results or operands.
 
 ; CHECK-LABEL: define agx_kernel void @dequant(
 ; CHECK:         call i32 @llvm.umax.i32

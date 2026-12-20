@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-exp-selected-non-negative=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; v > t ? e^(v - t) : v: where the select takes the exponential its argument
 ; is at least 0, so no underflow select (+0 below -87.3), only the overflow
@@ -9,9 +8,6 @@
 ; CHECK-NOT: fcmpsel lte
 ; CHECK: fcmpsel gt
 ; CHECK: stop
-; OFF-LABEL: gt_runtime:
-; OFF: fcmpsel lte
-; OFF: stop
 define agx_kernel void @gt_runtime(ptr addrspace(1) %x, ptr addrspace(1) %y, float %t) {
   %i = call i32 @llvm.agx.thread.position.in.grid.x()
   %z = zext i32 %i to i64

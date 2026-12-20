@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare -agx-merge-phi-operations=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; x + 1 on both sides of a branch into a phi (jacobi2d's): one x + 1 at the
 ; join, with the flags both had; the side that still uses its own keeps it
@@ -11,8 +10,6 @@ declare i32 @llvm.agx.thread.position.in.grid.x()
 ; CHECK: j:
 ; CHECK-NEXT: %r{{[0-9]*}} = add i32 %x, 1
 ; CHECK-NOT: phi
-; OFF-LABEL: @both(
-; OFF: %r = phi i32
 define agx_kernel void @both(ptr addrspace(1) %p, i32 %n) {
 entry:
   %x = call i32 @llvm.agx.thread.position.in.grid.x()

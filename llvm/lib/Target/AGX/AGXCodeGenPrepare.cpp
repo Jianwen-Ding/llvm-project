@@ -665,16 +665,9 @@ public:
 char AGXUnifyExits::ID = 0;
 FunctionPass *llvm::createAGXUnifyExitsPass() { return new AGXUnifyExits(); }
 
-static cl::opt<unsigned> AGXMergeLoopExits(
-    "agx-merge-loop-exits", cl::init(16), cl::Hidden,
-    cl::desc("Largest latch of side-effect-free instructions a two-block loop "
-             "exiting from both blocks runs in its header, one exit (0: off)"));
-
-static cl::opt<bool> AGXMergeSameConditionIfs(
-    "agx-merge-same-condition-ifs", cl::init(true), cl::Hidden,
-    cl::desc("Merge an if on c whose join only holds phis and branches on c "
-             "again with the next if (JumpThreading, off on divergent "
-             "targets)"));
+/// Largest latch of side-effect-free instructions a two-block loop exiting
+/// from both blocks runs in its header, one exit.
+static constexpr unsigned MergeLoopExits = 16;
 
 /// A: br c, T1, M; T1: ...; br M; M: phis; br c, T2, J; T2: ...; br J (the
 /// same c, the same side): M's branch takes T2 exactly when A's took T1, so
@@ -686,8 +679,6 @@ static cl::opt<bool> AGXMergeSameConditionIfs(
 /// are those that run T1 either way. T2 without convergent calls (whose
 /// threads would be the same, but which are left in place).
 static bool mergeSameConditionIfs(Function &F) {
-  if (!AGXMergeSameConditionIfs)
-    return false;
   bool Changed = false;
   for (bool Again = true; Again;) {
     Again = false;
@@ -778,16 +769,6 @@ static bool mergeSameConditionIfs(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXMergeLoopExitsSelect(
-    "agx-merge-loop-exits-select", cl::init(true), cl::Hidden,
-    cl::desc("agx-merge-loop-exits' e1 or a == b as (e1 ? b : a) == b"));
-
-static cl::opt<bool> AGXBranchConditionSelects(
-    "agx-branch-condition-selects", cl::init(true), cl::Hidden,
-    cl::desc("A branch on c or (a p b), p true at equality, as "
-             "(c ? b : a) p b, and on c and (a q b), q false there, as "
-             "(c ? a : b) q b"));
-
 /// A branch on c1 or c2 (c1 and c2), both compares used only there, c2 an
 /// integer compare a p b: c1 selects b (a) where p holds at equality (does
 /// not): (c1 ? b : a) p b is c1 or (a p b), (c1 ? a : b) p b is c1 and
@@ -796,8 +777,6 @@ static cl::opt<bool> AGXBranchConditionSelects(
 /// x >= w || y >= h). Plain or / and only: their poison operands already
 /// make the branch undefined, as the select's do (L15-E738).
 static bool branchConditionSelects(Function &F, LoopInfo &LI) {
-  if (!AGXBranchConditionSelects)
-    return false;
   bool Changed = false;
   for (BasicBlock &BB : F) {
     // (not in a loop: find_first's exit on in and v <= t as a select lost
@@ -847,9 +826,15 @@ static bool branchConditionSelects(Function &F, LoopInfo &LI) {
   return Changed;
 }
 
+/// A loop of two blocks that exits from both (Mandelbrot's escape test in
+/// the header, its iteration count in the latch):
+///   H: ...; br e1, XH, T      T: (arithmetic); br e2, XT, H
+/// is structurized as an if inside the loop, with flags for which exit was
+/// taken, every iteration. Where T has no side effects and is small, it
+/// runs in H, the loop has one exit on e1 | e2, and a block after it goes
+/// to XH where e1 held, else to XT: T's work is wasted only on the last
+/// iteration of the threads that leave by e1.
 static bool mergeLoopExits(Function &F) {
-  if (!AGXMergeLoopExits)
-    return false;
   DominatorTree DT(F);
   LoopInfo LI(DT);
   SmallVector<Loop *, 4> Loops;
@@ -878,7 +863,7 @@ static bool mergeLoopExits(Function &F) {
     for (Instruction &I : *T) {
       if (I.isTerminator())
         continue;
-      if (isa<PHINode>(I) || ++N > AGXMergeLoopExits ||
+      if (isa<PHINode>(I) || ++N > MergeLoopExits ||
           !isSafeToSpeculativelyExecute(&I))
         Ok = false;
     }
@@ -905,9 +890,9 @@ static bool mergeLoopExits(Function &F) {
       using namespace PatternMatch;
       Value *A, *Bv;
       auto *C1 = dyn_cast<CmpInst>(E1);
-      if (AGXMergeLoopExitsSelect && C1 && C1->hasOneUse() &&
-          match(E2, m_SpecificICmp(ICmpInst::ICMP_EQ, m_Value(A),
-                                   m_Value(Bv))) &&
+      if (C1 && C1->hasOneUse() &&
+          match(E2,
+                m_SpecificICmp(ICmpInst::ICMP_EQ, m_Value(A), m_Value(Bv))) &&
           A->getType()->isIntegerTy(32) &&
           (L->isLoopInvariant(A) || L->isLoopInvariant(Bv))) {
         // (compared with the loop-invariant one: the counter then only
@@ -981,19 +966,12 @@ static bool foldConditionChains(Function &F, const TargetTransformInfo &TTI) {
   return Changed;
 }
 
-static cl::opt<bool> AGXMergePhiOperations(
-    "agx-merge-phi-operations", cl::init(true), cl::Hidden,
-    cl::desc("A phi of the same binary operation of the same operands from "
-             "each predecessor as that one operation in the phi's block"));
-
 /// phi [x op y, A], [x op y, B] is x op y in the phi's block, with the
 /// flags both had (each original goes where the phi was its only user): x
 /// and y dominate every predecessor, so the join. InstCombine's phi folding, which llc does not run: the PTX
 /// front end's x + 1 on both sides of a branch (jacobi2d), each then its own
 /// register and a copy at the join (L15-E421).
 static bool mergePhiOperations(Function &F) {
-  if (!AGXMergePhiOperations)
-    return false;
   bool Changed = false;
   for (BasicBlock &BB : F)
     for (PHINode &P : make_early_inc_range(BB.phis())) {
@@ -1039,24 +1017,6 @@ static bool mergePhiOperations(Function &F) {
     }
   return Changed;
 }
-
-static cl::opt<bool> AGXMaskedTailExits(
-    "agx-masked-tail-exits", cl::init(true), cl::Hidden,
-    cl::desc("A loop whose reductions take an identity once a mask on an "
-             "increasing index holds (a causal mask) exits there"));
-
-/// A loop whose only side effects are loads, and whose values carried
-/// around it (other than its induction) are reductions that a mask leaves
-/// unchanged, P' = op(P, select(m, identity, x)) or P' = select(m, P, y),
-/// where m is a compare of an increasing recurrence with a loop invariant
-/// that, once true, stays true (j > k, j >= k: a causal mask's j > row),
-/// leaves the loop as soon as the next iteration would be masked: those
-/// iterations change nothing (L15-E476).
-static cl::opt<bool> AGXMaskedHeadStarts(
-    "agx-masked-head-starts", cl::init(true), cl::Hidden,
-    cl::desc("agx-masked-tail-exits also starts a loop at the first "
-             "iteration a mask true up to some iteration leaves (a sliding "
-             "window's lower edge)"));
 
 /// The induction's start S0 (step s, the loop going on while iv.next < UB)
 /// advanced past the iterations where the mask A < K (A <= K) holds, A an
@@ -1151,8 +1111,8 @@ static bool raiseMaskedHead(Loop *L, PHINode *IV, BinaryOperator *IVNext,
 
 static cl::opt<bool> AGXMaskedTailUnmaskedBody(
     "agx-masked-tail-unmasked-body", cl::init(true), cl::Hidden,
-    cl::desc("agx-masked-tail-exits' loop skipped where its first iteration "
-             "is masked, the mask then false in it"));
+    cl::desc("A masked tail's loop skipped where its first iteration is "
+             "masked, the mask then false in it"));
 
 /// maskedTailExits' loop L (one block BB) whose iterations are unmasked from
 /// the first on under each of Masks (Pred(A, K): the tail's once its bound is
@@ -1274,12 +1234,20 @@ static cl::opt<bool> AGXMaskedHeadUnmaskedBody(
 
 static cl::opt<bool> AGXMaskedTailOr(
     "agx-masked-tail-or", cl::init(true), cl::Hidden,
-    cl::desc("agx-masked-tail-exits also for a mask that is an or with the "
+    cl::desc("A masked tail's exit also for a mask that is an or with the "
              "tail compare"));
 
+/// A loop whose only side effects are loads, and whose values carried
+/// around it (other than its induction) are reductions that a mask leaves
+/// unchanged, P' = op(P, select(m, identity, x)) or P' = select(m, P, y),
+/// where m is a compare of an increasing recurrence with a loop invariant
+/// that, once true, stays true (j > k, j >= k: a causal mask's j > row),
+/// leaves the loop as soon as the next iteration would be masked: those
+/// iterations change nothing (L15-E476).
+///
+/// It also starts a loop at the first iteration that a mask true up to
+/// some iteration leaves (a sliding window's lower edge).
 static bool maskedTailExits(Function &F) {
-  if (!AGXMaskedTailExits)
-    return false;
   using namespace PatternMatch;
   DominatorTree DT(F);
   LoopInfo LI(DT);
@@ -1400,7 +1368,7 @@ static bool maskedTailExits(Function &F) {
     // every reduction's mask implies Mask (the tail) / HeadMask, or it is
     // given up (a first reduction sets them)
     std::optional<MaskT> Mask, HeadMask;
-    bool First = true, TailOK = true, HeadOK = AGXMaskedHeadStarts;
+    bool First = true, TailOK = true, HeadOK = true;
     auto SameMask = [&](Value *C, bool Unmasked = false) {
       auto T = Implied(C, Unmasked, false, 0);
       auto H = Implied(C, Unmasked, true, 0);
@@ -1632,12 +1600,6 @@ static bool maskedTailExits(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXThreadDecidedBranches(
-    "agx-thread-decided-branches", cl::init(true), cl::Hidden,
-    cl::desc("A predecessor's edge into a block whose branch its own "
-             "condition decides (and on false, or on true) to that "
-             "branch's successor"));
-
 /// A block M ending in br (and C, Y) or br (or C, Y), where a predecessor P
 /// branches on C into M on the side that decides M's branch (C false into
 /// an and, true into an or): P's edge goes straight to M's successor for
@@ -1650,8 +1612,6 @@ static cl::opt<bool> AGXThreadDecidedBranches(
 /// nothing the edge would skip: no side effects, its values read only in M
 /// or by its successors' phis from it.
 static bool threadDecidedBranches(Function &F) {
-  if (!AGXThreadDecidedBranches)
-    return false;
   using namespace PatternMatch;
   bool Changed = false;
   DominatorTree DT(F);
@@ -1837,19 +1797,8 @@ bool AGXCodeGenPrepare::runOnFunction(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXRareHardwareBranch(
-    "agx-rare-hardware-branch", cl::init(true), cl::Hidden,
-    cl::desc("the expansions' hardware fallbacks (sin and cos past 2^22) in "
-             "a block run only where a thread needs them"));
-
-static cl::opt<unsigned> AGXRareFallbacksMin(
-    "agx-rare-fallbacks-min", cl::init(2), cl::Hidden,
-    cl::desc("fewest fallbacks of one condition in a block branched around"));
-
-static cl::opt<bool> AGXRareFallbacksHoist(
-    "agx-rare-fallbacks-hoist", cl::init(true), cl::Hidden,
-    cl::desc("what follows a branched-around fallback's selects and needs "
-             "neither them nor a write before it, ahead of the branch"));
+/// Fewest fallbacks of one condition in a block branched around.
+static constexpr unsigned RareFallbacksMin = 2;
 
 static cl::opt<bool> AGXRareFallbacksMerge(
     "agx-rare-fallbacks-merge", cl::init(true), cl::Hidden,
@@ -1892,7 +1841,7 @@ static bool branchRareFallbacksOnce(Function &F) {
     // (one hardware sin or cos is 8 instructions, which AGXLowerControlFlow
     // runs with an empty mask rather than jump over: the if would only add
     // its own two)
-    if (Group.size() < AGXRareFallbacksMin)
+    if (Group.size() < RareFallbacksMin)
       continue;
     // (the block the selects are in now: an earlier group's split of their
     // block moved them to its tail)
@@ -1910,25 +1859,22 @@ static bool branchRareFallbacksOnce(Function &F) {
     SmallPtrSet<Instruction *, 16> Stay(Group.begin(), Group.end());
     SmallVector<Instruction *, 16> Hoist;
     SmallPtrSet<Instruction *, 16> Hoisted;
-    if (AGXRareFallbacksHoist) {
-      bool Wrote = false;
-      for (Instruction &I : make_range(std::next(First->getIterator()),
-                                       BB->getTerminator()->getIterator())) {
-        bool Needs = any_of(I.operands(), [&](Value *V) {
-          auto *OI = dyn_cast<Instruction>(V);
-          return OI && Stay.count(OI);
-        });
-        bool Effects = I.mayWriteToMemory() || I.mayHaveSideEffects() ||
-                       (isa<CallBase>(I) && cast<CallBase>(I).isConvergent());
-        Wrote |= Effects;
-        if (Needs || Effects || (Wrote && I.mayReadFromMemory()) ||
-            any_of(Group, [&](SelectInst *S) {
-              return S->getFalseValue() == &I;
-            }))
-          Stay.insert(&I);
-        else
-          Hoist.push_back(&I), Hoisted.insert(&I);
-      }
+    bool Wrote = false;
+    for (Instruction &I : make_range(std::next(First->getIterator()),
+                                     BB->getTerminator()->getIterator())) {
+      bool Needs = any_of(I.operands(), [&](Value *V) {
+        auto *OI = dyn_cast<Instruction>(V);
+        return OI && Stay.count(OI);
+      });
+      bool Effects = I.mayWriteToMemory() || I.mayHaveSideEffects() ||
+                     (isa<CallBase>(I) && cast<CallBase>(I).isConvergent());
+      Wrote |= Effects;
+      if (Needs || Effects || (Wrote && I.mayReadFromMemory()) ||
+          any_of(Group,
+                 [&](SelectInst *S) { return S->getFalseValue() == &I; }))
+        Stay.insert(&I);
+      else
+        Hoist.push_back(&I), Hoisted.insert(&I);
     }
     auto Before = [&](Value *V) {
       auto *I = dyn_cast<Instruction>(V);
@@ -1947,7 +1893,7 @@ static bool branchRareFallbacksOnce(Function &F) {
       for (SelectInst *S : Group)
         if (Ready(S))
           Sels.push_back(S);
-      if (Sels.empty() || Sels.size() < AGXRareFallbacksMin)
+      if (Sels.empty() || Sels.size() < RareFallbacksMin)
         continue;
     } else {
       if (!all_of(Group, Ready))
@@ -2042,13 +1988,6 @@ static bool branchRareFallbacks(Function &F) {
 }
 
 namespace {
-/// branchRareFallbacks as a pass of its own, after the SimplifyCFG before
-/// structurization.
-static cl::opt<bool> AGXWideDivisionUnlikely(
-    "agx-wide-division-unlikely", cl::init(true), cl::Hidden,
-    cl::desc("Weight the 64-bit side of a bypassed division (CodeGenPrepare's "
-             "test that both operands fit 32 bits) unlikely"));
-
 /// (L15-E860) CodeGenPrepare's slow-division bypass branches on whether a
 /// 64-bit division's operands fit 32 bits (icmp ult (or a, b), 2^32, or the
 /// test reused as icmp ugt (or a, b), 2^32 - 1) to a 32-bit division and to
@@ -2059,8 +1998,6 @@ static cl::opt<bool> AGXWideDivisionUnlikely(
 /// out of line.
 static bool weightBypassedDivisions(Function &F) {
   using namespace PatternMatch;
-  if (!AGXWideDivisionUnlikely)
-    return false;
   bool Changed = false;
   for (BasicBlock &BB : F) {
     auto *Br = dyn_cast<CondBrInst>(BB.getTerminator());
@@ -2097,6 +2034,8 @@ static bool weightBypassedDivisions(Function &F) {
   return Changed;
 }
 
+/// branchRareFallbacks as a pass of its own, after the SimplifyCFG before
+/// structurization.
 class AGXRareFallbacks : public FunctionPass {
 public:
   static char ID;
@@ -2106,7 +2045,7 @@ public:
     if (skipFunction(F))
       return false;
     bool Changed = weightBypassedDivisions(F);
-    return (AGXRareHardwareBranch && branchRareFallbacks(F)) || Changed;
+    return branchRareFallbacks(F) || Changed;
   }
 };
 } // namespace

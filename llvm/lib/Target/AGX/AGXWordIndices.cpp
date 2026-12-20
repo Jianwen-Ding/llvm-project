@@ -55,32 +55,6 @@ using namespace llvm::PatternMatch;
 
 #define DEBUG_TYPE "agx-word-indices"
 
-static cl::opt<bool> AGXWordIndicesOpt(
-    "agx-loop-word-indices", cl::init(true), cl::Hidden,
-    cl::desc("Index a loop's word accesses by a counter of words beside its "
-             "counter of bytes or halves"));
-
-static cl::opt<bool> AGXWordIndicesExit(
-    "agx-loop-word-indices-exit", cl::init(true), cl::Hidden,
-    cl::desc("The loop's exit compare of a counter whose accesses all moved "
-             "to the counter of words, on that counter"));
-
-static cl::opt<bool> AGXWordIndicesExitCount(
-    "agx-loop-word-indices-exit-count", cl::init(true), cl::Hidden,
-    cl::desc("A loop's count of iterations from 0 that only its exit "
-             "compare with a loop-invariant bound reads, as the counter of "
-             "words against that bound in words"));
-
-static cl::opt<bool> AGXExitOnStepCounter(
-    "agx-loop-exit-on-step-counter", cl::init(true), cl::Hidden,
-    cl::desc("-agx-loop-word-indices-exit-count against any other counter "
-             "of the loop by a power of two, not only a counter of words"));
-
-static cl::opt<bool> AGXExitCountUsesAfter(
-    "agx-loop-exit-count-uses-after", cl::init(true), cl::Hidden,
-    cl::desc("-agx-loop-word-indices-exit-count where the count is also read "
-             "after the exit it equals the bound at (taking the bound)"));
-
 static cl::opt<unsigned> AGXWordIndicesOffsets(
     "agx-loop-word-indices-offsets", cl::init(1), cl::Hidden,
     cl::desc("Most further offsets (an add each) for each base"));
@@ -232,12 +206,6 @@ static cl::opt<bool> AGXHalfIndexSplits(
     cl::desc("A loop's 16-byte half load at a base plus a 32-bit index of "
              "halves as two 8-byte ones from bases 8 bytes apart"));
 
-static cl::opt<bool> AGXHalfPointerCounters(
-    "agx-half-pointer-counters", cl::init(true), cl::Hidden,
-    cl::desc("A pointer LSR steps by twice a 32-bit counter of halves from "
-             "0 as the base plus the counter's halves, its 16-byte half "
-             "loads as two 8-byte ones from bases 8 bytes apart"));
-
 /// LSR steps a row of halves by pointers beside a 32-bit counter of halves
 /// (hdot_dyn: two rows' pointers by 16 bytes, j by 8): each pointer a
 /// 64-bit add an iteration. Where the counter j goes up from 0 by t without
@@ -269,8 +237,6 @@ static void splitHalfLoad(LoadInst *LD, Value *P0, Type *ElemTy, Value *Base8,
 }
 
 static bool halfPointerCounters(Function &F, LoopInfo &LI) {
-  if (!AGXHalfPointerCounters && !AGXHalfIndexSplits)
-    return false;
   bool Changed = false;
   const DataLayout &DL = F.getDataLayout();
   Type *I64 = Type::getInt64Ty(F.getContext());
@@ -280,7 +246,7 @@ static bool halfPointerCounters(Function &F, LoopInfo &LI) {
       continue;
     SmallVector<PHINode *, 4> Ptrs;
     for (PHINode &P : L->getHeader()->phis())
-      if (AGXHalfPointerCounters && P.getType()->isPointerTy() &&
+      if (P.getType()->isPointerTy() &&
           P.getType()->getPointerAddressSpace() == AGX::DEVICE_ADDRESS &&
           P.getNumIncomingValues() == 2)
         Ptrs.push_back(&P);
@@ -696,23 +662,22 @@ void WordIndexer::collectSteps() {
     if (auto *WN = dyn_cast<BinaryOperator>(C.WNext))
       Steps.push_back(
           {C.W, WN, C.W->getIncomingBlock(0), C.W->getIncomingBlock(1)});
-  if (AGXExitOnStepCounter)
-    for (Loop *L : LI.getLoopsInPreorder()) {
-      BasicBlock *Pre = L->getLoopPreheader(), *Latch = L->getLoopLatch();
-      if (!Pre || !Latch)
+  for (Loop *L : LI.getLoopsInPreorder()) {
+    BasicBlock *Pre = L->getLoopPreheader(), *Latch = L->getLoopLatch();
+    if (!Pre || !Latch)
+      continue;
+    for (PHINode &Q : L->getHeader()->phis()) {
+      if (!Q.getType()->isIntegerTy(32) || Q.getNumIncomingValues() != 2 ||
+          any_of(Steps, [&](const Stepped &T) { return T.W == &Q; }))
         continue;
-      for (PHINode &Q : L->getHeader()->phis()) {
-        if (!Q.getType()->isIntegerTy(32) || Q.getNumIncomingValues() != 2 ||
-            any_of(Steps, [&](const Stepped &T) { return T.W == &Q; }))
-          continue;
-        auto *QN = dyn_cast<BinaryOperator>(Q.getIncomingValueForBlock(Latch));
-        const APInt *SQ;
-        if (QN && QN->getParent() == Latch &&
-            match(QN, m_Add(m_Specific(&Q), m_APInt(SQ))) && SQ->isPowerOf2() &&
-            !SQ->isNegative())
-          Steps.push_back({&Q, QN, Pre, Latch});
-      }
+      auto *QN = dyn_cast<BinaryOperator>(Q.getIncomingValueForBlock(Latch));
+      const APInt *SQ;
+      if (QN && QN->getParent() == Latch &&
+          match(QN, m_Add(m_Specific(&Q), m_APInt(SQ))) && SQ->isPowerOf2() &&
+          !SQ->isNegative())
+        Steps.push_back({&Q, QN, Pre, Latch});
     }
+  }
 }
 
 bool WordIndexer::exitCountOn(Stepped &S) {
@@ -837,8 +802,7 @@ bool WordIndexer::countUses(PHINode &P, BinaryOperator *Inc, BasicBlock *H,
       // (any use outside the loop: checked below to be after the
       // exit taken when inc = n)
       if (UI->getParent() != H && UI->getParent() != Latch &&
-          (!AGXExitCountUsesAfter ? isa<PHINode>(UI)
-                                  : !LI.getLoopFor(H)->contains(UI))) {
+          !LI.getLoopFor(H)->contains(UI)) {
         Outside.push_back(&U);
         continue;
       }
@@ -863,7 +827,7 @@ bool WordIndexer::countUses(PHINode &P, BinaryOperator *Inc, BasicBlock *H,
             Phi && Phi->getParent() == Equal &&
             Phi->getIncomingBlock(*U) == Latch)
           return false;
-        if (!AGXExitCountUsesAfter || Equal->getSinglePredecessor() != Latch ||
+        if (Equal->getSinglePredecessor() != Latch ||
             LI.getLoopFor(H)->getExitingBlock() != Latch)
           return true;
         BasicBlock *At = isa<PHINode>(UI)
@@ -892,7 +856,7 @@ bool WordIndexer::run(Function &F, AssumptionCache &AC,
   SmallVector<WeakTrackingVH, 4> Left;
   for (Counter &C : Counters)
     Left.push_back(C.Phi);
-  for (Counter &C : AGXWordIndicesExit ? Counters : SmallVector<Counter, 4>()) {
+  for (Counter &C : Counters) {
     if (!Done.insert(C.Phi).second)
       continue;
     exitCompareOnWords(C);
@@ -904,21 +868,19 @@ bool WordIndexer::run(Function &F, AssumptionCache &AC,
   // then w.start + n / s_p * s_w, which no earlier one equals mod 2^32 where
   // n's bound / s_p * s_w < 2^32 (L15-E624).
   collectSteps();
-  if (AGXWordIndicesExitCount)
-    for (Stepped &S : Steps)
-      Changed |= exitCountOn(S);
+  for (Stepped &S : Steps)
+    Changed |= exitCountOn(S);
   // A counter now read by nothing but its own increment (hscale_dyn's
   // halves beside its words and its count of iterations): nothing later
   // deletes the cycle, which kept an add and a register.
-  if (AGXWordIndicesExit)
-    for (WeakTrackingVH &V : Left)
-      if (auto *P = dyn_cast_or_null<PHINode>(V))
-        RecursivelyDeleteDeadPHINode(P);
+  for (WeakTrackingVH &V : Left)
+    if (auto *P = dyn_cast_or_null<PHINode>(V))
+      RecursivelyDeleteDeadPHINode(P);
   return Changed;
 }
 
 bool AGXWordIndices::runOnFunction(Function &F) {
-  if (!AGXWordIndicesOpt || skipFunction(F))
+  if (skipFunction(F))
     return false;
   LoopInfo &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
   bool HalfPtrs = halfPointerCounters(F, LI);

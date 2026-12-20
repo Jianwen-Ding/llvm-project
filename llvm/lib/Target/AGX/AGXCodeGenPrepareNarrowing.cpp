@@ -50,19 +50,6 @@
 using namespace llvm;
 using namespace llvm::AGXCGP;
 
-/// A loop of two blocks that exits from both (Mandelbrot's escape test in
-/// the header, its iteration count in the latch):
-///   H: ...; br e1, XH, T      T: (arithmetic); br e2, XT, H
-/// is structurized as an if inside the loop, with flags for which exit was
-/// taken, every iteration. Where T has no side effects and is small, it
-/// runs in H, the loop has one exit on e1 | e2, and a block after it goes
-/// to XH where e1 held, else to XT: T's work is wasted only on the last
-/// iteration of the threads that leave by e1.
-static cl::opt<bool> AGXSignedWideMuls(
-    "agx-signed-wide-muls", cl::init(true), cl::Hidden,
-    cl::desc("A 64-bit product of a sign-extended i32 and a zero-extended "
-             "non-negative i32 as the product of two sign extensions"));
-
 /// mul i64 (sext a), (zext b) with b not negative (zext nneg, or known): the
 /// zext is b's sign extension, made next to the mul, so that the selector
 /// sees two sign extensions (one imadd with .sx sources) and not an unsigned
@@ -70,8 +57,6 @@ static cl::opt<bool> AGXSignedWideMuls(
 /// instructions), which it also does when the zext is in another block (an
 /// i64 register).
 bool AGXCGP::signedWideMuls(Function &F) {
-  if (!AGXSignedWideMuls)
-    return false;
   const DataLayout &DL = F.getDataLayout();
   bool Changed = false;
   for (Instruction &I : instructions(F)) {
@@ -190,11 +175,6 @@ bool AGXCGP::narrowMaskedIndices(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXRelativeIndexSelects(
-    "agx-relative-index-selects", cl::init(true), cl::Hidden,
-    cl::desc("A loop's chain of selects of the counter plus constants "
-             "(argmax's index) kept relative to the counter"));
-
 /// A loop-carried value p chained through selects of the counter plus
 /// constants (an unrolled argmax: p = c0 ? i : p, c1 ? i | 1 : p, ...):
 /// every unrolled copy computes its i + k (an or or add each), the selects
@@ -203,8 +183,6 @@ static cl::opt<bool> AGXRelativeIndexSelects(
 /// and p = d + i is formed where it is used after the loop (L15-E490).
 /// Exact in wrapping integer arithmetic.
 bool AGXCGP::relativeIndexSelects(Function &F) {
-  if (!AGXRelativeIndexSelects)
-    return false;
   DominatorTree DT(F);
   LoopInfo LI(DT);
   if (LI.empty())
@@ -406,11 +384,6 @@ bool AGXCGP::relativeIndexSelects(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXRebaseLoopIndices(
-    "agx-rebase-loop-indices", cl::init(true), cl::Hidden,
-    cl::desc("A loop's device access at B[zext(X + Y)], X invariant, as (B + "
-             "zext(X))[zext(Y)] where another access's index is Y"));
-
 /// In a loop, an access at B[zext(x + y)] (x invariant, x + y not wrapping)
 /// beside one at C[y'] whose index is y as well (a convolution's x[i + k]
 /// and w[k], k the counter): loop strength reduction keeps a counter for
@@ -418,8 +391,6 @@ static cl::opt<bool> AGXRebaseLoopIndices(
 /// accesses take one index register (and the loop's counter is that one),
 /// for an invariant base computed once (L15-E398).
 bool AGXCGP::rebaseLoopIndices(Function &F) {
-  if (!AGXRebaseLoopIndices)
-    return false;
   DominatorTree DT(F);
   LoopInfo LI(DT);
   if (LI.empty())
@@ -870,10 +841,6 @@ static cl::opt<bool> AGXNarrowBoundedI64(
 /// shifts, masks and adds (L15-E405). AGXNarrowInductions runs it again
 /// once the counters are narrowed (L15-E426). (Not as range attributes on the
 /// positions, which the DAG's address folds then use: E391.)
-static cl::opt<bool> AGXNarrowBoundedScaledIndices(
-    "agx-narrow-bounded-scaled-indices", cl::init(true), cl::Hidden,
-    cl::desc("narrowBoundedI64 also for an address's zext(x) << s or * c"));
-
 bool AGX::narrowBoundedI64(Function &F) {
   if (!AGXNarrowBoundedI64)
     return false;
@@ -1017,8 +984,7 @@ bool AGX::narrowBoundedI64(Function &F) {
     // the 64-bit shift's two halves and add, L15-E866)
     auto ScaledPast = [&]() {
       auto *CI = dyn_cast<ConstantInt>(BO->getOperand(1));
-      if (!AGXNarrowBoundedScaledIndices || !CI ||
-          !isa<ZExtInst>(BO->getOperand(0)))
+      if (!CI || !isa<ZExtInst>(BO->getOperand(0)))
         return false;
       uint64_t Sh;
       if (BO->getOpcode() == Instruction::Shl)
@@ -1255,14 +1221,10 @@ bool AGXCGP::narrowTruncatedOps(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXBoundedPositionFlags(
-    "agx-bounded-position-flags", cl::init(true), cl::Hidden,
-    cl::desc("nuw / nsw on a thread or threadgroup position's shl or mul by a "
-             "constant that its upper_bound keeps from wrapping"));
-
 static cl::opt<bool> AGXBoundedPositionFlagsLoops(
     "agx-bounded-position-flags-loops", cl::init(true), cl::Hidden,
-    cl::desc("-agx-bounded-position-flags only for shifts a loop reads"));
+    cl::desc("nuw / nsw on a bounded position's shl or mul only for shifts a "
+             "loop reads"));
 
 /// A position p below b by the kernel's upper_bound (AGX::knownUpperBound):
 /// p << c and p * c cannot wrap where (b - 1) << c stays below 2^31. The
@@ -1272,8 +1234,6 @@ static cl::opt<bool> AGXBoundedPositionFlagsLoops(
 /// (L15-E867). Run by AGXLowerAIR in llc, before any pass caches a scalar
 /// evolution of the shifts.
 bool AGX::boundedPositionFlags(Function &F) {
-  if (!AGXBoundedPositionFlags)
-    return false;
   bool Changed = false;
   std::unique_ptr<DominatorTree> DT;
   std::unique_ptr<LoopInfo> LI;

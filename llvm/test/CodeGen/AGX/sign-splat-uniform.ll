@@ -1,6 +1,5 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s --check-prefix=ASR
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants -agx-sign-splat-compares=0 < %s | FileCheck %s --check-prefix=ASR
 
 ; x >> 31 (arithmetic), the sign splat: with the constants in uniforms, an
 ; icmpsel of x < 0 with -1 a uniform (the ALU's), not an asr (the shared

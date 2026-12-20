@@ -96,20 +96,12 @@ namespace AGX {
 /// Whether wide constants go to preloaded uniforms (-agx-uniform-constants):
 /// then they hold no general purpose registers.
 bool uniformConstantsEnabled();
-/// Whether x & (2^k - 1) is an and with the mask in a uniform where the
-/// constants are (-agx-low-mask-and-uniform), not a bfeil.
-bool lowMaskAndInUniforms();
 /// Whether a 16-bit field under the clear bits of a constant is one bfeil
 /// with that base (-agx-field-base-16).
 bool fieldBase16();
-/// Whether x & m under the clear bits of a constant is one bfeil as well.
-bool fieldBaseAnd();
 /// Whether x >> 31 (logical) is a compare-select of x < 0, not a bfeil
 /// (-agx-sign-bit-compares).
 bool signBitCompares();
-/// Whether x >> 31 (arithmetic) is a compare-select of x < 0 with a uniform
-/// -1, with -agx-uniform-constants (-agx-sign-splat-compares).
-bool signSplatCompares();
 /// Gives the special register reads of F their range return attributes (see
 /// AGXSpecialRegisterRanges.cpp), and lists the calls it gave one in Added.
 /// With ForAnalysis (ranges the caller takes off again), also the kernel's
@@ -134,7 +126,7 @@ std::optional<uint64_t> knownUpperBound(const Function &F, unsigned IntrinsicID)
 /// (L15-E405), which AGXNarrowInductions runs again once the counters are
 /// narrowed (L15-E426).
 bool narrowBoundedI64(Function &F);
-/// nuw / nsw on shifts and multiplies of bounded positions (-agx-bounded-position-flags).
+/// nuw / nsw on shifts and multiplies of bounded positions.
 bool boundedPositionFlags(Function &F);
 std::optional<APInt> scevUpperBound(const SCEV *S, ScalarEvolution &SE,
                                     const Function &F);

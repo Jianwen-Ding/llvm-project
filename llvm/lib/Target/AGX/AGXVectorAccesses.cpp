@@ -38,25 +38,11 @@
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
-#include "llvm/Support/CommandLine.h"
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
 
 #define DEBUG_TYPE "agx-vector-accesses"
-
-static cl::opt<bool> AGXNarrowVectorLoads(
-    "agx-narrow-vector-loads", cl::init(true), cl::Hidden,
-    cl::desc("Load only the used lanes of a vector load"));
-
-static cl::opt<bool> AGXWideLanesAs32(
-    "agx-wide-lanes-as-32", cl::init(true), cl::Hidden,
-    cl::desc("Load and store vectors of two 64-bit lanes as four 32-bit "
-             "lanes"));
-
-static cl::opt<bool> AGXSplitPermutedStores(
-    "agx-split-permuted-stores", cl::init(true), cl::Hidden,
-    cl::desc("Split vector stores whose lanes would need register copies"));
 
 namespace {
 
@@ -351,12 +337,12 @@ bool AGXVectorAccesses::runOnFunction(Function &F) {
       if (BeforeVectorizer ? isa<LoadInst>(I) : isa<StoreInst>(I))
         Accesses.push_back(&I);
   for (Instruction *I : Accesses) {
-    if (BeforeVectorizer && AGXNarrowVectorLoads)
+    if (BeforeVectorizer)
       Changed |= narrowLoad(*cast<LoadInst>(I));
-    else if (!BeforeVectorizer && AGXSplitPermutedStores)
+    else
       Changed |= splitStore(*cast<StoreInst>(I));
   }
-  if (!BeforeVectorizer && AGXWideLanesAs32) {
+  if (!BeforeVectorizer) {
     SmallVector<Instruction *, 16> Wide;
     for (BasicBlock &BB : F)
       for (Instruction &I : BB)

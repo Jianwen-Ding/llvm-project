@@ -1,6 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-reciprocal-finite-exp=0 < %s | FileCheck %s --check-prefix=SEL
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-reciprocal-sqrt=0 -agx-reciprocal-converted=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; 1 / (e^x + c), c >= 1: the divisor is at least 1 or a NaN, so the
 ; reciprocal step of the division without its scaling of the divisor's
@@ -19,13 +17,6 @@
 ; CHECK-NOT: bfi
 ; CHECK-NOT: 2122317824
 ; CHECK: stop
-; SEL-LABEL: sigmoid:
-; SEL: rcp {{r[0-9]+}}, [[D:r[0-9]+]]
-; SEL: mov_imm [[K:r[0-9]+]], 2122317824
-; SEL: fcmpsel gt, {{r[0-9]+}}, [[D]], [[K]], 0,
-; SEL: stop
-; OFF-LABEL: sigmoid:
-; OFF: bfi {{r[0-9]+}}, {{r[0-9]+}}, 128, 23
 define agx_kernel void @sigmoid(ptr addrspace(1) %p, float %x) {
   %n = fneg float %x
   %e = call float @llvm.exp.f32(float %n)
@@ -56,8 +47,6 @@ define agx_kernel void @half(ptr addrspace(1) %p, float %x) {
 ; CHECK-NEXT: fcmpsel eq, {{r[0-9]+}}, [[E]], [[E]], [[Y]], [[Y0]]
 ; CHECK-NOT: fcmpsel
 ; CHECK: stop
-; OFF-LABEL: rsqrt:
-; OFF: bfi {{r[0-9]+}}, {{r[0-9]+}}, 128, 23
 define agx_kernel void @rsqrt(ptr addrspace(1) %p, float %x) {
   %s = call float @llvm.sqrt.f32(float %x)
   %r = fdiv float 1.0, %s
@@ -73,8 +62,6 @@ define agx_kernel void @rsqrt(ptr addrspace(1) %p, float %x) {
 ; CHECK-NEXT: fmadd32 [[E:r[0-9]+]], [[D]].neg, [[Y0]], 1.0
 ; CHECK-NEXT: fmadd32 [[Y:r[0-9]+]], [[E]], [[Y0]], [[Y0]]
 ; CHECK-NEXT: fcmpsel eq, {{r[0-9]+}}, [[E]], [[E]], [[Y]], [[Y0]]
-; OFF-LABEL: inv_int:
-; OFF: bfi {{r[0-9]+}}, {{r[0-9]+}}, 128, 23
 define agx_kernel void @inv_int(ptr addrspace(1) %p, i32 %n) {
   %f = sitofp i32 %n to float
   %r = fdiv float 1.0, %f

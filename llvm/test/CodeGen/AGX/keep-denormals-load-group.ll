@@ -13,7 +13,7 @@
 ; it; with -agx-ieee-taint-spans a span branching on the taint before it,
 ; see keep-denormals-taint-spans.ll).
 ; The exact path's first fma, whose operands come from before the run, reuses
-; the fast path's (-agx-ieee-cse-fmas).
+; the fast path's.
 ; Each key is one subtraction
 ; of the shifted bits, 1 - (bits << 1) (a zero's 1, a nonzero value's larger
 ; the smaller it is), and both tests read the keys' unsigned maximum: some

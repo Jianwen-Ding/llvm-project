@@ -1,7 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-narrow-vector-loads=0 \
-; RUN:   -agx-split-permuted-stores=0 -verify-machineinstrs < %s \
-; RUN:   | FileCheck %s --check-prefix=OFF
 
 ; A vector store of loaded lanes in another order would need register copies:
 ; it is stored as the runs that need none.
@@ -12,8 +9,6 @@
 ; CHECK-NOT:  mov
 ; CHECK:      device_store 0, i32, x, r[[B]], u2_u3, 0
 ; CHECK-NEXT: device_store 0, i32, x, r[[A]], u2_u3, 1
-; OFF-LABEL:  swap:
-; OFF:        device_store 0, i32, xy,
 define agx_kernel void @swap(ptr addrspace(1) %in, ptr addrspace(1) %out) {
   %a = load i32, ptr addrspace(1) %in, align 4
   %p1 = getelementptr inbounds i8, ptr addrspace(1) %in, i64 4
@@ -43,8 +38,6 @@ define agx_kernel void @copy(ptr addrspace(1) %in, ptr addrspace(1) %out) {
 ; CHECK-LABEL: partial:
 ; CHECK:      device_load 0, i32, xyz, r{{[0-9]+}}_r{{[0-9]+}}_r{{[0-9]+}}, u0_u1, 0
 ; CHECK-NOT:  device_load
-; OFF-LABEL:  partial:
-; OFF:        device_load {{[01]}}, i32, xyzw,
 define agx_kernel void @partial(ptr addrspace(1) %in, ptr addrspace(1) %out) {
   %ab = load <2 x i32>, ptr addrspace(1) %in, align 8
   %a = extractelement <2 x i32> %ab, i64 0
