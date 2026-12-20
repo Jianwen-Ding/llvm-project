@@ -28,6 +28,12 @@ add_llvm_target(AGXCodeGen
   AGXAsmPrinter.cpp
   AGXCmpXchgLoops.cpp
   AGXCodeGenPrepare.cpp
+  AGXCodeGenPrepareDivision.cpp
+  AGXCodeGenPrepareFloat.cpp
+  AGXCodeGenPrepareLanes.cpp
+  AGXCodeGenPrepareMemory.cpp
+  AGXCodeGenPrepareMinMax.cpp
+  AGXCodeGenPrepareNarrowing.cpp
   AGXMathExpansion.cpp
   AGXMemCluster.cpp
   AGXUniformConstants.cpp
