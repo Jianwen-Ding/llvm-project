@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-log-abs-core=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-log-offset-split=0 < %s | FileCheck %s --check-prefix=FIELD
 
 ; log's polynomial is of |x| (every result of a negative x or a NaN is
@@ -9,10 +8,6 @@
 ; CHECK: bfeil {{.*}}, 24, mask 0xFF
 ; CHECK-NOT: bfeil {{.*}}, 24, mask 0xFF
 ; CHECK: device_store
-; OFF-LABEL: logpow:
-; OFF: bfeil {{.*}}, 24
-; OFF: bfeil {{.*}}, 24
-; OFF: device_store
 define agx_kernel void @logpow(ptr addrspace(1) %p, ptr addrspace(1) %q) {
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
   %z = zext i32 %t to i64

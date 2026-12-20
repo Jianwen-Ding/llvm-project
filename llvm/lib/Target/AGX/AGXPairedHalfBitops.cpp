@@ -33,16 +33,10 @@
 #include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/InitializePasses.h"
-#include "llvm/Support/CommandLine.h"
 
 using namespace llvm;
 
 #define DEBUG_TYPE "agx-paired-half-bitops"
-
-static cl::opt<bool> AGXPairHalfBitops(
-    "agx-pair-half-bitops", cl::init(true), cl::Hidden,
-    cl::desc("A 32-bit value's two halves through the same 16-bit bitop "
-             "with the same constant as one 32-bit bitop"));
 
 namespace {
 
@@ -73,7 +67,7 @@ static std::optional<uint64_t> imm16(Register R,
 }
 
 bool AGXPairedHalfBitopsPass::runOnMachineFunction(MachineFunction &MF) {
-  if (!AGXPairHalfBitops || skipFunction(MF.getFunction()))
+  if (skipFunction(MF.getFunction()))
     return false;
   MachineRegisterInfo &MRI = MF.getRegInfo();
   const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();

@@ -1,7 +1,6 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes=agx-stride-loop-versioning -S < %s | FileCheck %s
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes=agx-stride-loop-versioning -agx-stride-loop-trip-counter=0 -S < %s | FileCheck %s --check-prefix=NOCNT
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-cluster-loop-loads < %s | FileCheck %s --check-prefix=CLUSTER
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-cluster-loop-loads -agx-loop-loads-past-threadgroup-atomics=0 < %s | FileCheck %s --check-prefix=NOTG
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s -o /dev/null
 
 ; A grid-stride histogram: a device load, a relaxed threadgroup atomic per
@@ -48,9 +47,6 @@ exit:
 ; CLUSTER-DAG:   %k1 = load i32, ptr addrspace(1)
 ; CLUSTER:       atomicrmw volatile add ptr addrspace(3) %h0
 ; CLUSTER:       atomicrmw volatile add ptr addrspace(3) %h1
-; NOTG-LABEL: @hist2(
-; NOTG:          atomicrmw volatile add ptr addrspace(3) %h0
-; NOTG:          %k1 = load i32, ptr addrspace(1)
 define agx_kernel void @hist2(ptr addrspace(1) %keys, i32 %s, i32 %n) {
 entry:
   br label %loop

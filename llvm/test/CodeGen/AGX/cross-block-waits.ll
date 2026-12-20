@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-max-unskipped-instrs=4 -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-cross-block-waits=0 < %s | FileCheck %s --check-prefix=BLOCK
 
 ; Guarded loads whose results are first used after the joins stay in flight
 ; across the ifs (L15-E428): one wait, before the sum, not one at the end of
@@ -20,11 +19,6 @@
 ; CHECK-NEXT:  fadd32
 ; CHECK-NOT:   wait
 ; CHECK:       stop
-; BLOCK-LABEL: guarded:
-; BLOCK:       device_load
-; BLOCK-NEXT:  wait 0
-; BLOCK:       device_load
-; BLOCK-NEXT:  wait 0
 define agx_kernel void @guarded(ptr addrspace(1) %p, ptr addrspace(1) %o, i32 %a, i32 %b) {
 entry:
   %x = call i32 @llvm.agx.thread.position.in.grid.x()

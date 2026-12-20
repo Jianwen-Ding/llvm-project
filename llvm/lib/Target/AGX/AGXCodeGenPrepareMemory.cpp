@@ -80,11 +80,6 @@ bool AGXCGP::expandMemIntrinsics(Function &F, const TargetTransformInfo &TTI) {
   return !Worklist.empty();
 }
 
-static cl::opt<bool> AGXForwardOwnSlots(
-    "agx-forward-own-slots", cl::init(true), cl::Hidden,
-    cl::desc("Loads of a thread's own slot of threadgroup memory that only "
-             "its thread writes as the value it last stored there"));
-
 /// Whether S is a thread's index in its threadgroup, unique to it: the
 /// linear index, or the x position in a threadgroup known to be one row
 /// ("agx-threads-per-threadgroup"="X,1,1"), maybe extended.
@@ -115,8 +110,6 @@ static bool isUniqueThreadIndex(const SCEV *S, const Function &F) {
 /// barriers between. Those loads become that value (SSAUpdater's phis);
 /// the stores stay, for the other threads that read them.
 bool AGXCGP::forwardOwnSlots(Function &F) {
-  if (!AGXForwardOwnSlots)
-    return false;
   DominatorTree DT(F);
   LoopInfo LI(DT);
   OwnScalarEvolution OwnSE(F, DT, LI);
@@ -1018,11 +1011,6 @@ bool AGXCGP::hoistInvariantAddressParts(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXSpeculateThreadgroupLoads(
-    "agx-speculate-threadgroup-loads", cl::init(true), cl::Hidden,
-    cl::desc("Run a guarded threadgroup load that stays within its global "
-             "unconditionally, a select in place of the if"));
-
 /// A: br c, T, J; T: threadgroup loads within their globals and arithmetic
 /// that may run anywhere; br J; J: phis (v = c ? sm[l] : x, the PTX front
 /// end's block reductions): T's code runs in A and J's phis are selects. The
@@ -1031,8 +1019,6 @@ static cl::opt<bool> AGXSpeculateThreadgroupLoads(
 /// value undefined, not the program, which then selects the other value):
 /// an if, its skip and pop fewer, for a select.
 bool AGXCGP::speculateThreadgroupLoads(Function &F) {
-  if (!AGXSpeculateThreadgroupLoads)
-    return false;
   struct Candidate {
     BasicBlock *A, *T, *J;
   };
@@ -1104,13 +1090,6 @@ bool AGXCGP::speculateThreadgroupLoads(Function &F) {
   return !Safe.empty();
 }
 
-static cl::opt<bool> AGXSinkBarrierFences(
-    "agx-sink-barrier-fences", cl::init(true), cl::Hidden,
-    cl::desc("Move a workgroup fence that ends a block into its successors "
-             "when each begins with a threadgroup barrier and a workgroup "
-             "fence, so that the fence right before the barrier orders for "
-             "the one after it"));
-
 /// The first instruction of BB from I on that may touch memory (or a
 /// terminator), past instructions that only compute.
 static Instruction *nextMemoryInstruction(Instruction *I) {
@@ -1131,8 +1110,6 @@ static Instruction *nextMemoryInstruction(Instruction *I) {
 /// fence moves to the start of each successor: every path still runs it once,
 /// with no memory access crossing it.
 bool AGXCGP::sinkBarrierFences(Function &F) {
-  if (!AGXSinkBarrierFences)
-    return false;
   SyncScope::ID Workgroup = F.getContext().getOrInsertSyncScopeID("workgroup");
   auto IsWorkgroupFence = [&](const Instruction *I) {
     auto *Fence = dyn_cast_or_null<FenceInst>(I);

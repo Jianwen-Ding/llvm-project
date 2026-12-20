@@ -34,31 +34,10 @@
 using namespace llvm;
 using namespace llvm::PatternMatch;
 
-static cl::opt<bool> ExpMagicRound(
-    "agx-exp-magic-round", cl::init(true), cl::Hidden,
-    cl::desc("exp's n = round(x / ln 2) by adding and subtracting 1.5 2^23, "
-             "its integer the sum's low bits (no rint or convert)"));
-
-static cl::opt<bool> LogAbsCore(
-    "agx-log-abs-core", cl::init(true), cl::Hidden,
-    cl::desc("log, log2 and log10's polynomial of |x| (what pow's is of): "
-             "the same value for every x it is not replaced for"));
-
-static cl::opt<bool> LogExponentByAdd(
-    "agx-log-exponent-by-add", cl::init(true), cl::Hidden,
-    cl::desc("log's exponent e as the float 2^23 + e (e under 2^23's "
-             "bits) less 2^23 + 127: one add, no subtract and convert"));
-
 static cl::opt<bool> LogOffsetSplit(
     "agx-log-offset-split", cl::init(true), cl::Hidden,
     cl::desc("log's 2^e (1 + f) with 1 + f in (sqrt(1/2), sqrt(2)] from x's "
              "bits plus 1 - sqrt(1/2)'s: no compare and selects"));
-
-static cl::opt<bool> LogFastTwoSum(
-    "agx-log-fast-two-sum", cl::init(true), cl::Hidden,
-    cl::desc("log's sums with their errors as Fast2Sum (the first addend "
-             "the larger): the same exact error in three operations, not "
-             "six"));
 
 static cl::opt<bool> ExpNaNThroughScale(
     "agx-exp-nan-through-scale", cl::init(true), cl::Hidden,
@@ -87,93 +66,15 @@ static cl::opt<bool> HalfExpOverflowByArg(
              "no NaN select"),
     cl::init(true), cl::Hidden);
 
-static cl::opt<bool> ExpFlushedUnderflow(
-    "agx-exp-flushed-underflow", cl::init(true), cl::Hidden,
-    cl::desc("exp below a maximum whose users flush denormal operands: "
-             "clamped at its +0 bound, no +0 select"));
-
-static cl::opt<bool> PowConstantEnds(
-    "agx-pow-constant-ends", cl::init(true), cl::Hidden,
-    cl::desc("pow(x, y) of a finite nonzero constant y: |x| = 0 and inf by "
-             "two selects of the results y's sign gives"));
-
-static cl::opt<bool> FusedExactScales(
-    "agx-math-fused-exact-scales", cl::init(true), cl::Hidden,
-    cl::desc("c - 2 y and the like as one fma where the scaling is exact: "
-             "tanh's 1 - 2 y, asin's pi / 2 - 2 p, asin's and acos's "
-             "(1 - a) / 2, x - 2 round(x / 2)"));
-
-static cl::opt<bool> TanhDoubledClamp(
-    "agx-tanh-doubled-clamp", cl::init(true), cl::Hidden,
-    cl::desc("tanh's 2 min(|x|, 9) as min(|x| + |x|, 18)"));
-
-static cl::opt<bool> SinCosMagicRound(
-    "agx-sincos-magic-round", cl::init(true), cl::Hidden,
-    cl::desc("sin / cos's j = round(2 x / pi) likewise, the quadrant the "
-             "sum's low bits"));
-
-static cl::opt<bool> SinCosMinusByShift(
-    "agx-sincos-minus-by-shift", cl::init(true), cl::Hidden,
-    cl::desc("sin and cos's minus quadrants as (q << 30) < 0, an ALU shift "
-             "and compare, not (q & 2) != 0, which selects to a bit-field "
-             "extract on the shared unit"));
-
-static cl::opt<bool> SinCosSharedOdd(
-    "agx-sincos-shared-odd", cl::init(true), cl::Hidden,
-    cl::desc("cos's polynomial select by sin's odd quadrant, its operands "
-             "swapped, not by (q + 1) & 1"));
-
-static cl::opt<bool> ExpCoreProduct(
-    "agx-exp-core-product", cl::init(true), cl::Hidden,
-    cl::desc("expf's r + r^2 p as fma(p r, r, r), two registers, not "
-             "fma(p, r r, r), three"));
-
-static cl::opt<bool> CosHorner(
-    "agx-cos-horner", cl::init(true), cl::Hidden,
-    cl::desc("cosf's 1 - z / 2 + z^2 p as fma(z, fma(z, p, -1/2), 1)"));
-
-static cl::opt<bool> ExpFusedRound(
-    "agx-exp-fused-round", cl::init(true), cl::Hidden,
-    cl::desc("expf's magic-number round of x log2(e) as one fma"));
-
-static cl::opt<bool> SinCosFusedRound(
-    "agx-sincos-fused-round", cl::init(true), cl::Hidden,
-    cl::desc("sin / cos's magic-number round of x 2 / pi as one fma"));
-
-static cl::opt<bool> LogLowFma(
-    "agx-log-low-fma", cl::init(true), cl::Hidden,
-    cl::desc("With the constants in uniforms, logf's low part (errors) + e "
-             "ln2_lo as one fma"));
-
 static cl::opt<bool> ExpLowSelect(
     "agx-exp-low-select", cl::init(true), cl::Hidden,
     cl::desc("e^(hi + lo) (pow): lo as 0 where |hi| >= 89, not the result's "
              "+inf / +0 selects"));
 
-static cl::opt<bool> ExpPoly5(
-    "agx-exp-poly5", cl::init(true), cl::Hidden,
-    cl::desc("expf's e^r - 1 - r as r^2 times a minimax polynomial of "
-             "degree 4, not Cephes' of degree 5"));
-
-static cl::opt<bool> PowConstantTail(
-    "agx-pow-constant-tail", cl::init(true), cl::Hidden,
-    cl::desc("pow by a finite nonzero constant: no select of x = 1 and one "
-             "NaN select for a NaN or a negative finite x"));
-
-static cl::opt<bool> TanQuotientSigns(
-    "agx-tan-quotient-signs", cl::init(true), cl::Hidden,
-    cl::desc("tan as sin / cos's polynomials by quadrant, the quotient's sign "
-             "the odd quadrant's, without the two halves' signs"));
-
 static cl::opt<bool> NegatedClamp(
     "agx-exp-negated-clamp",
     cl::desc("e^-y clamps y and negates the clamp"), cl::init(true),
     cl::Hidden);
-
-static cl::opt<bool> ExpMaxDifference(
-    "agx-exp-max-difference",
-    cl::desc("e^(a - max(a, b)) without the overflow clamp and select"),
-    cl::init(true), cl::Hidden);
 
 static cl::opt<bool> IntegerLdexp(
     "agx-exp-integer-scale",
@@ -188,22 +89,6 @@ static cl::opt<bool> ExpNonNegative(
              "of at most 18, without the overflow select)"),
     cl::init(true), cl::Hidden);
 
-static cl::opt<bool> HalfFastHyperbolic(
-    "agx-half-fast-hyperbolic",
-    cl::desc("half tanh, sinh and cosh with the hardware's exponential"),
-    cl::init(true), cl::Hidden);
-
-static cl::opt<bool> HalfFastDivision(
-    "agx-half-fast-division",
-    cl::desc("half math functions' divisions by the hardware's reciprocal"),
-    cl::init(true), cl::Hidden);
-
-static cl::opt<bool> NarrowFastSqrt(
-    "agx-narrow-fast-sqrt",
-    cl::desc("half and bfloat math functions' square roots by the "
-             "hardware's approximation"),
-    cl::init(true), cl::Hidden);
-
 static cl::opt<bool> Exp2DirectReduction(
     "agx-exp2-direct-reduction",
     cl::desc("precise exp2 reduced by n = roundeven(x) directly"),
@@ -214,26 +99,10 @@ static cl::opt<bool> AbsNegatedClamp(
     cl::desc("exp(-|y|) below a maximum: |y| clamped by the mirrored bound, "
              "the select of y itself"));
 
-static cl::opt<bool> Exp2BelowMax(
-    "agx-exp2-below-max",
-    cl::desc("2^x and 10^x of x at most 0 (below a maximum): no upper clamp"),
-    cl::init(true), cl::Hidden);
-
 static cl::opt<bool> AtanQuotientStep(
     "agx-atan-quotient-step", cl::init(true), cl::Hidden,
     cl::desc("atan's -1 / a and (a - 1) / (a + 1) by the reciprocal step and "
              "a Markstein correction"));
-
-static cl::opt<bool> NarrowSinCosReduction(
-    "agx-narrow-sincos-reduction",
-    cl::desc("bfloat sin / cos: pi / 2 in two parts"),
-    cl::init(true), cl::Hidden);
-
-static cl::opt<bool> BFloatShortPolys(
-    "agx-bfloat-short-polys",
-    cl::desc("bfloat tanh, sinh, cosh, asin, acos (and AIR's asinh, acosh, "
-             "atanh, tanpi) with their polynomials' highest terms left out"),
-    cl::init(true), cl::Hidden);
 
 namespace {
 /// The argument whose compares give the +inf / +0 results (exp's, or
@@ -305,7 +174,7 @@ public:
   Value *poly(Value *Z, ArrayRef<double> C) {
     // (a bfloat result: the highest-degree terms PolyDrop says, at most down
     // to two, L15-E351)
-    if (PolyDrop && BFloatShortPolys)
+    if (PolyDrop)
       C = C.drop_front(std::min<size_t>(PolyDrop, C.size() - 2));
     Value *P = k(C[0]);
     for (double V : C.drop_front())
@@ -323,21 +192,20 @@ public:
   /// \p Approx: the hardware's square root for a half or bfloat result,
   /// where every such result was checked to be the same (L15-E333).
   Value *sqrt(Value *X, bool Approx = false) {
-    if (Approx && NarrowResult && NarrowFastSqrt)
+    if (Approx && NarrowResult)
       return hw(Intrinsic::sqrt, X);
     return call(Intrinsic::sqrt, {X});
   }
   Value *exp(Value *X) { return call(Intrinsic::exp, {X}); }
   Value *expPrecise(Value *X, bool NoOverflow = false) {
     return expHiLo(X, nullptr, /*Bounded=*/false,
-                   (ExpMaxDifference && NoOverflow) || noExpOverflow(X));
+                   NoOverflow || noExpOverflow(X));
   }
 
   /// Whether 2^x / 10^x's x is known below a maximum (the caller's analysis
   /// or noExpOverflow's form).
   static bool belowMax(Value *X, bool NoOverflow) {
-    return Exp2BelowMax && ExpMaxDifference &&
-           (NoOverflow || noExpOverflow(X));
+    return NoOverflow || noExpOverflow(X);
   }
 
   /// x = a - max(a, b) (maxnum, maximumnum or maximum, either order, or a
@@ -345,7 +213,7 @@ public:
   /// comparison flushes, or a NaN; e^x does not overflow, so the clamp above
   /// and the +inf select go (L15-E270).
   static bool noExpOverflow(Value *X) {
-    if (!ExpMaxDifference || !X->getType()->isFloatTy())
+    if (!X->getType()->isFloatTy())
       return false;
     Value *A, *M;
     if (!match(X, m_FSub(m_Value(A), m_Value(M))))
@@ -377,8 +245,7 @@ public:
   Value *div(Value *A, Value *X) {
     // A half or bfloat result: a times the hardware's reciprocal (L15-E329,
     // E331; scalars: the reciprocal intrinsic does not split)
-    if (NarrowResult && HalfFastDivision && !PreciseDivision &&
-        !Ty->isVectorTy())
+    if (NarrowResult && !PreciseDivision && !Ty->isVectorTy())
       return mul(A, rcp(X));
     return B.CreateFDiv(A, X);
   }
@@ -391,8 +258,7 @@ public:
   /// (a - 1) / (a + 1): every float input's atan the same, L15-E501). The
   /// division otherwise (a half or bfloat result's reciprocal product).
   Value *quotientAboveOne(Value *N, Value *D) {
-    if ((NarrowResult && HalfFastDivision && !PreciseDivision &&
-         !Ty->isVectorTy()) ||
+    if ((NarrowResult && !PreciseDivision && !Ty->isVectorTy()) ||
         !AtanQuotientStep || !NoDenormals)
       return div(N, D);
     Value *Y0 = rcp(D);
@@ -434,10 +300,7 @@ public:
   /// in [0.5, 1]: 1 - a is exact there (Sterbenz), and so its half, the
   /// fma's 0.5 - 0.5 a the same; any a > 1 is negative either way, the
   /// square root's NaN (L15-E638).
-  Value *halfOneMinus(Value *A) {
-    return FusedExactScales ? fma(k(-0.5), A, k(0.5))
-                            : mul(k(0.5), sub(k(1.0), A));
-  }
+  Value *halfOneMinus(Value *A) { return fma(k(-0.5), A, k(0.5)); }
 
   Value *asin(Value *X) {
     if (bfloatResult())
@@ -449,10 +312,7 @@ public:
     // One polynomial, of the argument the range picks.
     Value *P = asinSmall(sel(Big, S, A));
     // (2 p is exact: one fma, L15-E638)
-    Value *R = sel(Big,
-                   FusedExactScales ? fma(k(-2.0), P, k(M_PI_2))
-                                    : sub(k(M_PI_2), mul(k(2.0), P)),
-                   P);
+    Value *R = sel(Big, fma(k(-2.0), P, k(M_PI_2)), P);
     // |x| > 1: the square root is NaN.
     R = sel(gt(A, 1.0), S, R);
     return copysign(R, X);
@@ -502,7 +362,7 @@ public:
   Value *halfExp(Value *A) {
     // A half result: the hardware's 2^(a log2(e)), halved (from a = 88 an
     // infinity, as is the half result from a = 11.8: L15-E329)
-    if (HalfResult && HalfFastHyperbolic)
+    if (HalfResult)
       return mul(k(0.5), hw(Intrinsic::exp2, mul(A, k(M_LOG2E))));
     // One exponential: e^a / 2, or e^(a - ln 2) from 88 on, a - ln 2 as
     // (a - 0.693359375) + 2.12194440e-4 (the first exact for a >= 88: a
@@ -530,9 +390,9 @@ public:
   Value *quarterOver(Value *H) {
     Value *Y0 = rcp(H);
     // (a half or bfloat result: no Newton step, L15-E329, E338)
-    Value *Y = NarrowResult && HalfFastHyperbolic ? Y0 : rcpStep(H, Y0);
+    Value *Y = NarrowResult ? Y0 : rcpStep(H, Y0);
     // (a half result is infinite from h = 2^16: no select)
-    if (HalfResult && HalfFastHyperbolic)
+    if (HalfResult)
       return mul(k(0.25), Y);
     return sel(gt(H, 0x1p124), k(0.0), mul(k(0.25), Y));
   }
@@ -569,18 +429,14 @@ public:
     // no clamp of the argument.
     // (Its n is in [0, 26]: e^r 2^n is a normal float, neither the +inf nor
     // the +0 of ldexp's selects (L15-E274).)
-    Value *S =
-        HalfResult && HalfFastHyperbolic
-            ? hw(Intrinsic::exp2, mul(k(2.0 * M_LOG2E), A))
-            : expHiLo(TanhDoubledClamp
-                          // 2 min(a, 9) as min(a + a, 18): the doubling
-                          // reads x with the abs modifier, no select of |x|
-                          // (an and with 0x7fffffff) (L15-E471)
-                          ? sel(gt(A, 9.0), k(18.0), add(A, A))
-                          : mul(k(2.0), sel(gt(A, 9.0), k(9.0), A)),
-                      nullptr,
-                      /*Bounded=*/true, /*NoOverflow=*/ExpNonNegative,
-                      /*NonNegative=*/ExpNonNegative);
+    Value *S = HalfResult
+                   ? hw(Intrinsic::exp2, mul(k(2.0 * M_LOG2E), A))
+                   // 2 min(a, 9) as min(a + a, 18): the doubling reads x with
+                   // the abs modifier, no select of |x| (an and with
+                   // 0x7fffffff) (L15-E471)
+                   : expHiLo(sel(gt(A, 9.0), k(18.0), add(A, A)), nullptr,
+                             /*Bounded=*/true, /*NoOverflow=*/ExpNonNegative,
+                             /*NonNegative=*/ExpNonNegative);
     // 2 / d for d = s + 1 in [2, e^18 + 1] (or a NaN): twice the correctly
     // rounded reciprocal y0 + y0 (1 - d y0) (lowerFDIV32's, whose rcp and
     // fmas scale with d's exponent here, no result near the flushed or the
@@ -588,11 +444,9 @@ public:
     // special cases.
     Value *D = add(S, k(1.0));
     Value *Y0 = rcp(D);
-    Value *Y = NarrowResult && HalfFastHyperbolic ? Y0 : rcpStep(D, Y0);
+    Value *Y = NarrowResult ? Y0 : rcpStep(D, Y0);
     // (2 y is exact: one fma, L15-E638)
-    Value *Big = copysign(FusedExactScales ? fma(k(-2.0), Y, k(1.0))
-                                           : sub(k(1.0), mul(k(2.0), Y)),
-                          X);
+    Value *Big = copysign(fma(k(-2.0), Y, k(1.0)), X);
     return sel(lt(A, 0.625), Small, Big);
   }
 
@@ -601,11 +455,8 @@ public:
     // reduction, E350), every half and bfloat input's tangent the same
     // (L15-E353; the hardware's sin and cos were not)
     // (float: the expansions sin and cos get, as one)
-    if (NarrowResult ? NarrowSinCosReduction : TanQuotientSigns) {
-      auto [S, C] = sinAndCos(X, TanQuotientSigns);
-      return div(S, C);
-    }
-    return div(call(Intrinsic::sin, {X}), call(Intrinsic::cos, {X}));
+    auto [S, C] = sinAndCos(X, /*ForQuotient=*/true);
+    return div(S, C);
   }
 
   Value *asinh(Value *X) {
@@ -658,7 +509,7 @@ public:
   /// x - 2 round(x / 2), exactly: in [-1, 1].
   Value *halfTurns(Value *X) {
     Value *R = call(Intrinsic::roundeven, {mul(X, k(0.5))});
-    return FusedExactScales ? fma(k(-2.0), R, X) : sub(X, mul(k(2.0), R));
+    return fma(k(-2.0), R, X);
   }
 
   /// sin(pi r) and cos(pi r) for |r| <= 1/4, with pi r as a rounded
@@ -717,16 +568,8 @@ public:
     Value *Lo = fma(X, k(C), B.CreateFNeg(Hi));
     return {Hi, fma(X, k(C - (double)(float)C), Lo)};
   }
-  /// a + b as the rounded sum and its error (Knuth's two-sum).
-  std::pair<Value *, Value *> twoSum(Value *A, Value *X) {
-    Value *S = add(A, X);
-    Value *BB = sub(S, A);
-    Value *Err = add(sub(A, sub(S, BB)), sub(X, BB));
-    return {S, Err};
-  }
-
   /// a + x and its error for |a| >= |x| or a = 0 (Fast2Sum): the error is
-  /// exact, so the same as twoSum's.
+  /// exact, so the same as Knuth's two-sum's.
   std::pair<Value *, Value *> fastTwoSum(Value *A, Value *X) {
     Value *S = add(A, X);
     return {S, sub(X, sub(S, A))};
@@ -801,7 +644,7 @@ public:
     // (for float results: half and bfloat ones keep Cephes' terms, which
     // a bfloat result drops two of, L15-E351)
     Value *P =
-        ExpPoly5 && !NarrowResult
+        !NarrowResult
             ? poly(R, {0.0013814327539876103, 0.008368846029043198,
                        0.04166828468441963, 0.1666651964187622,
                        0.4999999403953552})
@@ -809,9 +652,7 @@ public:
                        4.1665795894e-2, 1.6666665459e-1, 5.0000001201e-1});
     // (fma(p r, r, r) reads p r and r, a 1-cycle fma where p, r r and r
     // took 2, L15-E704)
-    if (ExpCoreProduct)
-      return add(fma(mul(P, R), R, R), k(1.0));
-    return add(fma(P, mul(R, R), R), k(1.0));
+    return add(fma(mul(P, R), R, R), k(1.0));
   }
 
   /// e^(hi + lo), lo a small correction (or none: an addition of +0.0 only
@@ -838,11 +679,10 @@ public:
     // integer sum wraps: all selected away.)
     // (Not below a maximum: there only the clamp at -104 would go, and the
     // argument held to the end took a register: attn_decode_f16 +1.1% tput.)
-    bool FlushedUnderflow = ExpResultFlushed && ExpFlushedUnderflow &&
-                            ExpMagicRound && NoDenormals && IntegerLdexp;
+    bool FlushedUnderflow = ExpResultFlushed && NoDenormals && IntegerLdexp;
     bool Unclamped = !Lo && !Bounded && !NoOverflow && ExpUnclamped &&
-                     ExpOverflowByArg && ExpMagicRound && NativeNaN &&
-                     NoDenormals && IntegerLdexp;
+                     ExpOverflowByArg && NativeNaN && NoDenormals &&
+                     IntegerLdexp;
     if (Unclamped || AB.Arg) {
       C = Hi;
     } else if (NoOverflow && !Bounded && !Lo && AbsNegatedClamp &&
@@ -878,23 +718,18 @@ public:
     }
     // (the fma reads x and two uniforms; with the constants in registers it
     // would read three, no faster than the product and sum)
-    bool Fused = ExpMagicRound && ExpFusedRound && AGX::uniformConstantsEnabled();
+    bool Fused = AGX::uniformConstantsEnabled();
     Value *T = Fused ? nullptr : mul(C, k(M_LOG2E));
-    Value *N, *MagicBits = nullptr;
-    if (ExpMagicRound) {
-      // |t| <= 151: t + 1.5 2^23 rounds to the integer nearest t, ties to
-      // even (1.5 2^23 is even), on the FP pipe instead of the shared
-      // units' rint and convert (L15-E469); n = that - 1.5 2^23 exactly.
-      // (As one fma, the integer nearest x log2(e) unrounded: any n near
-      // it reduces x as well, r staying within a few ulps of ln(2) / 2,
-      // L15-E706.)
-      Value *M = Fused ? fma(C, k(M_LOG2E), k(12582912.0))
-                               : add(T, k(12582912.0));
-      N = sub(M, k(12582912.0));
-      MagicBits = B.CreateBitCast(M, intTy());
-    } else {
-      N = call(Intrinsic::roundeven, {T});
-    }
+    // |t| <= 151: t + 1.5 2^23 rounds to the integer nearest t, ties to
+    // even (1.5 2^23 is even), on the FP pipe instead of the shared
+    // units' rint and convert (L15-E469); n = that - 1.5 2^23 exactly.
+    // (As one fma, the integer nearest x log2(e) unrounded: any n near
+    // it reduces x as well, r staying within a few ulps of ln(2) / 2,
+    // L15-E706.)
+    Value *M =
+        Fused ? fma(C, k(M_LOG2E), k(12582912.0)) : add(T, k(12582912.0));
+    Value *N = sub(M, k(12582912.0));
+    Value *MagicBits = B.CreateBitCast(M, intTy());
     Value *R = fma(B.CreateFNeg(N), k(0.693359375), C);
     R = fma(B.CreateFNeg(N), k(-2.12194440e-4), R);
     // e^(hi + lo) of an unbounded hi (pow): lo as 0 where |hi| >= 89 (or a
@@ -959,8 +794,8 @@ public:
   /// NaN select (a NaN x fails both compares; its magic bits shift to 0 and
   /// leave e^r's NaN) (L15-E485).
   ArgBounds boundsByArg(Value *X, double OverAt, double ZeroAt) {
-    if (!Exp2BoundsByArg || Exp2DirectReduction || !ExpMagicRound ||
-        !NativeNaN || !NoDenormals || !IntegerLdexp || !ExpOverflowByArg)
+    if (!Exp2BoundsByArg || Exp2DirectReduction || !NativeNaN || !NoDenormals ||
+        !IntegerLdexp || !ExpOverflowByArg)
       return {};
     Value *Y;
     if (NegatedClamp && match(X, m_FNeg(m_Value(Y))))
@@ -1025,23 +860,16 @@ public:
       Bits = B.CreateAdd(B.CreateShl(Bits, ki(1)),
                          ki(2 * (0x3f800000 - 0x3f3504f4)));
       Value *Field = B.CreateLShr(Bits, ki(24));
-      E = LogExponentByAdd
-              ? add(B.CreateBitCast(B.CreateOr(Field, ki(0x4b000000)), Ty),
-                    k(-8388735.0))
-              : B.CreateSIToFP(B.CreateSub(Field, ki(127)), Ty);
+      E = add(B.CreateBitCast(B.CreateOr(Field, ki(0x4b000000)), Ty),
+              k(-8388735.0));
     } else {
     // (the biased exponent field under 2^23's bits is the float 2^23 + e;
     // less 2^23 + 127 exactly: L15-E614)
-    E =
-        LogExponentByAdd
-            ? add(B.CreateBitCast(
-                      B.CreateOr(B.CreateAnd(B.CreateLShr(Bits, ki(23)),
-                                             ki(0xff)),
-                                 ki(0x4b000000)),
-                      Ty),
-                  k(-8388735.0))
-            : B.CreateSIToFP(
-                  B.CreateSub(B.CreateLShr(Bits, ki(23)), ki(127)), Ty);
+    E = add(B.CreateBitCast(
+                B.CreateOr(B.CreateAnd(B.CreateLShr(Bits, ki(23)), ki(0xff)),
+                           ki(0x4b000000)),
+                Ty),
+            k(-8388735.0));
     }
     if (Tiny)
       E = sel(Tiny, sub(E, k(23.0)), E);
@@ -1078,22 +906,19 @@ public:
     LogParts L = logParts(X);
     // (|f| > |y|: y is about -f^2 / 2 with |f| <= 0.415; |e ln 2| from
     // 0.693 above |f + y| <= 0.347 unless e = 0, its product +0: L15-E616)
-    auto Sum = [&](Value *A, Value *X) {
-      return LogFastTwoSum ? fastTwoSum(A, X) : twoSum(A, X);
-    };
-    auto [S, Err] = Sum(L.F, L.Y);
+    auto [S, Err] = fastTwoSum(L.F, L.Y);
     // e ln 2 in two parts, the first exact for |e| < 2^15.
-    auto [Hi, Err2] = Sum(mul(L.E, k(0.693359375)), S);
+    auto [Hi, Err2] = fastTwoSum(mul(L.E, k(0.693359375)), S);
     // (e ln2_lo and the errors' sum as one fma, one rounding: with the
     // constant a uniform it reads e and the sum, L15-E708)
-    Value *Lo = LogLowFma && AGX::uniformConstantsEnabled()
+    Value *Lo = AGX::uniformConstantsEnabled()
                     ? fma(L.E, k(-2.12194440e-4), add(Err, Err2))
                     : add(add(Err, Err2), mul(L.E, k(-2.12194440e-4)));
     return {Hi, Lo};
   }
   /// The x of log's polynomial: |x|, pow's, where both are of one value
   /// (logSpecial replaces every result of a negative x or a NaN).
-  Value *logCoreArg(Value *X) { return LogAbsCore ? abs(X) : X; }
+  Value *logCoreArg(Value *X) { return abs(X); }
   Value *logPrecise(Value *X) {
     auto [Hi, Lo] = logHiLo(logCoreArg(X));
     return logSpecial(X, add(Hi, Lo));
@@ -1136,8 +961,8 @@ public:
     // for |x| = 0 and inf, whose results y's sign gives, two selects, not
     // logSpecial's three, the product and its test: L15-E648)
     auto *YC = dyn_cast<ConstantFP>(Y);
-    if (PowConstantEnds && YC && YC->getValueAPF().isFinite() &&
-        !YC->isZero() && std::fabs(YC->getValueAPF().convertToDouble()) <= 0x1p20) {
+    if (YC && YC->getValueAPF().isFinite() && !YC->isZero() &&
+        std::fabs(YC->getValueAPF().convertToDouble()) <= 0x1p20) {
       bool Pos = !YC->isNegative();
       R = sel(B.CreateFCmpOEQ(AX, k(0.0)), k(Pos ? 0.0 : INFINITY), R);
       R = sel(B.CreateFCmpOEQ(AX, k(INFINITY)), k(Pos ? INFINITY : 0.0), R);
@@ -1150,8 +975,7 @@ public:
     // (a finite nonzero constant y: x = 1 gives exactly 1 already, log(1)
     // being 0 and e^(+-0) 1, and a non-integer y's NaN of a negative finite
     // x and a NaN x's are one select of ult(x, 0) and x != -inf, L15-E718)
-    if (PowConstantTail && YC && YC->getValueAPF().isFinite() &&
-        !YC->isZero()) {
+    if (YC && YC->getValueAPF().isFinite() && !YC->isZero()) {
       APFloat YV = YC->getValueAPF();
       APFloat T = YV;
       T.roundToIntegral(APFloat::rmTowardZero);
@@ -1200,8 +1024,7 @@ public:
     // four cycles; fewer results an ulp off, L15-E705)
     Value *CP = poly(Z, {2.443315711809948e-5, -1.388731625493765e-3,
                          4.166664568298827e-2});
-    Value *C = CosHorner ? fma(Z, fma(Z, CP, k(-0.5)), k(1.0))
-                         : fma(mul(Z, Z), CP, fma(k(-0.5), Z, k(1.0)));
+    Value *C = fma(Z, fma(Z, CP, k(-0.5)), k(1.0));
     return {S, C};
   }
 
@@ -1214,33 +1037,25 @@ public:
   /// -(c / s) there and s / c elsewhere, and (-c) / s is -(c / s) exactly
   /// (L15-E503).
   std::pair<Value *, Value *> sinAndCos(Value *X, bool ForQuotient = false) {
-    bool Fused = SinCosMagicRound && SinCosFusedRound &&
-                 AGX::uniformConstantsEnabled();
+    bool Fused = AGX::uniformConstantsEnabled();
     Value *T = Fused ? nullptr : mul(X, k(M_2_PI));
-    Value *J, *QBits = nullptr;
-    if (SinCosMagicRound) {
-      // Where |x| < 2^22 (the expansion's range; beyond, the hardware's is
-      // taken) |t| < 2^22: j = t + 1.5 2^23 - 1.5 2^23 rounds to even as
-      // rint does, and the sum's bits are 0x4b400000 + j, whose low two
-      // bits are the quadrant's (L15-E470).
-      // (as one fma, as expf's: j the integer nearest x 2 / pi unrounded,
-      // L15-E707)
-      Value *M = Fused ? fma(X, k(M_2_PI), k(12582912.0))
-                                  : add(T, k(12582912.0));
-      J = sub(M, k(12582912.0));
-      QBits = B.CreateBitCast(M, intTy());
-    } else {
-      J = call(Intrinsic::roundeven, {T});
-    }
+    // Where |x| < 2^22 (the expansion's range; beyond, the hardware's is
+    // taken) |t| < 2^22: j = t + 1.5 2^23 - 1.5 2^23 rounds to even as
+    // rint does, and the sum's bits are 0x4b400000 + j, whose low two
+    // bits are the quadrant's (L15-E470).
+    // (as one fma, as expf's: j the integer nearest x 2 / pi unrounded,
+    // L15-E707)
+    Value *M = Fused ? fma(X, k(M_2_PI), k(12582912.0)) : add(T, k(12582912.0));
+    Value *J = sub(M, k(12582912.0));
+    Value *Q = B.CreateBitCast(M, intTy());
     Value *NJ = B.CreateFNeg(J);
     Value *R = fma(NJ, k(1.57079637050628662109375), X);
     R = fma(NJ, k(-4.371139000189375e-8), R);
     // (a bfloat result: pi / 2 in two parts, every bfloat's sin and cos the
     // same, L15-E350)
-    if (!(NarrowResult && NarrowSinCosReduction))
+    if (!NarrowResult)
       R = fma(NJ, k(-1.7151245100059780e-15), R);
     Value *Small = lt(abs(X), 4194304.0);
-    Value *Q = QBits ? QBits : B.CreateFPToSI(sel(Small, J, k(0.0)), intTy());
     auto [S, C] = sinCosPolys(R);
     // sin: quadrants 1 and 3 take the cosine, 2 and 3 the minus sign; cos
     // is a quadrant ahead.
@@ -1249,13 +1064,9 @@ public:
       // (q + 1 is odd where q is not: cos's select by q's test, its operands
       // swapped, one test for both of sincos's halves; the backend does not
       // see through the add)
-      bool Swap = Ahead && SinCosSharedOdd;
-      Value *Odd = B.CreateICmpNE(B.CreateAnd(Swap ? Q : Q1, ki(1)), ki(0));
-      Value *Minus =
-          SinCosMinusByShift
-              ? B.CreateICmpSLT(B.CreateShl(Q1, ki(30)), ki(0))
-              : B.CreateICmpNE(B.CreateAnd(Q1, ki(2)), ki(0));
-      Value *V = Swap ? sel(Odd, S, C) : sel(Odd, C, S);
+      Value *Odd = B.CreateICmpNE(B.CreateAnd(Q, ki(1)), ki(0));
+      Value *Minus = B.CreateICmpSLT(B.CreateShl(Q1, ki(30)), ki(0));
+      Value *V = Ahead ? sel(Odd, S, C) : sel(Odd, C, S);
       return sel(Minus, B.CreateFNeg(V), V);
     };
     auto Hw = [&](Intrinsic::ID ID) {

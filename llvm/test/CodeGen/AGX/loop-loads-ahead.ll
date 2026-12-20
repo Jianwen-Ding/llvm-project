@@ -1,8 +1,5 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-cluster-loop-loads < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-cluster-loop-loads -agx-loop-loads-ahead=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-cluster-loop-loads -agx-loop-loads-keep-shared-data=0 < %s | FileCheck %s --check-prefix=SHARED
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-cluster-loop-loads -agx-loop-loads-invariant-past-barriers=0 < %s | FileCheck %s --check-prefix=NOINV
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-cluster-loop-loads -agx-loop-loads-past-shuffles=0 < %s | FileCheck %s --check-prefix=NOSHUF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s | FileCheck %s --check-prefix=ASM
 
 ; An unrolled running maximum: each copy's load sits before the copy's
@@ -53,8 +50,7 @@ exit:
 
 ; A running argmax keeps each copy's index as data (the select of %j1 into
 ; %b1). Moving the second load ahead would move %j1 with it and keep it live
-; across the copies; the load stays (-agx-loop-loads-keep-shared-data), and
-; the machine scheduler issues the loads together without the longer range.
+; across the copies; the load stays, and the machine scheduler issues the loads together without the longer range.
 
 ; CHECK-LABEL: @argmax2(
 ; CHECK:       loop:
@@ -62,10 +58,6 @@ exit:
 ; CHECK:         %gt0 = fcmp ogt float %v0
 ; CHECK:         %j1 = select
 ; CHECK:         %v1 = load float
-; SHARED-LABEL: @argmax2(
-; SHARED:        %v1 = load float
-; SHARED-NEXT:   %v0 = load float
-; SHARED-NEXT:   %gt0 = fcmp ogt float %v0
 define agx_kernel void @argmax2(ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %s, i32 %n) {
 entry:
   br label %loop
@@ -99,7 +91,7 @@ exit:
 ; Invariant loads (!invariant.load, PTX's ld.global.nc of const __restrict__
 ; data) move past the block's stores and atomics: nothing writes their
 ; memory. The second copy's index and source loads issue with the first
-; copy's, before its store (-agx-loop-loads-invariant-past-barriers).
+; copy's, before its store.
 
 ; CHECK-LABEL: @scatter2(
 ; CHECK:       loop:
@@ -107,10 +99,6 @@ exit:
 ; CHECK:         %v1 = load float, {{.*}} !invariant.load
 ; CHECK:         store float %v0
 ; CHECK:         store float %v1
-; NOINV-LABEL: @scatter2(
-; NOINV:         store float %v0
-; NOINV:         %k1 = load i32
-; NOINV:         store float %v1
 define agx_kernel void @scatter2(ptr addrspace(1) %out, ptr addrspace(1) %idx, ptr addrspace(1) %src, i32 %s, i32 %n) {
 entry:
   br label %loop
@@ -141,17 +129,13 @@ exit:
 !1 = !{}
 
 ; A SIMD-group shuffle is convergent but touches no memory: the second
-; copy's load moves past the first copy's shuffle (-agx-loop-loads-past-shuffles).
+; copy's load moves past the first copy's shuffle.
 
 ; CHECK-LABEL: @shufsum2(
 ; CHECK:       loop:
 ; CHECK-DAG:     %v0 = load float
 ; CHECK-DAG:     %v1 = load float
 ; CHECK:         call float @llvm.agx.{{simd|quad}}.shuffle.xor.f32
-; NOSHUF-LABEL: @shufsum2(
-; NOSHUF:        %v0 = load float
-; NOSHUF:        call float @llvm.agx.{{simd|quad}}.shuffle.xor.f32
-; NOSHUF:        %v1 = load float
 define agx_kernel void @shufsum2(ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %s, i32 %n) {
 entry:
   br label %loop

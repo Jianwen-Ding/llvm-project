@@ -101,7 +101,6 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAGXTarget() {
   initializeAGXHoistReloadsPassPass(PR);
   initializeAGXUniformConstantsPassPass(PR);
   initializeAGXHoistFromElseFlowPass(PR);
-  initializeAGXSinkRematPass(PR);
   initializeAGXLowerControlFlowPass(PR);
   initializeAGXInsertWaitsPass(PR);
   initializeAGXColdRegionsPass(PR);
@@ -306,93 +305,70 @@ static cl::opt<bool> AGXSchedKeepOccupancy(
 static cl::opt<bool> AGXSchedKeepOccupancyNeed(
     "agx-sched-keep-occupancy-need", cl::init(true), cl::Hidden,
     cl::desc("agx-sched-keep-occupancy not for a region without stores, of "
-             "fewer than agx-sched-core-occupancy-per-load instructions a "
+             "fewer than SchedCoreOccupancyPerLoad instructions a "
              "device load, whose new order keeps a third of the core's "
              "SIMD-groups and (with 16 halves of margin) the kernel's "
              "threadgroups"));
 
-static cl::opt<bool> AGXSchedCoreOccupancy(
-    "agx-sched-core-occupancy", cl::init(true), cl::Hidden,
-    cl::desc("Also keep the original order of a region with fewer than 4 "
-             "device loads where its schedule would cut the SIMD-groups its "
-             "registers let reside on a core by agx-sched-core-occupancy-cut "
-             "or more"));
+/// The core occupancy check (the original order of a region with fewer than
+/// 4 device loads kept where its schedule would cut the SIMD-groups its
+/// registers let reside on a core by SchedCoreOccupancyCut or more) also for
+/// a region of more device loads with at least this many instructions for
+/// each.
+static constexpr unsigned SchedCoreOccupancyPerLoad = 16;
 
-static cl::opt<unsigned> AGXSchedCoreOccupancyPerLoad(
-    "agx-sched-core-occupancy-per-load", cl::init(16), cl::Hidden,
-    cl::desc("agx-sched-core-occupancy also for a region of more device "
-             "loads with at least this many instructions for each (0: "
-             "never)"));
+/// The core occupancy check's cut of the core's SIMD-groups, in tenths: 10,
+/// any (1.8 times until L15-E761, 1.2 until L15-E799).
+static constexpr unsigned SchedCoreOccupancyCut = 10;
 
-static cl::opt<unsigned> AGXSchedCoreOccupancyCut(
-    "agx-sched-core-occupancy-cut", cl::init(10), cl::Hidden,
-    cl::desc("agx-sched-core-occupancy's cut of the core's SIMD-groups, in "
-             "tenths: 10, any (1.8 times until L15-E761, 1.2 until "
-             "L15-E799)"));
-
-static cl::opt<unsigned> AGXSchedCoreShortInstrs(
-    "agx-sched-core-occupancy-short", cl::init(40), cl::Hidden,
-    cl::desc("Regions of fewer instructions take "
-             "-agx-sched-core-occupancy-short-cut, not "
-             "-agx-sched-core-occupancy-cut"));
+/// Regions of fewer instructions take -agx-sched-core-occupancy-short-cut,
+/// not SchedCoreOccupancyCut.
+static constexpr unsigned SchedCoreShortInstrs = 40;
 
 static cl::opt<unsigned> AGXSchedCoreShortCut(
     "agx-sched-core-occupancy-short-cut", cl::init(12), cl::Hidden,
-    cl::desc("agx-sched-core-occupancy's cut, in tenths, for regions of "
-             "fewer than -agx-sched-core-occupancy-short instructions"));
+    cl::desc("The core occupancy check's cut, in tenths, for regions of "
+             "fewer than SchedCoreShortInstrs instructions"));
 
 static cl::opt<unsigned> AGXSchedLoadsFirstCut(
     "agx-sched-loads-first-cut", cl::init(18), cl::Hidden,
-    cl::desc("agx-sched-original-order-loads-first's order dropped where it "
-             "cuts the core's SIMD-groups this much, in tenths"));
+    cl::desc("The loads-first original order dropped where it cuts the "
+             "core's SIMD-groups this much, in tenths"));
 
 static cl::opt<unsigned> AGXSchedNeedCut(
     "agx-sched-keep-occupancy-need-cut", cl::init(30), cl::Hidden,
     cl::desc("agx-sched-keep-occupancy-need's cut of the core's SIMD-groups "
              "past which the original order stays, in tenths"));
 
-static cl::opt<unsigned> AGXSchedCoreManyCut(
-    "agx-sched-core-occupancy-many-cut", cl::init(20), cl::Hidden,
-    cl::desc("agx-sched-core-occupancy also for the other regions of word "
-             "loads and at most agx-sched-core-occupancy-many-per-load "
-             "instructions a load, at this cut of the core's SIMD-groups in "
-             "tenths (0: never)"));
+/// The core occupancy check also for the other regions of word loads and at
+/// most -agx-sched-core-occupancy-many-per-load instructions a load, at this
+/// cut of the core's SIMD-groups in tenths.
+static constexpr unsigned SchedCoreManyCut = 20;
 
 static cl::opt<unsigned> AGXSchedCoreManyPerLoad(
     "agx-sched-core-occupancy-many-per-load", cl::init(3), cl::Hidden,
-    cl::desc("agx-sched-core-occupancy-many-cut only for regions of at most "
-             "this many instructions a device load"));
+    cl::desc("SchedCoreManyCut only for regions of at most this many "
+             "instructions a device load"));
 
-static cl::opt<unsigned> AGXSchedCoreStoreCut(
-    "agx-sched-core-occupancy-store-cut", cl::init(12), cl::Hidden,
-    cl::desc("agx-sched-core-occupancy-many-cut for regions with a device "
-             "store for every two device loads or more, counting the stores "
-             "with the loads, at this cut in tenths (0: never)"));
+/// SchedCoreManyCut for regions with a device store for every two device
+/// loads or more, counting the stores with the loads, at this cut in tenths.
+static constexpr unsigned SchedCoreStoreCut = 12;
 
-static cl::opt<bool> AGXOriginalOrderLoadsFirst(
-    "agx-sched-original-order-loads-first", cl::init(true), cl::Hidden,
-    cl::desc("A region kept in its original order, without barriers or "
-             "threadgroup accesses, issues a ready device load first where "
-             "its registers still let the kernel's threadgroups in"));
+/// The loads-first original order dropped where it leaves the core fewer
+/// SIMD-groups than this (and than before).
+static constexpr unsigned SchedLoadsFirstMinGroups = 28;
 
-static cl::opt<unsigned> AGXSchedLoadsFirstMinGroups(
-    "agx-sched-loads-first-min-groups", cl::init(28), cl::Hidden,
-    cl::desc("agx-sched-original-order-loads-first's order dropped where it "
-             "leaves the core fewer SIMD-groups than this (and than before)"));
-
-static cl::opt<unsigned> AGXSchedLoadsFirstLimit(
-    "agx-sched-loads-first-limit", cl::init(12), cl::Hidden,
-    cl::desc("Where agx-sched-original-order-loads-first's order is dropped, "
-             "that order again with at most this many device loads ahead of "
-             "their first reader (0: off)"));
+/// Where the loads-first original order is dropped, that order again with at
+/// most this many device loads ahead of their first reader.
+static constexpr unsigned SchedLoadsFirstLimit = 12;
 
 static cl::opt<unsigned> AGXSchedKeepLoadsAhead(
     "agx-sched-keep-loads-ahead", cl::init(8), cl::Hidden,
     cl::desc("A region of at least this many device loads (0: off) whose "
              "original order issues them all before any reader of one, and "
              "whose free order moves one behind such a reader, takes the "
-             "original order with its loads first (as agx-sched-original-"
-             "order-loads-first, with its occupancy checks)"));
+             "original order with its loads first (as the loads-first "
+             "original order, with its occupancy checks)"));
 
 namespace {
 /// Picks the region's instructions in their order before the first
@@ -442,6 +418,13 @@ public:
   void releaseBottomNode(SUnit *) override {}
 };
 
+/// SIMD-groups a core holds for a register count in halves (the launch's
+/// unit of 8, AGX Performance Simulator dispatch.rs).
+static unsigned coreGroupsForHalves(unsigned H) {
+  H = alignTo(std::max(16u, H), 8);
+  return std::min(96u, 2 * (3328 / (2 * H)));
+}
+
 /// The generic scheduler, but a region whose new order needs more registers
 /// than its original one, enough to cost resident threads (the hardware
 /// allocates registers per thread: AGXSubtarget::maxThreadsForHalves), is
@@ -450,20 +433,6 @@ public:
 /// pressure against the whole register file, not against the occupancy
 /// steps below it: on large straight-line blocks (emulated tensor-core and
 /// matrix operations) their latency ordering kept dozens more values live.
-static cl::opt<bool> AGXSchedCoreOccupancyFinal(
-    "agx-sched-core-occupancy-final", cl::init(true), cl::Hidden,
-    cl::desc("A region agx-sched-core-occupancy put back in its original "
-             "order is scheduled freely again at the function's end where "
-             "its free order's SIMD-groups are no fewer than the function's "
-             "most pressed block leaves"));
-
-/// SIMD-groups a core holds for a register count in halves (the launch's
-/// unit of 8, AGX Performance Simulator dispatch.rs).
-static unsigned coreGroupsForHalves(unsigned H) {
-  H = alignTo(std::max(16u, H), 8);
-  return std::min(96u, 2 * (3328 / (2 * H)));
-}
-
 class AGXScheduleDAGMILive : public ScheduleDAGMILive {
   int GPRSet = -1;
   /// Regions put back in their original order only for the core's
@@ -565,10 +534,8 @@ public:
     // latency behind: the resident groups' own then hide it, an online
     // softmax's exponentials, a byte swap's shifts, not a matrix product's
     // loads ahead of its fmas, L15-E681)
-    bool FewLoads =
-        DeviceLoads < 4 ||
-        (AGXSchedCoreOccupancyPerLoad &&
-         Index.size() >= AGXSchedCoreOccupancyPerLoad * DeviceLoads);
+    bool FewLoads = DeviceLoads < 4 ||
+                    Index.size() >= SchedCoreOccupancyPerLoad * DeviceLoads;
     // Fewer threads than before matter only where the threadgroups no longer
     // fit, or the core's groups must hide the latency: a loop of light work
     // a load without stores whose loads the new order issues ahead of their
@@ -591,11 +558,11 @@ public:
     // more of their loads' latency in the free order than the groups it
     // costs, +4.3% / +2.0% at 1.0; the longer softmax, log and sincos rows'
     // gain at 1.0, L15-E806, E807)
-    unsigned CoreCut = Index.size() < AGXSchedCoreShortInstrs
+    unsigned CoreCut = Index.size() < SchedCoreShortInstrs
                            ? AGXSchedCoreShortCut
-                           : AGXSchedCoreOccupancyCut;
-    bool Core = AGXSchedCoreOccupancy && FewLoads &&
-                CoreCut * CoreGroups(After) < 10 * CoreGroups(Before);
+                           : SchedCoreOccupancyCut;
+    bool Core =
+        FewLoads && CoreCut * CoreGroups(After) < 10 * CoreGroups(Before);
     // (and a region of little but word loads, at a cut of 2 times: a naive
     // matrix product's A and B columns, all issued ahead of their fmas by the
     // free order, 96 -> 40 groups; in order, 55 groups hide them,
@@ -619,17 +586,14 @@ public:
                       any_of(MI.memoperands(), [](const MachineMemOperand *M) {
                         return M->getAddrSpace() == AGX::DEVICE_ADDRESS;
                       });
-    Core |= AGXSchedCoreOccupancy && !FewLoads && AGXSchedCoreStoreCut &&
-            DeviceStores && 2 * DeviceStores >= DeviceLoads &&
+    Core |= !FewLoads && DeviceStores && 2 * DeviceStores >= DeviceLoads &&
             Index.size() <=
                 AGXSchedCoreManyPerLoad * (DeviceLoads + DeviceStores) &&
-            AGXSchedCoreStoreCut * CoreGroups(After) <
-                10 * CoreGroups(Before) &&
+            SchedCoreStoreCut * CoreGroups(After) < 10 * CoreGroups(Before) &&
             WordLoads();
-    Core |= AGXSchedCoreOccupancy && !FewLoads && AGXSchedCoreManyCut &&
+    Core |= !FewLoads &&
             Index.size() <= AGXSchedCoreManyPerLoad * DeviceLoads &&
-            AGXSchedCoreManyCut * CoreGroups(After) <
-                10 * CoreGroups(Before) &&
+            SchedCoreManyCut * CoreGroups(After) < 10 * CoreGroups(Before) &&
             WordLoads();
     // A known grid whose SIMD-groups all reside on one core with the new
     // registers (and whose threadgroups still fit) loses no occupancy
@@ -708,7 +672,7 @@ public:
     // above (L15-E498: attention decode's loads ahead of its per-key work,
     // whose threadgroups of 32 the registers for them still allow)
     bool LoadsFirst = false;
-    if (AGXOriginalOrderLoadsFirst && DeviceLoads) {
+    if (DeviceLoads) {
       LoadsFirst = true;
       for (MachineInstr &MI : make_range(RegionBegin, RegionEnd)) {
         for (const MachineMemOperand *MMO : MI.memoperands())
@@ -747,7 +711,7 @@ public:
                (AGXSubtarget::maxThreadsForHalves(H + 16) < Need ||
                 AGXSchedLoadsFirstCut * CoreGroups(H) <
                     10 * CoreGroups(Before) ||
-                (CoreGroups(H) < AGXSchedLoadsFirstMinGroups &&
+                (CoreGroups(H) < SchedLoadsFirstMinGroups &&
                  CoreGroups(H) < CoreGroups(Before)));
       };
       // (and dropped, the same order with at most 12 loads ahead of their
@@ -755,22 +719,17 @@ public:
       // and values partly ahead, attn_decode_f16 -2.1%, softmax_thread
       // -0.5%; 4 ahead, bf16_dot_rows +13%, L15-E754)
       if (Bad(H)) {
-        bool Done = false;
-        if (AGXSchedLoadsFirstLimit) {
-          Reschedule(true, AGXSchedLoadsFirstLimit);
-          unsigned H2 = regionHalves();
-          LLVM_DEBUG(dbgs() << "agx-occupancy loads first, limited: halves "
-                            << H2 << " groups " << CoreGroups(H2) << "\n");
-          Done = !Bad(H2);
-        }
-        if (!Done)
+        Reschedule(true, SchedLoadsFirstLimit);
+        unsigned H2 = regionHalves();
+        LLVM_DEBUG(dbgs() << "agx-occupancy loads first, limited: halves " << H2
+                          << " groups " << CoreGroups(H2) << "\n");
+        if (Bad(H2))
           Reschedule(false);
       }
     }
     LLVM_DEBUG(dbgs() << "agx-occupancy reverted: halves " << regionHalves()
                       << "\n");
-    if (AGXSchedCoreOccupancyFinal && Core && !Threads && !LoadsFirst &&
-        RegionBegin != RegionEnd)
+    if (Core && !Threads && !LoadsFirst && RegionBegin != RegionEnd)
       Reverts.push_back({BB, &*RegionBegin, RegionEnd, NumRegionInstrs, After});
   }
 
@@ -873,11 +832,6 @@ static cl::opt<bool> AGXNonNegativeSignSplats(
              "register ranges as 0"));
 
 namespace {
-static cl::opt<bool> AGXFarOffsetIndices(
-    "agx-far-offset-indices", cl::init(true), cl::Hidden,
-    cl::desc("a device address's constant offset past the immediate index as "
-             "a 32-bit index add"));
-
 /// Straight-line strength reduction, n-ary reassociation and the CSE after
 /// them, on functions of at most AGXStraightLineSRMaxInstructions
 /// instructions. Their scalar evolution of a kernel with millions of
@@ -948,8 +902,7 @@ public:
         }
       }
     }
-    if (AGXFarOffsetIndices)
-      Changed |= farOffsetIndices(F);
+    Changed |= farOffsetIndices(F);
     Changed |= mergedIndexChains(F);
     AGX::removeSpecialRegisterRanges(Ranged);
     return Changed;
@@ -1303,11 +1256,6 @@ bool AGXPassConfig::addInstSelector() {
   return false;
 }
 
-static cl::opt<bool> AGXSinkRematEnabled(
-    "agx-enable-sink-remat", cl::init(false), cl::Hidden,
-    cl::desc("Give each block that uses a constant from another block its own "
-             "move of it, for fewer registers held"));
-
 void AGXPassConfig::addMachineSSAOptimization() {
   // (before MachineLICM and MachineCSE, which hoist and share its constant:
   // L15-E631)
@@ -1320,8 +1268,6 @@ void AGXPassConfig::addMachineSSAOptimization() {
   // MachineCSE and MachineSink may have put code where only the threads of
   // a then side run it.
   addPass(createAGXHoistFromElseFlowPass());
-  if (AGXSinkRematEnabled)
-    addPass(createAGXSinkRematPass());
   // (a loop's values of a 16-bit value under a zero half carried through it,
   // the zero half set once: L15-E559)
   addPass(createAGXInvariantHalvesPass());

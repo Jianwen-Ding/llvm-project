@@ -45,7 +45,6 @@ add_llvm_target(AGXCodeGen
   AGXHoistReloads.cpp
   AGXLoadLanesLive.cpp
   AGXHoistFromElseFlow.cpp
-  AGXSinkRemat.cpp
   AGXFrameLowering.cpp
   AGXHoistGuardedLoads.cpp
   AGXAliasVersioning.cpp

@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-generic-group-max=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; Generic accesses whose pointers have one tag at run time (selects on one
 ; condition of a private and a device address, as InstCombine leaves GEPs of a
@@ -19,8 +18,6 @@
 ; CHECK:         stack_store
 ; CHECK-NOT:     jmp_exec_none
 ; CHECK:         stop
-; OFF-LABEL: run:
-; OFF-COUNT-3:   if_icmp
 define agx_kernel void @run(ptr addrspace(1) %g, ptr addrspace(1) %out, i32 %n) {
   %i = call i32 @llvm.agx.thread.position.in.grid.x()
   %loc = alloca [4 x float], align 4, addrspace(5)

@@ -69,22 +69,16 @@ public:
 AGX_DEFINE_PASS(AGXInsertWaits, DEBUG_TYPE, "AGX Insert Waits", FunctionPass,
                 createAGXInsertWaitsPass)
 
-static cl::opt<bool> AGXCrossBlockWaits(
-    "agx-cross-block-waits", cl::init(true), cl::Hidden,
-    cl::desc("Keep load results pending into later blocks reached only from "
-             "earlier ones instead of waiting at every block end"));
-
+/// Most load requests kept outstanding before a wait.
 /// (B34 measured 16 independent loads in flight behind one wait; a request
 /// beyond what the hardware tracks would stall its issue, not change a
 /// result: L15-E437, from 8)
-static cl::opt<unsigned> MaxPending(
-    "agx-max-pending-loads", cl::init(16), cl::Hidden,
-    cl::desc("Most load requests kept outstanding before a wait"));
+static constexpr unsigned MaxPending = 16;
 
 static cl::opt<unsigned> ScatteredWeight(
     "agx-scattered-load-weight", cl::init(2), cl::Hidden,
     cl::desc("Requests a scattered device load (MOScattered) counts for "
-             "against agx-max-pending-loads"));
+             "against MaxPending"));
 
 static bool isBarrier(const MachineInstr &MI) {
   return MI.getOpcode() == AGX::THREADGROUP_BARRIER ||
@@ -161,7 +155,7 @@ bool AGXInsertWaits::runOnMachineFunction(MachineFunction &MF) {
   for (const MachineBasicBlock &MBB : MF)
     Index[&MBB] = Index.size();
   auto Forward = [&](const MachineBasicBlock &S) {
-    return AGXCrossBlockWaits && !S.pred_empty() &&
+    return !S.pred_empty() &&
            llvm::all_of(S.predecessors(), [&](const MachineBasicBlock *P) {
              return Index.lookup(P) < Index.lookup(&S);
            });

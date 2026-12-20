@@ -1,20 +1,15 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-cluster-loop-loads < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-cluster-loop-loads -agx-loop-loads-to-header=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s -o /dev/null
 
 ; A loop split by a branch (an exact helper's slow path, say): the load of
 ; its last block, which runs whenever the header does, moves into the
 ; header with its address, where the header's own load issues with it.
-; (-agx-loop-loads-to-header)
 
 ; CHECK-LABEL: @dot2(
 ; CHECK:       loop:
 ; CHECK-DAG:     %k = load float, {{.*}} !invariant.load
 ; CHECK-DAG:     %v = load float, {{.*}} !invariant.load
 ; CHECK:         br i1 %big
-; OFF-LABEL:   @dot2(
-; OFF:         join:
-; OFF:           %v = load float
 define agx_kernel void @dot2(ptr addrspace(1) %kp, ptr addrspace(1) %vp, ptr addrspace(1) %out, i32 %n) {
 entry:
   br label %loop
