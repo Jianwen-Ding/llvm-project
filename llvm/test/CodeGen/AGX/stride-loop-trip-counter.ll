@@ -1,6 +1,5 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes=agx-stride-loop-versioning -S < %s | FileCheck %s
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes=agx-stride-loop-versioning -agx-stride-loop-trip-counter=0 -S < %s | FileCheck %s --check-prefix=NOCNT
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes=agx-stride-loop-versioning -agx-device-unroll-runtime-tg-atomics=0 -S < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-cluster-loop-loads < %s | FileCheck %s --check-prefix=CLUSTER
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-cluster-loop-loads -agx-loop-loads-past-threadgroup-atomics=0 < %s | FileCheck %s --check-prefix=NOTG
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s -o /dev/null
@@ -19,8 +18,6 @@
 ; CHECK:         icmp ult i32 %trip.next, %trips
 ; NOCNT-LABEL: @hist(
 ; NOCNT-NOT:     %trip
-; OFF-LABEL: @hist(
-; OFF-NOT:       stride.counted
 
 define agx_kernel void @hist(ptr addrspace(1) %keys, i32 %start, i32 %s, i32 %n) {
 entry:

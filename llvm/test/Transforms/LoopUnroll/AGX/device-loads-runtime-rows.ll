@@ -1,10 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-contiguous=0 -S < %s | FileCheck %s --check-prefix=OFF
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-exp=0 -agx-device-unroll-runtime-heavy-factor=1 -S < %s | FileCheck %s --check-prefix=NOEXP
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-max=0 -S < %s | FileCheck %s --check-prefix=NOMAX
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-narrow-rows=0 -S < %s | FileCheck %s --check-prefix=WIDE
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-heavy-max=0 -S < %s | FileCheck %s --check-prefix=LIGHTMAX
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-heavy-max-signed=0 -S < %s | FileCheck %s --check-prefix=SIGNED
 
 ; A thread's own row of a runtime length (L15-E566): its loads start at the
 ; thread position times a row's bytes. A sum (one load an iteration) is
@@ -14,10 +8,6 @@
 ; CHECK-LABEL: @rowsum(
 ; CHECK-COUNT-8: fadd float
 ; CHECK: .epil
-; OFF-LABEL: @rowsum(
-; OFF: fadd float
-; OFF-NOT: fadd float
-; OFF: ret void
 ; CHECK-LABEL: @rowdot(
 ; CHECK-COUNT-4: call float @llvm.fma.f32
 ; CHECK: .epil
@@ -26,48 +16,28 @@
 ; CHECK-LABEL: @expsum(
 ; CHECK-COUNT-8: call float @llvm.exp.f32
 ; CHECK: .epil
-; NOEXP-LABEL: @expsum(
-; NOEXP-COUNT-4: call float @llvm.exp.f32
-; NOEXP-NOT: call float @llvm.exp.f32
-; NOEXP: .epil
 ; A thread's row maximum likewise (L15-E582): 8 times, not the store rows'
 ; 4 (E565).
 ; CHECK-LABEL: @rowmax(
 ; CHECK-COUNT-8: call float @llvm.maxnum.f32
 ; CHECK: .epil
-; NOMAX-LABEL: @rowmax(
-; NOMAX-COUNT-4: call float @llvm.maxnum.f32
-; NOMAX-NOT: call float @llvm.maxnum.f32
-; NOMAX: .epil
 ; A maximum that propagates NaNs twice that, 16 times (L15-E686).
 ; CHECK-LABEL: @rowmaximum(
 ; CHECK-COUNT-16: call float @llvm.maximum.f32
 ; CHECK-NOT: call float @llvm.maximum.f32
 ; CHECK: .epil
-; LIGHTMAX-LABEL: @rowmaximum(
-; LIGHTMAX-COUNT-8: call float @llvm.maximum.f32
-; LIGHTMAX-NOT: call float @llvm.maximum.f32
-; LIGHTMAX: .epil
 ; Not one whose zero sign nothing reads, a softmax's maximum that only
 ; offsets its exponentials: one instruction, as maxnum's, 8 times.
 ; CHECK-LABEL: @rowmaximumexp(
 ; CHECK-COUNT-8: call float @llvm.maximum.f32
 ; CHECK-NOT: call float @llvm.maximum.f32
 ; CHECK: .epil
-; SIGNED-LABEL: @rowmaximumexp(
-; SIGNED-COUNT-16: call float @llvm.maximum.f32
-; SIGNED-NOT: call float @llvm.maximum.f32
-; SIGNED: .epil
 ; Rows of halves or bytes as many bytes an iteration as of floats
 ; (L15-E583): a half row's sum 16 times, a byte row's 32.
 ; CHECK-LABEL: @hsum(
 ; CHECK-COUNT-16: fpext half
 ; CHECK-NOT: fpext half
 ; CHECK: .epil
-; WIDE-LABEL: @hsum(
-; WIDE-COUNT-8: fpext half
-; WIDE-NOT: fpext half
-; WIDE: .epil
 ; CHECK-LABEL: @bsum(
 ; CHECK-COUNT-32: sext i8
 ; CHECK-NOT: sext i8

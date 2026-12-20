@@ -1,6 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime=0 -S < %s | FileCheck %s --check-prefix=OFF
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-columns-only=0 -agx-device-unroll-runtime-column-factor=2 -S < %s | FileCheck %s --check-prefix=EIGHT
 
 ; A device-load loop of a runtime trip count with light work and a load that
 ; does not step by its own size (a matrix product's column of B, n floats a
@@ -11,10 +9,6 @@
 ; CHECK-LABEL: @dot_column(
 ; CHECK-COUNT-8: call float @llvm.fma.f32
 ; CHECK: epil
-; OFF-LABEL: @dot_column(
-; OFF-COUNT-1: call float @llvm.fma.f32
-; OFF-NOT: call float @llvm.fma.f32
-; OFF: store float
 define void @dot_column(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c, i32 %n, i32 %col) {
 entry:
   %e = icmp eq i32 %n, 0
@@ -44,10 +38,6 @@ exit:
 ; CHECK-COUNT-16: fadd float
 ; CHECK-NOT: fadd float
 ; CHECK: epil
-; EIGHT-LABEL: @colsum(
-; EIGHT-COUNT-8: fadd float
-; EIGHT-NOT: fadd float
-; EIGHT: epil
 define void @colsum(ptr addrspace(1) %b, ptr addrspace(1) %c, i32 %n, i32 %col) {
 entry:
   %e = icmp eq i32 %n, 0
@@ -75,10 +65,6 @@ exit:
 ; CHECK-COUNT-16: call float @llvm.maxnum.f32
 ; CHECK-NOT: call float @llvm.maxnum.f32
 ; CHECK: epil
-; EIGHT-LABEL: @colmax(
-; EIGHT-COUNT-8: call float @llvm.maxnum.f32
-; EIGHT-NOT: call float @llvm.maxnum.f32
-; EIGHT: epil
 define void @colmax(ptr addrspace(1) %b, ptr addrspace(1) %c, i32 %n, i32 %col) {
 entry:
   %e = icmp eq i32 %n, 0

@@ -1,5 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-some-strided=0 -S < %s | FileCheck %s --check-prefix=FOUR
 
 ; A device-load loop with a strided load beside a contiguous one (a naive
 ; matrix product: B's column, 1 KiB a step, beside A's row) takes the strided
@@ -10,9 +9,6 @@ define void @matmul_naive(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspac
 ; CHECK-COUNT-16: call float @llvm.fma.f32
 ; CHECK-NOT: call float @llvm.fma.f32
 ; CHECK: br i1
-; FOUR-LABEL: @matmul_naive(
-; FOUR-COUNT-4: call float @llvm.fma.f32
-; FOUR-NOT: call float @llvm.fma.f32
 entry:
   %row = mul i64 %y, 256
   br label %loop

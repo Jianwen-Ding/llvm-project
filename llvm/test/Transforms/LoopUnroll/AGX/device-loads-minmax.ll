@@ -1,5 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-keep-loop=0 -S < %s | FileCheck %s --check-prefix=WHOLE
 
 ; A device-load loop of a loop-carried llvm.maximum and more than 16 trips
 ; stays a loop (L15-E511): its factor (the narrow 32 here) at most half the
@@ -11,9 +10,6 @@ define void @maxh32(ptr addrspace(1) %p, ptr addrspace(1) %o) {
 ; CHECK-COUNT-16: load half
 ; CHECK-NOT: load half
 ; CHECK: br i1
-; WHOLE-LABEL: @maxh32(
-; WHOLE-COUNT-32: load half
-; WHOLE-NOT: br i1
 entry:
   br label %loop
 loop:

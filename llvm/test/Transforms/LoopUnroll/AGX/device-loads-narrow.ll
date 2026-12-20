@@ -1,5 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-narrow=0 -S < %s | FileCheck %s --check-prefix=FOUR
 
 ; A device-load loop (device-loads.ll) whose loads are all of one or two
 ; bytes (half, int8 rows) is unrolled 32 times where 32 divides its trip
@@ -11,9 +10,6 @@ define void @sumh512(ptr addrspace(1) %p, ptr addrspace(1) %o) {
 ; CHECK-COUNT-32: load half
 ; CHECK-NOT: load half
 ; CHECK: br i1
-; FOUR-LABEL: @sumh512(
-; FOUR-COUNT-4: load half
-; FOUR-NOT: load half
 entry:
   br label %loop
 loop:
@@ -34,7 +30,6 @@ exit:
 ; 520 iterations: 32 does not divide them, so 4.
 define void @sumb520(ptr addrspace(1) %p, ptr addrspace(1) %o) {
 ; CHECK-LABEL: @sumb520(
-; FOUR-LABEL: @sumb520(
 ; CHECK-COUNT-4: load i8
 ; CHECK-NOT: load i8
 ; CHECK: br i1

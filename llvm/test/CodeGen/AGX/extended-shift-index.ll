@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14g < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14g -agx-extended-shift-indices=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A byte offset zext(x << c) with nuw (sext(x << c) with nsw), the form -O3
 ; leaves for an index scaled in 32 bits, is the address's index register x
@@ -8,8 +7,6 @@
 ; CHECK-LABEL: zext_shl:
 ; CHECK: device_load 0, i32, xyz, {{r[0-9_r]+}}, u0_u1, r{{[0-9]+}}, unsigned, lsl 2
 ; CHECK: device_store 0, i32, xyz, {{r[0-9_r]+}}, u2_u3, r{{[0-9]+}}, unsigned, lsl 2
-; OFF-LABEL: zext_shl:
-; OFF: device_load 0, i32, xyz, {{r[0-9_r]+}}, r{{[0-9]+}}_r{{[0-9]+}}, 0
 define agx_kernel void @zext_shl(ptr addrspace(1) %in, ptr addrspace(1) %out) {
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
   %s = shl nuw nsw i32 %t, 4

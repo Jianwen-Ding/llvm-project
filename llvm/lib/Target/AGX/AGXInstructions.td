@@ -1256,7 +1256,7 @@ def agx_select_bool16 : PatFrag<(ops node:$c, node:$x, node:$y),
   auto IsConst = [](SDValue V) {
     return isa<ConstantSDNode>(V) || isa<ConstantFPSDNode>(V);
   };
-  return AGXSelectBool16 && C.getValueType() == MVT::i32 &&
+  return C.getValueType() == MVT::i32 &&
          C.getOpcode() != ISD::ZERO_EXTEND && !IsConst(X) && !IsConst(Y) &&
          X != Y && X.getValueSizeInBits() == 32 &&
          CurDAG->computeKnownBits(C).countMinLeadingZeros() >= 16;
@@ -1284,8 +1284,6 @@ def : Pat<(VT (agx_select_bool16 i32:$c, VT:$x, VT:$y)),
 // agx_select_bool16, only where the arms are two different registers.
 class AGXHalfTest<CondCode CC, string Half> : PatFrag<(ops node:$c, node:$x, node:$y),
     (select (i32 (setcc node:$c, (i32 0), CC)), node:$x, node:$y), [{
-  if (!AGXSelectHalfTests)
-    return false;
   SDValue C = N->getOperand(0).getOperand(0), X = N->getOperand(1),
           Y = N->getOperand(2);
   auto IsConst = [](SDValue V) {

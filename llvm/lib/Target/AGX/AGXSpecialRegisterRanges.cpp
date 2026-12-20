@@ -43,16 +43,6 @@ static cl::opt<bool> AGXSpecialRegisterRanges(
     cl::desc("Bound the thread and threadgroup indices before instruction "
              "selection"));
 
-static cl::opt<bool> AGXThreadgroupRanges(
-    "agx-threadgroup-ranges", cl::init(true), cl::Hidden,
-    cl::desc("Bound the threadgroup's special registers by the kernel's "
-             "agx-max-threads-per-threadgroup"));
-
-static cl::opt<bool> AGXThreadgroupShapeRanges(
-    "agx-threadgroup-shape-ranges", cl::init(true), cl::Hidden,
-    cl::desc("Bound the threadgroup's positions and sizes by the kernel's "
-             "agx-threads-per-threadgroup"));
-
 static cl::opt<cl::boolOrDefault> AGXKnownGridRanges(
     "agx-known-grid-ranges", cl::Hidden,
     cl::desc("Bound grid positions by the kernel's known grid "
@@ -262,15 +252,12 @@ bool AGX::addSpecialRegisterRanges(Function &F,
     FindFunctionBackedges(F, Edges);
     GridRanges = Edges.empty();
   }
-  uint64_t MaxThreads = 0;
-  if (AGXThreadgroupRanges)
-    MaxThreads =
-        F.getFnAttributeAsParsedInteger("agx-max-threads-per-threadgroup", 0);
+  uint64_t MaxThreads =
+      F.getFnAttributeAsParsedInteger("agx-max-threads-per-threadgroup", 0);
   if (MaxThreads > 1024)
     MaxThreads = 0;
-  std::optional<std::array<uint64_t, 3>> Shape;
-  if (AGXThreadgroupShapeRanges)
-    Shape = extents(F, "agx-threads-per-threadgroup");
+  std::optional<std::array<uint64_t, 3>> Shape =
+      extents(F, "agx-threads-per-threadgroup");
   if (Shape && (*Shape)[0] * (*Shape)[1] * (*Shape)[2] > 1024)
     Shape.reset();
   for (Instruction &I : instructions(F)) {

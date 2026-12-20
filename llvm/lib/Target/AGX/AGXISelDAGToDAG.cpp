@@ -30,16 +30,6 @@ using namespace llvm;
 #define DEBUG_TYPE "agx-isel"
 #define PASS_NAME "AGX DAG->DAG Pattern Instruction Selection"
 
-static cl::opt<bool> AGXSelectBool16(
-    "agx-select-bool16", cl::init(true), cl::Hidden,
-    cl::desc("a select on a 32-bit boolean with high 16 bits known zero "
-             "compares its low half with 0 (one 32-bit register read fewer)"));
-
-static cl::opt<bool> AGXSelectHalfTests(
-    "agx-select-half-tests", cl::init(true), cl::Hidden,
-    cl::desc("a select between two registers on x < 0, or on x == 0 with a "
-             "half of x known zero, compares one 16-bit half of x"));
-
 namespace {
 
 class AGXDAGToDAGISel : public SelectionDAGISel {
@@ -173,12 +163,6 @@ FunctionPass *llvm::createAGXISelDag(AGXTargetMachine &TM) {
   return new AGXDAGToDAGISelLegacy(TM);
 }
 
-static cl::opt<bool> FreezeAsUse(
-    "agx-freeze-as-use",
-    cl::desc("select a freeze of an instruction's result as the result "
-             "itself, not a copy"),
-    cl::init(true), cl::Hidden);
-
 void AGXDAGToDAGISel::Select(SDNode *N) {
   if (N->isMachineOpcode()) {
     N->setNodeId(-1);
@@ -210,7 +194,7 @@ void AGXDAGToDAGISel::Select(SDNode *N) {
         Fixed = true;
       }
     }
-    if (FreezeAsUse && Fixed) {
+    if (Fixed) {
       ReplaceUses(SDValue(N, 0), N->getOperand(0));
       CurDAG->RemoveDeadNode(N);
       return;
@@ -861,16 +845,6 @@ bool AGXDAGToDAGISel::trySelectShift64(SDNode *N) {
   return true;
 }
 
-static cl::opt<bool> ExtendedShiftIndices(
-    "agx-extended-shift-indices", cl::init(true), cl::Hidden,
-    cl::desc("A 64-bit device address index zext(x << c) with nuw, or "
-             "sext(x << c) with nsw, of a 32-bit x is x scaled by 2^c"));
-
-static cl::opt<bool> KnownHighZeroIndices(
-    "agx-known-high-zero-indices", cl::init(true), cl::Hidden,
-    cl::desc("A 64-bit device address index whose high word is known zero "
-             "is the index register of its low word"));
-
 /// Device addresses are base + (index << (log2(element size) + shift)), with
 /// a 32-bit index that is zero or sign extended, or a signed 16-bit
 /// immediate index.
@@ -928,8 +902,7 @@ bool AGXDAGToDAGISel::SelectDeviceAddr(SDValue Addr, unsigned ElemLog2,
           continue;
         Scale = Log2_64(C->getZExtValue());
         O = O.getOperand(0);
-      } else if (ExtendedShiftIndices &&
-                 (O.getOpcode() == ISD::ZERO_EXTEND ||
+      } else if ((O.getOpcode() == ISD::ZERO_EXTEND ||
                   O.getOpcode() == ISD::SIGN_EXTEND) &&
                  O.getOperand(0).getValueType() == MVT::i32 &&
                  (O.getOperand(0).getOpcode() == ISD::SHL ||
@@ -963,8 +936,7 @@ bool AGXDAGToDAGISel::SelectDeviceAddr(SDValue Addr, unsigned ElemLog2,
         I32 = O.getOperand(0);
       // A 64-bit index whose high word is known zero (a zero-extending load
       // of a byte, a masked value) is its low word unsigned.
-      else if (KnownHighZeroIndices && O.getValueType() == MVT::i64 &&
-               !isa<ConstantSDNode>(O) &&
+      else if (O.getValueType() == MVT::i64 && !isa<ConstantSDNode>(O) &&
                CurDAG->computeKnownBits(O).countMinLeadingZeros() >= 32)
         I32 = CurDAG->getTargetExtractSubreg(AGX::sub0, DL, MVT::i32, O);
       else

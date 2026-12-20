@@ -1,5 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-blocks=0 -S < %s | FileCheck %s --check-prefix=OFF
 
 ; A row loop around a conditional store (y[j] = x[j] where x[j] > t: three
 ; blocks) takes the device-load factors too (L15-E572); it was left a loop
@@ -7,10 +6,6 @@
 
 ; CHECK-LABEL: @cond(
 ; CHECK-COUNT-4: load float
-; OFF-LABEL: @cond(
-; OFF: load float
-; OFF-NOT: load float
-; OFF: ret void
 define void @cond(ptr addrspace(1) %x, ptr addrspace(1) %y, float %t) {
 entry:
   br label %loop

@@ -44,7 +44,6 @@
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
-#include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LCSSA.h"
@@ -56,12 +55,6 @@ using namespace llvm;
 using namespace llvm::PatternMatch;
 
 #define DEBUG_TYPE "agx-wide-index-versioning"
-
-static cl::opt<bool> EnableWideIndexVersioning(
-    "agx-loop-wide-products", cl::init(true), cl::Hidden,
-    cl::desc("Version innermost loops on a loop-invariant 32-bit value "
-             "scaled by a constant fitting in 32 bits, the copy's 64-bit "
-             "products of it 32 x 32-bit multiplications"));
 
 namespace {
 
@@ -145,8 +138,7 @@ static bool isUniform(Value *V, unsigned Depth = 0) {
 }
 
 bool AGXWideIndexVersioning::runOnFunction(Function &F) {
-  if (!EnableWideIndexVersioning || skipFunction(F) ||
-      F.getCallingConv() != CallingConv::AGX_KERNEL)
+  if (skipFunction(F) || F.getCallingConv() != CallingConv::AGX_KERNEL)
     return false;
   auto &DT = getAnalysis<DominatorTreeWrapperPass>().getDomTree();
   auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
