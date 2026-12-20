@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-relu-zero-selects=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; MLIR's arith.maximumf(x, 0) through AIR, which has no maximum: maxnum(x, +0),
 ; select(x == 0, +0, ...) for -0, and the NaN select. maxnum(x, +0) as
@@ -14,8 +13,6 @@ declare float @llvm.minnum.f32(float, float)
 ; CHECK-COUNT-2: fcmpsel
 ; CHECK-NOT:   fcmpsel
 ; CHECK:       stop
-; OFF-LABEL:   relu:
-; OFF-COUNT-3: fcmpsel
 define agx_kernel void @relu(ptr addrspace(1) %p) {
   %x = load float, ptr addrspace(1) %p, align 4
   %m = call float @llvm.maxnum.f32(float %x, float 0.0)

@@ -1,5 +1,3 @@
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-loop-index-bases=4 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-loop-index-bases=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s --check-prefix=OFF
 
 ; An unrolled column walk, x[i + 512 k] for k = 0..4 at i = tid + 2048 j:
@@ -10,13 +8,6 @@
 
 declare i32 @llvm.agx.thread.position.in.grid.x()
 
-; CHECK-LABEL: col:
-; CHECK: Loop Header
-; CHECK: iadd {{r[0-9]+}}_{{r[0-9]+}}, {{r[0-9]+}}_{{r[0-9]+}}, {{r[0-9]+}}, lsl 2
-; CHECK-DAG: device_load {{[0-9]}}, i32, x, {{r[0-9]+}}, {{r[0-9]+}}_{{r[0-9]+}}, 512, signed
-; CHECK-DAG: device_load {{[0-9]}}, i32, x, {{r[0-9]+}}, {{r[0-9]+}}_{{r[0-9]+}}, 1024, signed
-; CHECK-DAG: device_load {{[0-9]}}, i32, x, {{r[0-9]+}}, {{r[0-9]+}}_{{r[0-9]+}}, 1536, signed
-; CHECK: jmp_exec_any
 ; OFF-LABEL: col:
 ; OFF-NOT: , 512, signed
 ; OFF: stop

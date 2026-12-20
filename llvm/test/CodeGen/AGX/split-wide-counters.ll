@@ -1,6 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-split-wide-counters=0 \
-; RUN:   -verify-machineinstrs < %s | FileCheck %s --check-prefix=WIDE
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-narrow-inductions \
 ; RUN:   < %s | FileCheck %s --check-prefix=IR
 
@@ -19,9 +17,6 @@
 ; CHECK:       while_icmp r0l, nueq, r{{[0-9]+}}, 0, 1
 ; CHECK-NEXT:  jmp_exec_any [[OUTER]]
 ; CHECK:       device_store
-; WIDE-LABEL:  dot:
-; WIDE:        isub r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}, 1
-; WIDE:        or
 
 ; IR-LABEL: define agx_kernel void @dot(
 ; IR:       [[HI:%.*]] = trunc i64 {{.*}} to i32

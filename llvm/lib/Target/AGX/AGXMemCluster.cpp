@@ -69,25 +69,14 @@ static cl::opt<unsigned> AGXTGLoadReaderOperandsFirst(
              "readers that do not depend on the loads (1 before, 2 after "
              "register allocation)"));
 
-static cl::opt<bool> AGXLoadsAfterStores(
-    "agx-sched-loads-after-stores", cl::Hidden, cl::init(true),
-    cl::desc("Keep device loads after the device stores before them in "
-             "program order in a thread's row loop of light work"));
-
-static cl::opt<bool> AGXLightRowStoresApart(
-    "agx-sched-light-row-stores-apart", cl::Hidden, cl::init(true),
-    cl::desc("No clusters of device stores in -agx-sched-loads-after-stores' "
-             "regions"));
-
 static cl::opt<unsigned> AGXLoadsAfterStoresWork(
     "agx-sched-loads-after-stores-work", cl::Hidden, cl::init(125),
-    cl::desc("-agx-sched-loads-after-stores' most instructions for every 4 "
-             "bytes accessed, in hundredths"));
+    cl::desc("loadsAfterStores' most instructions for every 4 bytes "
+             "accessed, in hundredths"));
 
-static cl::opt<unsigned> AGXHeavyStoresApart(
-    "agx-sched-heavy-stores-apart", cl::Hidden, cl::init(64),
-    cl::desc("No clusters of device stores in a region of more than this "
-             "many instructions for every 32-bit word it stores (0: off)"));
+/// No clusters of device stores in a region of more than this many
+/// instructions for every 32-bit word it stores.
+static constexpr unsigned HeavyStoresApart = 64;
 
 namespace {
 
@@ -270,7 +259,7 @@ void AGXMemClusterMutation::apply(ScheduleDAGInstrs *DAG) {
   // A device load stays after the device stores before it in a thread's
   // row of light work (loadsAfterStores, L15-E589).
   bool LoadsFollowStores = false;
-  if (AGXLoadsAfterStores && loadsAfterStores(DAG)) {
+  if (loadsAfterStores(DAG)) {
     SmallVector<SUnit *, 16> Stores;
     for (SUnit &SU : DAG->SUnits) {
       int K = memKind(*SU.getInstr());
@@ -285,10 +274,9 @@ void AGXMemClusterMutation::apply(ScheduleDAGInstrs *DAG) {
     // Nor do its stores wait for each other's values: a row of light work
     // stores each value as it is ready (widen_dyn: two 16-byte stores of
     // converted halves, held together, took 4 more GPRs, L15-E619).
-    if (AGXLightRowStoresApart)
-      Kinds &= ~(1u << DeviceStore);
+    Kinds &= ~(1u << DeviceStore);
   }
-  if (AGXHeavyStoresApart && heavyStores(DAG, AGXHeavyStoresApart)) {
+  if (heavyStores(DAG, HeavyStoresApart)) {
     LLVM_DEBUG(dbgs() << "agx-mem-cluster: heavy stores apart in "
                       << printMBBReference(*DAG->begin()->getParent())
                       << "\n");

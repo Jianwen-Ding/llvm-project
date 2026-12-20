@@ -131,12 +131,6 @@ unsigned AGXRegisterInfo::getRegPressureSetLimit(const MachineFunction &MF,
   return Limit;
 }
 
-static cl::opt<bool> AGXCrossHalfHints(
-    "agx-cross-half-hints", cl::init(true), cl::Hidden,
-    cl::desc("Allocate a 16-bit destination of an instruction with two or "
-             "more register sources outside the registers whose other half "
-             "it reads, and those sources outside its register"));
-
 /// An instruction that writes one 16-bit half and reads the other half of
 /// the same register among two or more register sources waits for its
 /// destination's earlier write (AGX Performance Simulator, cost.rs, measured
@@ -149,7 +143,7 @@ bool AGXRegisterInfo::getRegAllocationHints(
     const VirtRegMap *VRM, const LiveRegMatrix *Matrix) const {
   bool Hard = TargetRegisterInfo::getRegAllocationHints(VirtReg, Order, Hints,
                                                         MF, VRM, Matrix);
-  if (!AGXCrossHalfHints || Hard || !VRM)
+  if (Hard || !VRM)
     return Hard;
   const MachineRegisterInfo &MRI = MF.getRegInfo();
   const TargetRegisterClass *RC = MRI.getRegClass(VirtReg);

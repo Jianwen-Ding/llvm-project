@@ -23,7 +23,6 @@
 #include "AGXSoftFloat.h"
 #include "AGXSubtarget.h"
 #include "llvm/ADT/FloatingPointMode.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/IR/IRBuilder.h"
@@ -40,9 +39,7 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/IntegerDivision.h"
-#include <array>
 #include <cmath>
-#include <functional>
 
 using namespace llvm;
 using namespace llvm::AGX::softfp;
@@ -63,41 +60,15 @@ static cl::opt<bool> AGXSoftF64SaturateSelect(
     cl::desc("Double to integer conversions as the fast path with a select "
              "of the saturated value, not a slow path"));
 
-static cl::opt<bool> AGXSoftF64Pow2Mul(
-    "agx-soft-f64-pow2-mul", cl::init(true), cl::Hidden,
-    cl::desc("Double multiplication by a constant power of two: the short "
-             "path adds its exponent"));
-
 static cl::opt<bool> AGXSoftF64SqrtDigits(
     "agx-soft-f64-sqrt-digits", cl::init(true), cl::Hidden,
     cl::desc("Double square root's significand root in a 28-bit and a "
              "27-bit digit from a 32-bit reciprocal root, not a reciprocal "
              "root from 64-bit Newton steps"));
 
-static cl::opt<bool> AGXSoftF64DivDigits(
-    "agx-soft-f64-div-digits", cl::init(true), cl::Hidden,
-    cl::desc("Double division's significand quotient in two 28-bit digits "
-             "from a 32-bit reciprocal, not a reciprocal from 64-bit "
-             "Newton steps"));
-
 static cl::opt<bool> AGXSoftF64FmaFarAny(
     "agx-soft-f64-fma-far-any-addend", cl::init(false), cl::Hidden,
     cl::desc("-agx-soft-f64-fma-far for any addend (to test it)"));
-
-static cl::opt<bool> AGXSoftF64MulDirect(
-    "agx-soft-f64-mul-direct", cl::init(true), cl::Hidden,
-    cl::desc("Double multiplication's short path rounds the significand "
-             "taken from the product's words, not from its top 64 bits"));
-
-static cl::opt<bool> AGXSoftF64DivDirect(
-    "agx-soft-f64-div-direct", cl::init(true), cl::Hidden,
-    cl::desc("Double division's short path rounds the significand taken "
-             "from the quotient's digits, the exponent in its field"));
-
-static cl::opt<bool> AGXSoftF64AddFrame3(
-    "agx-soft-f64-add-frame3", cl::init(true), cl::Hidden,
-    cl::desc("Double addition's short path with the significands 3 places "
-             "up and the implicit bit always set"));
 
 static cl::opt<bool> AGXSoftF64FmaFrame11(
     "agx-soft-f64-fma-frame11", cl::init(true), cl::Hidden,
@@ -134,26 +105,6 @@ static cl::opt<unsigned> AGXSoftF64FastPathsMax(
     "agx-soft-f64-fast-paths-max", cl::init(256), cl::Hidden,
     cl::desc("Most double precision operations per function that get a "
              "short path"));
-
-static cl::opt<bool> AGXSoftF64SlowRuns(
-    "agx-soft-f64-slow-runs", cl::init(false), cl::Hidden,
-    cl::desc("A run of double adds and multiplies in a block takes the short "
-             "paths one after the other, with one branch to the general code "
-             "for the whole run (recomputed) where any of them does not "
-             "apply; an operand from the run needs no check"));
-static cl::opt<unsigned> AGXSoftF64SlowRunsMax(
-    "agx-soft-f64-slow-runs-max", cl::init(64), cl::Hidden,
-    cl::desc("Most operations in a run of agx-soft-f64-slow-runs"));
-static cl::opt<bool> AGXSoftF64AddSubPairs(
-    "agx-soft-f64-add-sub-pairs", cl::init(true), cl::Hidden,
-    cl::desc("In a run of agx-soft-f64-slow-runs, x + y and x - y (a "
-             "butterfly's) share their short paths' operand order, "
-             "alignment and checks"));
-static cl::opt<unsigned> AGXSoftF64SlowRunsInputs(
-    "agx-soft-f64-slow-runs-inputs", cl::init(0), cl::Hidden,
-    cl::desc("Most values from outside a run of agx-soft-f64-slow-runs that "
-             "its operations use (the general code needs them, so they live "
-             "to its end: registers; 0 no limit)"));
 
 
 namespace {
@@ -516,14 +467,13 @@ public:
   /// result, and whether they are: the significands' product has its top bit
   /// at bit 104 or 105, so its top 64 bits (with a sticky bit for the rest)
   /// need one conditional shift by one, not a normalization.
-  std::pair<Value *, Value *> mulFast(Value *X, Value *Y, bool XOk = false,
-                                      bool YOk = false) {
+  std::pair<Value *, Value *> mulFast(Value *X, Value *Y) {
     Value *MX = significand(X);
     Value *MY = significand(Y);
     Value *EX = expField(X);
     Value *EY = expField(Y);
-    if (AGXSoftF64MulDirect && AGXSoftF64MulLimbs && AGXSoftF64RangeFromExponent)
-      return mulFastDirect(X, Y, MX, MY, XOk, YOk);
+    if (AGXSoftF64MulLimbs && AGXSoftF64RangeFromExponent)
+      return mulFastDirect(X, Y, MX, MY);
     Value *P = mulWide53x(MX, MY);
     Value *H = B.CreateTrunc(B.CreateLShr(P, 42), I64);
     Value *Low = B.CreateICmpNE(
@@ -548,8 +498,7 @@ public:
   /// has 106 bits), two funnel shifts of its words 1 to 3, the guard bit
   /// below them and the rest a sticky bit, without its top 64 bits first.
   std::pair<Value *, Value *> mulFastDirect(Value *X, Value *Y, Value *MX,
-                                            Value *MY, bool KnownXOk = false,
-                                            bool KnownYOk = false) {
+                                            Value *MY) {
     auto [V, L] = mulWide53(MX, MY);
     Value *W0 = B.CreateTrunc(L, I32), *W1 = B.CreateTrunc(B.CreateLShr(L, 32), I32);
     Value *W2 = B.CreateTrunc(V, I32), *W3 = B.CreateTrunc(B.CreateLShr(V, 32), I32);
@@ -582,13 +531,8 @@ public:
     Value *AnyZero = B.CreateOr(isZero(X, Binary64), isZero(Y, Binary64));
     Bits = select(AnyZero, SignBits, Bits);
     Valid = B.CreateOr(AnyZero, Valid);
-    // (an operand known normal or zero, a result of the same run: no check)
-    if (KnownXOk && KnownYOk)
-      return {Bits, Valid};
-    Value *XOk = KnownXOk ? nullptr : B.CreateOr(normalField(FX), isZero(X, Binary64));
-    Value *YOk = KnownYOk ? nullptr : B.CreateOr(normalField(FY), isZero(Y, Binary64));
-    if (!XOk || !YOk)
-      return {Bits, B.CreateAnd(Valid, XOk ? XOk : YOk)};
+    Value *XOk = B.CreateOr(normalField(FX), isZero(X, Binary64));
+    Value *YOk = B.CreateOr(normalField(FY), isZero(Y, Binary64));
     return {Bits, B.CreateAnd(Valid, B.CreateAnd(XOk, YOk))};
   }
 
@@ -620,11 +564,11 @@ public:
   /// is normalized with a count of leading zeros: a cancellation of more than
   /// two places needs exponents at most one apart, when nothing was shifted
   /// out, so the shifted sticky bit stays below the guard bit.
-  std::pair<Value *, Value *> addFast(Value *X, Value *Y, bool BothOk = false) {
+  std::pair<Value *, Value *> addFast(Value *X, Value *Y) {
     Value *YBigger = B.CreateICmpUGT(magnitude(Y, Binary64), magnitude(X, Binary64));
     Value *Big = select(YBigger, Y, X), *Small = select(YBigger, X, Y);
-    if (AGXSoftF64AddFrame3 && AGXSoftF64RangeFromExponent)
-      return addFast3(X, Y, Big, Small, BothOk);
+    if (AGXSoftF64RangeFromExponent)
+      return addFast3(X, Y, Big, Small);
     Value *EB = expField(Big);
     Value *ES = expField(Small);
     // (a zero's significand 0: the implicit bit only with a nonzero
@@ -674,7 +618,7 @@ public:
   /// below the guard bit. The exponent as its field in the high word, as in
   /// mulFastDirect: E = EB + 8 - lz, (E - 1) << 20 = FB + (7 - lz) << 20.
   std::pair<Value *, Value *> addFast3(Value *X, Value *Y, Value *Big,
-                                       Value *Small, bool BothOk = false) {
+                                       Value *Small) {
     Aligned3 A = align3(X, Y, Big, Small);
     Value *S = addOrSub(A.Same, A.MB, A.MS);
     auto [Bits, Valid] = roundSum3(S, A.FB);
@@ -685,9 +629,6 @@ public:
     Bits = select(SZero, c64(0), Bits);
     Bits = select(BigZero, B.CreateAnd(B.CreateAnd(Big, Small), c64(Binary64.signBit())), Bits);
     Valid = B.CreateOr(B.CreateOr(SZero, BigZero), Valid);
-    // (both operands known normal or zero, results of the same run)
-    if (BothOk)
-      return {Bits, Valid};
     return {Bits, B.CreateAnd(Valid, normalOrZero3(A, BigZero))};
   }
 
@@ -730,40 +671,6 @@ public:
   Value *normalOrZero3(const Aligned3 &A, Value *BigZero) {
     return B.CreateAnd(B.CreateOr(normalField(A.FB), BigZero),
                        B.CreateOr(normalField(A.FS), A.SmallZero));
-  }
-
-  /// X + Y and X - Y as addFast3's two short paths, sharing what does not
-  /// depend on the operation (the operands by magnitude, their fields and
-  /// aligned significands, the checks): {X + Y, valid, X - Y, valid}. X - Y
-  /// is X + (-Y): the bigger by magnitude the same, the effective operation
-  /// the other one, the sign of a nonzero result Big's flipped where Y is
-  /// the bigger, and two zeros -0 where X is -0 and Y +0.
-  std::array<Value *, 4> addSubFast(Value *X, Value *Y, bool BothOk = false) {
-    Value *YBigger = B.CreateICmpUGT(magnitude(Y, Binary64), magnitude(X, Binary64));
-    Value *Big = select(YBigger, Y, X), *Small = select(YBigger, X, Y);
-    Aligned3 A = align3(X, Y, Big, Small);
-    Value *Plus = B.CreateAdd(A.MB, A.MS), *Minus = B.CreateSub(A.MB, A.MS);
-    Value *BigZero = isZero(Big, Binary64);
-    Value *Ok = BothOk ? nullptr : normalOrZero3(A, BigZero);
-    Value *Sign = c64(Binary64.signBit());
-    auto Finish = [&](Value *S, Value *SignBits,
-                      Value *Zeros) -> std::pair<Value *, Value *> {
-      auto [Bits, Valid] = roundSum3(S, A.FB);
-      Bits = B.CreateOr(Bits, SignBits);
-      Value *SZero = B.CreateICmpEQ(S, c64(0));
-      Bits = select(SZero, c64(0), Bits);
-      Bits = select(BigZero, Zeros, Bits);
-      Valid = B.CreateOr(B.CreateOr(SZero, BigZero), Valid);
-      return {Bits, Ok ? B.CreateAnd(Valid, Ok) : Valid};
-    };
-    Value *BigSign = B.CreateAnd(Big, Sign);
-    auto [Sum, SumValid] = Finish(select(A.Same, Plus, Minus), BigSign,
-                                  B.CreateAnd(B.CreateAnd(X, Y), Sign));
-    auto [Diff, DiffValid] = Finish(
-        select(A.Same, Minus, Plus),
-        B.CreateXor(BigSign, B.CreateShl(B.CreateZExt(YBigger, I64), 63)),
-        B.CreateAnd(B.CreateAnd(X, B.CreateNot(Y)), Sign));
-    return {Sum, SumValid, Diff, DiffValid};
   }
 
   /// X * Y + Z rounded to nearest even where all three are normal or zero
@@ -1252,37 +1159,8 @@ public:
 
   /// floor(N * 2^54 / Dv) for N and Dv with their top bits at 52 (N at 53
   /// where it is the smaller), doubled with a sticky bit for the remainder
-  /// (56 bits). A reciprocal from below: Y0 ~ 2^82 / Dv to 2^-18, then two
-  /// Newton steps, Z ~ 2^115 / Dv to 2^-36 and Z2 to 2^-60 (each step squares
-  /// the error and stays below). Q is then at most 2 above (N * Z2) >> 61,
-  /// and the exact remainder corrects it.
-  Value *quotientSticky(Value *N, Value *Dv) {
-    if (AGXSoftF64DivDigits)
-      return quotientDigits(N, Dv);
-    Value *Y0 = estimate(Intrinsic::agx_rcp, B.CreateLShr(Dv, 29), 53);
-    Value *E0 = B.CreateNeg(B.CreateMul(Dv, Y0)); // 2^82 - Dv * Y0
-    Value *Z = B.CreateAdd(B.CreateShl(Y0, 33), hi(mulWide(Y0, E0), 49));
-    // E1 = 2^115 - Dv * Z (at least 0: Z stays below) in units of 2^53, from
-    // the high word P of (Dv << 11) * Z (Dv < 2^53): 2^62 - 1 - P is below
-    // it by less than one unit (2^53, inside the 2^55 that Z2 to 2^-60
-    // tolerates), so that Z2 stays below too; clamped at 0. No 128-bit
-    // product.
-    Value *E1 = B.CreateBinaryIntrinsic(
-        Intrinsic::smax,
-        B.CreateSub(c64((uint64_t(1) << 62) - 1),
-                    hi(mulWide(B.CreateShl(Dv, 11), Z), 64)),
-        c64(0));
-    Value *Z2 = B.CreateAdd(Z, hi(mulWide(Z, B.CreateShl(E1, 37)), 99));
-    Value *Q = hi(mulWide(N, Z2), 61);
-    Value *R = B.CreateSub(B.CreateShl(N, 54), B.CreateMul(Q, Dv));
-    for (int I = 0; I < 2; ++I) {
-      Value *Ge = B.CreateICmpUGE(R, Dv);
-      Q = B.CreateAdd(Q, B.CreateZExt(Ge, I64));
-      R = select(Ge, B.CreateSub(R, Dv), R);
-    }
-    Value *Inexact = B.CreateICmpNE(R, c64(0));
-    return B.CreateOr(B.CreateShl(Q, 1), B.CreateZExt(Inexact, I64));
-  }
+  /// (56 bits).
+  Value *quotientSticky(Value *N, Value *Dv) { return quotientDigits(N, Dv); }
 
   /// X / Y rounded to nearest even where both are normal and so is the
   /// result, and whether they are: the significands need no normalization
@@ -1292,7 +1170,7 @@ public:
     Value *MY = significand(Y);
     Value *Less = B.CreateICmpULT(MX, MY);
     Value *N = select(Less, B.CreateShl(MX, 1), MX);
-    if (AGXSoftF64DivDirect && AGXSoftF64DivDigits && AGXSoftF64RangeFromExponent) {
+    if (AGXSoftF64RangeFromExponent) {
       // (L15-E665) the significand Q >> 2 = (q1 << 26) + (low >> 2) (q1
       // 2^28 a multiple of 4), the guard bit low's bit 1 and the sticky bit
       // its bit 0 or the remainder; the exponent as its field in the high
@@ -1941,16 +1819,15 @@ static SoftDouble::Integral integralMode(Intrinsic::ID ID) {
 }
 
 /// The fast result and validity of a double add, subtract or multiply I
-/// (rounded to nearest) of bits X and Y, an operand in Ok known normal or
-/// zero.
+/// (rounded to nearest) of bits X and Y.
 static std::pair<Value *, Value *> fastArith(Instruction &I, SoftDouble &SD,
-                                             IRBuilder<> &B, Value *X, Value *Y,
-                                             bool XOk, bool YOk) {
+                                             IRBuilder<> &B, Value *X,
+                                             Value *Y) {
   bool Mul = I.getOpcode() == Instruction::FMul;
   bool Sub = I.getOpcode() == Instruction::FSub;
   // a factor with a zero significand field (a constant power of two, or
   // the bits of one built as e << 52): its exponent added (L15-E327)
-  for (unsigned K = 0; Mul && AGXSoftF64Pow2Mul && K < 2; ++K) {
+  for (unsigned K = 0; Mul && K < 2; ++K) {
     Value *V = I.getOperand(1 - K);
     bool IsPow2 = false;
     if (auto *CF = dyn_cast<ConstantFP>(V)) {
@@ -1964,9 +1841,8 @@ static std::pair<Value *, Value *> fastArith(Instruction &I, SoftDouble &SD,
       return SD.mulPow2Fast(K ? Y : X, K ? X : Y);
   }
   if (Mul)
-    return SD.mulFast(X, Y, XOk, YOk);
-  return SD.addFast(X, Sub ? B.CreateXor(Y, SD.c64(Binary64.signBit())) : Y,
-                    XOk && YOk);
+    return SD.mulFast(X, Y);
+  return SD.addFast(X, Sub ? B.CreateXor(Y, SD.c64(Binary64.signBit())) : Y);
 }
 
 Value *AGX::lowerDoubleArithmetic(Instruction &I, Value *Rounding,
@@ -2020,7 +1896,7 @@ Value *AGX::lowerDoubleArithmetic(Instruction &I, Value *Rounding,
     // Normal operands with a normal result take a short path; the others
     // (zeros, denormals, infinities, NaNs, underflow, overflow) the general
     // one, in a conditional block.
-    auto [Fast, Valid] = fastArith(I, SD, B, X, Y, false, false);
+    auto [Fast, Valid] = fastArith(I, SD, B, X, Y);
     R = Dbl(WithSlow(Fast, Valid, [&](SoftDouble &Slow) {
       return Mul ? Slow.mul(X, Y) : Slow.add(X, Y, Sub);
     }));
@@ -2223,235 +2099,6 @@ Value *AGX::lowerDoubleArithmetic(Instruction &I, Value *Rounding,
   return R;
 }
 
-/// Runs of double adds, subtracts and multiplies in a block (with only
-/// instructions between them that can be recomputed: no side effects, no
-/// convergent calls, no other double arithmetic than negation): their short
-/// paths one after the other, an operand that is a result of the run (or
-/// its negation) unchecked, as a short path's result is normal or zero; then
-/// one branch, where any of them did not apply, to a block that recomputes
-/// the run (and what depends on it) as before (each operation's short path
-/// and its own branch to its general code), and phis after it for what is
-/// used later. Each short path is exact where it applies, so
-/// where all do, every result is the general code's.
-static bool lowerDoubleRuns(Function &F, bool CanonicalNaN) {
-  auto IsMember = [](Instruction &I) {
-    switch (I.getOpcode()) {
-    case Instruction::FAdd:
-    case Instruction::FSub:
-    case Instruction::FMul:
-      return I.getType()->isDoubleTy();
-    default:
-      return false;
-    }
-  };
-  auto CanSpan = [](Instruction &I) {
-    if (I.isTerminator() || isa<PHINode>(I) || I.isEHPad() ||
-        isa<AllocaInst>(I) || I.mayHaveSideEffects() ||
-        I.getType()->isTokenTy())
-      return false;
-    if (auto *CB = dyn_cast<CallBase>(&I))
-      if (CB->isConvergent() || !isa<IntrinsicInst>(CB) ||
-          isa<DbgInfoIntrinsic>(CB))
-        return false;
-    if (AGX::isDoubleArithmetic(I))
-      return I.getOpcode() == Instruction::FNeg;
-    return true;
-  };
-  SmallVector<SmallVector<Instruction *, 32>, 8> Runs;
-  for (BasicBlock &BB : F) {
-    SmallVector<Instruction *, 32> Cur;
-    SmallPtrSet<Instruction *, 32> InCur;
-    SmallPtrSet<Value *, 16> Inputs;
-    unsigned Members = 0;
-    auto Close = [&]() {
-      InCur.clear();
-      Inputs.clear();
-      // (the instructions after the last member are not part of it)
-      while (!Cur.empty() && !IsMember(*Cur.back()))
-        Cur.pop_back();
-      if (Members >= 2)
-        Runs.push_back(Cur);
-      Cur.clear();
-      Members = 0;
-    };
-    // the operands of I from outside the run (not constants)
-    auto Outside = [&](Instruction &I, SmallVectorImpl<Value *> &Out) {
-      for (Value *Op : I.operands())
-        if (!isa<Constant>(Op) && !isa<BasicBlock>(Op) &&
-            !(isa<Instruction>(Op) && InCur.count(cast<Instruction>(Op))) &&
-            !Inputs.count(Op) && !is_contained(Out, Op))
-          Out.push_back(Op);
-    };
-    for (Instruction &I : BB) {
-      if (IsMember(I)) {
-        SmallVector<Value *, 2> New;
-        Outside(I, New);
-        if (Members == AGXSoftF64SlowRunsMax ||
-            (AGXSoftF64SlowRunsInputs && Members &&
-             Inputs.size() + New.size() > AGXSoftF64SlowRunsInputs)) {
-          Close();
-          New.clear();
-          Outside(I, New);
-        }
-        Cur.push_back(&I);
-        InCur.insert(&I);
-        Inputs.insert(New.begin(), New.end());
-        ++Members;
-      } else if (Members && CanSpan(I)) {
-        Cur.push_back(&I);
-        // (what does not depend on the run is an input of its general code)
-        if (any_of(I.operands(), [&](Value *Op) {
-              return isa<Instruction>(Op) && InCur.count(cast<Instruction>(Op));
-            }))
-          InCur.insert(&I);
-      } else {
-        Close();
-      }
-    }
-    Close();
-  }
-  if (Runs.empty())
-    return false;
-  LLVMContext &Ctx = F.getContext();
-  Type *I64 = Type::getInt64Ty(Ctx), *Dbl = Type::getDoubleTy(Ctx);
-  Value *Nearest = ConstantInt::get(Type::getInt32Ty(Ctx), RoundNearestEven);
-  for (auto &Span : Runs) {
-    SmallPtrSet<Instruction *, 32> MemberSet, Tainted;
-    for (Instruction *I : Span) {
-      if (IsMember(*I)) {
-        MemberSet.insert(I);
-        Tainted.insert(I);
-        continue;
-      }
-      for (Value *Op : I->operands())
-        if (auto *OI = dyn_cast<Instruction>(Op); OI && Tainted.count(OI)) {
-          Tainted.insert(I);
-          break;
-        }
-    }
-    std::function<bool(Value *)> KnownOk = [&](Value *V) -> bool {
-      auto *VI = dyn_cast<Instruction>(V);
-      if (!VI)
-        return false;
-      if (MemberSet.count(VI))
-        return true;
-      return VI->getOpcode() == Instruction::FNeg && Tainted.count(VI) &&
-             KnownOk(VI->getOperand(0));
-    };
-    // x + y and x - y (or y + x) of the same operands: one short path
-    // for both, at the first
-    DenseMap<Instruction *, Instruction *> Partner;
-    if (AGXSoftF64AddSubPairs)
-      for (unsigned A = 0; A < Span.size(); ++A) {
-        Instruction *I = Span[A];
-        if (!MemberSet.count(I) || I->getOpcode() == Instruction::FMul ||
-            Partner.count(I))
-          continue;
-        for (unsigned K = A + 1; K < Span.size(); ++K) {
-          Instruction *J = Span[K];
-          if (!MemberSet.count(J) || Partner.count(J) ||
-              J->getOpcode() == Instruction::FMul ||
-              J->getOpcode() == I->getOpcode())
-            continue;
-          Instruction *Sub = I->getOpcode() == Instruction::FSub ? I : J;
-          Instruction *Add = Sub == I ? J : I;
-          Value *X = Sub->getOperand(0), *Y = Sub->getOperand(1);
-          if ((Add->getOperand(0) == X && Add->getOperand(1) == Y) ||
-              (Add->getOperand(0) == Y && Add->getOperand(1) == X)) {
-            Partner[I] = J;
-            Partner[J] = I;
-            break;
-          }
-        }
-      }
-    // the short paths
-    DenseMap<Instruction *, Value *> FastV;
-    Value *AllValid = nullptr;
-    for (Instruction *I : Span) {
-      if (!MemberSet.count(I) || FastV.count(I))
-        continue;
-      IRBuilder<> B(I);
-      SoftDouble SD(B, Nearest, CanonicalNaN);
-      if (auto It = Partner.find(I); It != Partner.end()) {
-        Instruction *Sub = I->getOpcode() == Instruction::FSub ? I : It->second;
-        Instruction *Add = Sub == I ? It->second : I;
-        Value *X = B.CreateBitCast(Sub->getOperand(0), I64);
-        Value *Y = B.CreateBitCast(Sub->getOperand(1), I64);
-        auto R = SD.addSubFast(X, Y, KnownOk(Sub->getOperand(0)) &&
-                                         KnownOk(Sub->getOperand(1)));
-        FastV[Add] = B.CreateBitCast(R[0], Dbl);
-        FastV[Sub] = B.CreateBitCast(R[2], Dbl);
-        Value *Valid = B.CreateAnd(R[1], R[3]);
-        AllValid = AllValid ? B.CreateAnd(AllValid, Valid) : Valid;
-        continue;
-      }
-      Value *X = B.CreateBitCast(I->getOperand(0), I64);
-      Value *Y = B.CreateBitCast(I->getOperand(1), I64);
-      auto [Fast, Valid] = fastArith(*I, SD, B, X, Y,
-                                     KnownOk(I->getOperand(0)),
-                                     KnownOk(I->getOperand(1)));
-      FastV[I] = B.CreateBitCast(Fast, Dbl);
-      AllValid = AllValid ? B.CreateAnd(AllValid, Valid) : Valid;
-    }
-    // one branch to the general code
-    Instruction *Last = Span.back();
-    Instruction *Next = Last->getNextNode();
-    BasicBlock *Head = Last->getParent();
-    IRBuilder<> B(Next);
-    Instruction *ThenTerm = SplitBlockAndInsertIfThen(
-        B.CreateNot(AllValid), Next->getIterator(), false,
-        MDBuilder(Ctx).createUnlikelyBranchWeights());
-    BasicBlock *Tail = Next->getParent();
-    DenseMap<Instruction *, Value *> SlowV;
-    auto Mapped = [&](Value *V) {
-      if (auto *VI = dyn_cast<Instruction>(V))
-        if (auto It = SlowV.find(VI); It != SlowV.end())
-          return It->second;
-      return V;
-    };
-    for (Instruction *I : Span) {
-      if (!Tainted.count(I))
-        continue;
-      // (the run's own instructions: lowered after, each with its short
-      // path and a conditional block of its own for the general code, so
-      // that the general codes are not scheduled together)
-      Instruction *C = I->clone();
-      for (Use &U : C->operands())
-        U.set(Mapped(U.get()));
-      C->insertBefore(ThenTerm->getIterator());
-      SlowV[I] = C;
-    }
-    BasicBlock *ThenEnd = ThenTerm->getParent();
-    // phis for what is used after the run
-    IRBuilder<> PB(Tail->begin());
-    for (Instruction *I : Span) {
-      if (!Tainted.count(I))
-        continue;
-      SmallVector<Use *, 8> Outside;
-      for (Use &U : I->uses())
-        if (cast<Instruction>(U.getUser())->getParent() != Head)
-          Outside.push_back(&U);
-      if (Outside.empty())
-        continue;
-      Value *FastVal = MemberSet.count(I) ? FastV[I] : I;
-      PHINode *Phi = PB.CreatePHI(I->getType(), 2);
-      Phi->addIncoming(FastVal, Head);
-      Phi->addIncoming(SlowV[I], ThenEnd);
-      for (Use *U : Outside)
-        U->set(Phi);
-    }
-    for (Instruction *I : Span)
-      if (MemberSet.count(I)) {
-        FastV[I]->takeName(I);
-        I->replaceAllUsesWith(FastV[I]);
-      }
-    for (Instruction *I : Span)
-      if (MemberSet.count(I))
-        I->eraseFromParent();
-  }
-  return true;
-}
-
 namespace {
 
 class AGXSoftF64 : public FunctionPass {
@@ -2522,22 +2169,15 @@ static void expandPowI(IntrinsicInst &II) {
   AGX::replaceAndErase(II, Res);
 }
 
-/// llvm.exp / llvm.log of a double as fdlibm's e_exp.c / e_log.c in double
-/// and integer operations, which the lowering below takes (as
-/// convert-gpu-to-air does for math.exp / math.log of f64): within 1 ulp.
-static cl::opt<bool> AGXSoftF64PolynomialFma(
-    "agx-soft-f64-polynomial-fma", cl::init(false), cl::Hidden,
-    cl::desc("Evaluate llvm.exp.f64's and llvm.log.f64's polynomials with "
-             "fma, not fdlibm's multiplies and adds (L15-E816)"));
-
 /// U V + W in the expansions' polynomials: fdlibm's multiply and add (the
-/// emulated fma costs more than both: L15-E815), or an fma.
+/// emulated fma costs more than both: L15-E815).
 static Value *polyFma(IRBuilder<> &B, Value *U, Value *V, Value *W) {
-  if (AGXSoftF64PolynomialFma)
-    return B.CreateIntrinsic(Intrinsic::fma, {U->getType()}, {U, V, W});
   return B.CreateFAdd(B.CreateFMul(U, V), W);
 }
 
+/// llvm.exp / llvm.log of a double as fdlibm's e_exp.c / e_log.c in double
+/// and integer operations, which the lowering below takes (as
+/// convert-gpu-to-air does for math.exp / math.log of f64): within 1 ulp.
 static Value *expandExpF64(IRBuilder<> &B, Value *X) {
   Type *F = B.getDoubleTy(), *I = B.getInt64Ty();
   auto C = [&](double V) { return ConstantFP::get(F, V); };
@@ -2623,11 +2263,6 @@ static Value *expandLogF64(IRBuilder<> &B, Value *X) {
   return Res;
 }
 
-static cl::opt<bool> AGXSoftF64FmulAddFused(
-    "agx-soft-f64-fmuladd-fused", cl::init(false), cl::Hidden,
-    cl::desc("llvm.fmuladd of doubles as the emulated fma, not a multiply "
-             "and an add (L15-E833)"));
-
 bool AGXSoftF64::runOnFunction(Function &F) {
   if (skipFunction(F))
     return false;
@@ -2644,16 +2279,15 @@ bool AGXSoftF64::runOnFunction(Function &F) {
   // llvm.fmuladd of doubles (fused or not, as the implementation chooses):
   // a multiply and an add, which the emulation does for less than its fma
   // (newk tput 27.2 + 35.6 against 83.0, L15-E815; L15-E833)
-  if (!AGXSoftF64FmulAddFused)
-    for (IntrinsicInst *II : Collect([](IntrinsicInst &II) {
-           return II.getIntrinsicID() == Intrinsic::fmuladd && isDouble(&II);
-         })) {
-      IRBuilder<> B(II);
-      B.setFastMathFlags(II->getFastMathFlags());
-      AGX::replaceAndErase(*II, B.CreateFAdd(B.CreateFMul(II->getArgOperand(0),
-                                                 II->getArgOperand(1)),
-                                    II->getArgOperand(2)));
-    }
+  for (IntrinsicInst *II : Collect([](IntrinsicInst &II) {
+         return II.getIntrinsicID() == Intrinsic::fmuladd && isDouble(&II);
+       })) {
+    IRBuilder<> B(II);
+    B.setFastMathFlags(II->getFastMathFlags());
+    AGX::replaceAndErase(*II, B.CreateFAdd(B.CreateFMul(II->getArgOperand(0),
+                                                        II->getArgOperand(1)),
+                                           II->getArgOperand(2)));
+  }
   // powi of a double (SelectionDAG cannot soften it): compiler-rt's
   // __powidf2 in double operations, which the lowering below takes.
   for (IntrinsicInst *II : Collect([](IntrinsicInst &II) {
@@ -2724,11 +2358,6 @@ bool AGXSoftF64::runOnFunction(Function &F) {
   Value *Nearest = ConstantInt::get(Type::getInt32Ty(F.getContext()),
                                     RoundNearestEven);
   bool FastPaths = Worklist.size() <= AGXSoftF64FastPathsMax;
-  if (FastPaths && AGXSoftF64SlowRuns &&
-      lowerDoubleRuns(F, ST.hasCanonicalNaN())) {
-    Changed = true;
-    CollectWork();
-  }
   for (Instruction *I : Worklist)
     Changed |= AGX::lowerDoubleArithmetic(*I, Nearest, ST.hasCanonicalNaN(),
                                           FastPaths) != nullptr;

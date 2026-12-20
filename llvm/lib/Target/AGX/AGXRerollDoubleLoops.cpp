@@ -55,11 +55,6 @@ using namespace llvm;
 
 #define DEBUG_TYPE "agx-reroll-double-loops"
 
-static cl::opt<bool> RerollDoubleLoops(
-    "agx-reroll-copies", cl::init(true), cl::Hidden,
-    cl::desc("Turn the unrolled copies of a one-block loop of double "
-             "reductions back into an inner loop"));
-
 static cl::opt<unsigned> RerollMaxCopies(
     "agx-reroll-max-copies", cl::init(64), cl::Hidden,
     cl::desc("Most copies of a reduction rerolled"));
@@ -510,7 +505,7 @@ static bool rerollLoop(Loop *L) {
 }
 
 bool AGXRerollDoubleLoops::runOnFunction(Function &F) {
-  if (!RerollDoubleLoops || skipFunction(F))
+  if (skipFunction(F))
     return false;
   LoopInfo &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
   bool Changed = false;

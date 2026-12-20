@@ -108,11 +108,6 @@ static bool matchMinusOneGuard(Value *V, Value *&D) {
   return true;
 }
 
-static cl::opt<bool> AGXDivSignFromXor(
-    "agx-div-sign-from-xor",
-    cl::desc("Signed 32-bit division's quotient sign as (x ^ d) <s 0"),
-    cl::init(true), cl::Hidden);
-
 static cl::opt<bool> ShareDivisors(
     "agx-share-divisors", cl::init(true), cl::Hidden,
     cl::desc("Compute the reciprocal of a 32-bit divisor once where the "
@@ -122,7 +117,7 @@ namespace {
 /// The divisor-only part of a 32-bit division: |y|, whether y < 0, and the
 /// estimate z of 2^32 / |y|.
 struct Divisor {
-  Value *Y, *Neg, *Z;
+  Value *Y, *Z;
   Value *H; // the divisor itself (signed: before its absolute value)
 };
 
@@ -264,7 +259,7 @@ public:
         B.CreateZExt(Z, B.getInt64Ty()),
         B.CreateZExt(B.CreateMul(B.CreateNeg(YAbs), Z), B.getInt64Ty()));
     Z = B.CreateAdd(Z, B.CreateTrunc(B.CreateLShr(P, 32), B.getInt32Ty()));
-    Divisor D{YAbs, Neg, Z, H};
+    Divisor D{YAbs, Z, H};
     if (ShareDivisors)
       It->second = D;
     else
@@ -310,10 +305,7 @@ static Value *expandDivRem32(BinaryOperator &BO, DivisorCache &Divisors) {
     XNeg = B.CreateICmpSLT(X, B.getInt32(0));
     // the quotient's sign: (x ^ d) <s 0, one xor and a compare the final
     // select takes, not x <s 0 xor d <s 0 (L15-E324)
-    Neg = IsRem                ? XNeg
-          : AGXDivSignFromXor ? B.CreateICmpSLT(B.CreateXor(X, D.H),
-                                                 B.getInt32(0))
-                               : B.CreateXor(XNeg, D.Neg);
+    Neg = IsRem ? XNeg : B.CreateICmpSLT(B.CreateXor(X, D.H), B.getInt32(0));
     X = B.CreateSelect(XNeg, B.CreateNeg(X), X);
   }
   auto MulHi = [&](Value *A, Value *C) {
@@ -656,11 +648,6 @@ static cl::opt<bool> AGXDiv64FitsLikely(
     cl::desc("Mark the outermost test that a 64-bit division's operands fit "
              "in 32 bits as likely"));
 
-static cl::opt<bool> AGXNewtonDiv64(
-    "agx-newton-div64", cl::init(true), cl::Hidden,
-    cl::desc("Expand 64-bit division and remainder with a reciprocal estimate "
-             "and Newton-Raphson steps in integers instead of a bit loop"));
-
 // Each expansion is ~200 bytes of code more than the loop, in every kernel
 // that divides, whether or not its 64-bit case runs; a kernel that divides by
 // many 64-bit values (PyTorch's strided copies: their 32-bit case is the one
@@ -669,8 +656,9 @@ static cl::opt<bool> AGXNewtonDiv64(
 // 16.4 KB, +24% cycles per SIMD group with 24 groups per core).
 static cl::opt<unsigned> AGXNewtonDiv64Max(
     "agx-newton-div64-max", cl::init(4), cl::Hidden,
-    cl::desc("Most 64-bit division expansions per function with "
-             "-agx-newton-div64 (the others take the bit loop)"));
+    cl::desc("Most 64-bit division expansions per function with a "
+             "reciprocal estimate and Newton-Raphson steps (the others take "
+             "the bit loop)"));
 
 /// A 64-bit division or remainder without the 64-iteration bit loop, as
 /// AMDGPU expands them (AMDGPUTargetLowering::LowerUDIVREM64): an estimate
@@ -769,11 +757,6 @@ static cl::opt<unsigned> AGXPow2DivisorVersionsMaxRoots(
     "agx-pow2-divisor-versions-max-roots", cl::init(4), cl::Hidden,
     cl::desc("The most launch values agx-pow2-divisor-versions tests"));
 
-static cl::opt<bool> AGXPow2CheapDivisions(
-    "agx-pow2-cheap-divisions", cl::init(true), cl::Hidden,
-    cl::desc("In agx-pow2-divisor-versions' copy, also make shifts of the "
-             "32-bit divisions the launch's multipliers do"));
-
 /// A launch value a divisor can be made of: an integer kernel argument, or a
 /// simple load of one from a byref or dereferenceable constant-space
 /// argument (the same for every thread of the launch).
@@ -865,8 +848,7 @@ bool AGXCGP::pow2DivisorVersions(Function &F, BasicBlock *&Pow2Test) {
         !isSignedDivRem(*BO) && launchDivisorSource(BO->getOperand(1))) {
       // (rewritten too in a copy that other divisions make: the 32-bit
       // fast path of a 64-bit division by the same launch value)
-      if (AGXPow2CheapDivisions)
-        CheapDivs.push_back(BO);
+      CheapDivs.push_back(BO);
       continue;
     }
     SmallSetVector<Value *, 4> R;
@@ -1186,7 +1168,7 @@ bool AGXCGP::expandDivisions(Function &F, BasicBlock *Pow2Test) {
     if (BO->getType()->isIntegerTy(64))
       Sites.insert({BO->getParent(), BO->getOperand(0), BO->getOperand(1),
                     isSignedDivRem(*BO)});
-  bool Newton = AGXNewtonDiv64 && Sites.size() <= AGXNewtonDiv64Max;
+  bool Newton = Sites.size() <= AGXNewtonDiv64Max;
   // The long case of a 64-bit division under a test that its operands fit
   // in 32 bits (a front end's (a | b) < 2^32, or the bypass's (a | b) &
   // ~0xffffffff == 0) is the rare one: the outermost such test on the
@@ -1264,11 +1246,6 @@ bool AGXCGP::expandDivisions(Function &F, BasicBlock *Pow2Test) {
   return Bypassed || !Worklist.empty();
 }
 
-static cl::opt<bool> AGXStrideRemainders(
-    "agx-stride-remainders", cl::init(true), cl::Hidden,
-    cl::desc("Remainders by 2^k of an induction stepped by a multiple of 2^k "
-             "as the loop-invariant remainder of its start"));
-
 /// A loop over a tile by the threadgroup (for (l = tid; l < n; l += 256):
 /// column l % 16) takes the remainder by 2^k of an induction X = {S, +, t}
 /// whose step 2^k divides. That remainder (X & (2^k - 1), X - (X & -2^k),
@@ -1278,8 +1255,6 @@ static cl::opt<bool> AGXStrideRemainders(
 /// sgemm_reg4x4 six registers and tput: L15-E249.)
 bool AGXCGP::strideDivisions(Function &F) {
   using namespace PatternMatch;
-  if (!AGXStrideRemainders)
-    return false;
   DominatorTree DT(F);
   LoopInfo LI(DT);
   if (LI.empty())

@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-never-nan-tests=0 -stop-after=agx-codegenprepare < %s | FileCheck %s --check-prefix=OFF
 
 ; The PTX front end's max.f32: maximumnum, then the default NaN where it is
 ; one. A running maximum from a number is never a NaN (maximumnum gives one
@@ -13,8 +12,6 @@ declare float @llvm.maximumnum.f32(float, float)
 ; CHECK-LABEL: @running(
 ; CHECK-NOT:   fcmp uno
 ; CHECK:       ret void
-; OFF-LABEL:   @running(
-; OFF:         fcmp uno
 define void @running(ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %n) {
 entry:
   br label %loop

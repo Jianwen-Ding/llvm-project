@@ -1,13 +1,11 @@
 ; REQUIRES: asserts
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-rare-fallbacks-merge=0 -debug-only=agx-mem-cluster -o /dev/null < %s 2>&1 | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-rare-fallbacks-merge=0 -debug-only=agx-mem-cluster -agx-sched-heavy-stores-apart=128 -o /dev/null < %s 2>&1 | FileCheck %s --check-prefix=LIGHT --allow-empty
 ;
 ; A region of more than 64 instructions for every 32-bit word it stores
 ; clusters no device stores (L15-E648): held together, each store waits for
 ; every value of the run, all live at once (logpow_rows with E648's shorter
 ; pow: 34 -> 54 GPRs). Here exp, log, sin and cos of four vectors.
 ; CHECK: agx-mem-cluster: heavy stores apart in %bb.{{[0-9]+}}
-; LIGHT-NOT: heavy stores apart
 define agx_kernel void @hs(ptr addrspace(1) %p, ptr addrspace(1) %q) {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.grid.x()

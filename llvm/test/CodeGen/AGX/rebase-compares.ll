@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-masked-tail-exits=0 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-rebase-compares=0 -agx-masked-tail-exits=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; MLIR's causal_rowmax (convert-gpu-to-air, opt -O2): an attention row's
 ; mask j <= row over j = lane + c, c = 0, 32, ..., beside the load's index
@@ -18,13 +17,6 @@
 ; CHECK-NEXT:  iadd
 ; CHECK-NEXT:  fcmpsel gtn
 ; CHECK-NEXT:  while_icmp
-; OFF-LABEL:   causal_rowmax:
-; OFF:         if_fcmp
-; OFF-NEXT:    .LBB0_1:
-; OFF:         device_load
-; OFF-NEXT:    iadd
-; OFF-NEXT:    iadd
-; OFF-NEXT:    iadd
 
 target datalayout = "e-m:e-p:64:64-p1:64:64-p3:32:32-p4:64:64-p5:32:32-i1:8-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-v16:16-v32:32-v64:64-v96:32-v128:128-n16:32:64-S32-A5-G1"
 target triple = "agx"

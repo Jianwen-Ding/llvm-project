@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-masked-tail-unmasked-body=0 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-narrow-bounded-after-counters=0 -agx-masked-tail-unmasked-body=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A causal mask j <= row in a loop over j = lane + c (MLIR's 64-bit index):
 ; once AGXNarrowInductions has narrowed the counter c, lane + zext(c) is a
@@ -15,8 +14,6 @@ declare float @llvm.maxnum.f32(float, float)
 ; CHECK-NOT: icmpsel ueq
 ; CHECK: icmpsel ugt, {{r[0-9]+}}, {{r[0-9]+}}, {{r[0-9]+}}, {{r[0-9]+}}, {{r[0-9]+}}
 ; CHECK: jmp_exec_any
-; OFF-LABEL: mask:
-; OFF: icmpsel ueq
 define agx_kernel void @mask(ptr addrspace(1) %s, ptr addrspace(1) %o) #0 {
 entry:
   %lane = call i32 @llvm.agx.thread.index.in.simdgroup()

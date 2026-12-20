@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -o /dev/null -print-after=agx-soft-f64 < %s 2>&1 | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -o /dev/null -print-after=agx-soft-f64 -agx-soft-f64-mul-direct=0 -agx-soft-f64-add-frame3=0 -agx-soft-f64-div-direct=0 < %s 2>&1 | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
 
 ; The double short paths' rounding: the exponent kept as its field in the
@@ -15,9 +14,6 @@
 ; CHECK: and i32 {{%.*}}, 2146435072
 ; CHECK: icmp ult i32 {{%.*}}, 2144337920
 ; CHECK: br i1
-; OFF-LABEL: @mul(
-; OFF-NOT: @llvm.fshr.i32
-; OFF: br i1
 define agx_kernel void @mul(ptr addrspace(1) %p, double %x, double %y) {
   %r = fmul double %x, %y
   store double %r, ptr addrspace(1) %p
@@ -29,9 +25,6 @@ define agx_kernel void @mul(ptr addrspace(1) %p, double %x, double %y) {
 ; CHECK-NEXT: or i64 [[A]], 36028797018963968
 ; CHECK: icmp ult i32 {{%.*}}, 2144337920
 ; CHECK: br i1
-; OFF-LABEL: @add(
-; OFF-NOT: 36028797018963968
-; OFF: br i1
 define agx_kernel void @add(ptr addrspace(1) %p, double %x, double %y) {
   %r = fadd double %x, %y
   store double %r, ptr addrspace(1) %p
@@ -43,9 +36,6 @@ define agx_kernel void @add(ptr addrspace(1) %p, double %x, double %y) {
 ; CHECK: lshr i32 {{%.*}}, 2
 ; CHECK: icmp ult i32 {{%.*}}, 2144337920
 ; CHECK: br i1
-; OFF-LABEL: @quot(
-; OFF-NOT: icmp ult i32 {{%.*}}, 2144337920
-; OFF: br i1
 define agx_kernel void @quot(ptr addrspace(1) %p, double %x, double %y) {
   %r = fdiv double %x, %y
   store double %r, ptr addrspace(1) %p

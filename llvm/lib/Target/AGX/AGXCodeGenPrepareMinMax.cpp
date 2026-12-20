@@ -102,13 +102,6 @@ bool AGXCGP::convertedMinMaxNum(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXSatConvertSelects(
-    "agx-sat-convert-selects", cl::init(true), cl::Hidden,
-    cl::desc("A conversion to an integer with its out-of-range and NaN "
-             "results selected (a saturating conversion expanded for a "
-             "target without one, as the AIR writer does) as the saturating "
-             "conversion"));
-
 /// The AIR writer expands fpto[su]i.sat for Metal (AIRLegalizeUnsupportedIR)
 /// as select(x uno x, 0, select(x > hi, MAX, select(x <u lo, MIN,
 /// fpto[su]i x))), lo and hi the type's limits rounded toward zero; -O3
@@ -116,8 +109,6 @@ static cl::opt<bool> AGXSatConvertSelects(
 /// saturating conversion (NaN 0, above hi MAX, below lo MIN), which AGX's
 /// conversions are in hardware: one convert instead of three compare-selects.
 bool AGXCGP::satConvertSelects(Function &F) {
-  if (!AGXSatConvertSelects)
-    return false;
   using namespace PatternMatch;
   SmallVector<SelectInst *, 8> Work;
   for (Instruction &I : instructions(F))
@@ -189,12 +180,6 @@ bool AGXCGP::satConvertSelects(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXSatConvertClampSelects(
-    "agx-sat-convert-clamp-selects", cl::init(true), cl::Hidden,
-    cl::desc("a float clamped to an 8- or 16-bit integer's range by "
-             "compare-selects and converted to i32 as the saturating "
-             "conversion to the narrow type, extended"));
-
 /// A narrowing conversion written out with selects (ZLUDA's cvt helpers,
 /// cvt.rzi.s16.f32 say):
 ///   y = select(x ole LO, LO, x); z = select(x ult HI, y, HI);
@@ -210,8 +195,6 @@ static cl::opt<bool> AGXSatConvertClampSelects(
 /// The narrow saturating conversion is one convert on AGX, and its sext /
 /// and / shift chain folds with the byte packing around it.
 bool AGXCGP::satConvertClampSelects(Function &F) {
-  if (!AGXSatConvertClampSelects)
-    return false;
   using namespace PatternMatch;
   SmallVector<CastInst *, 8> Work;
   for (Instruction &I : instructions(F))
@@ -432,11 +415,6 @@ bool AGXCGP::satConvertClamps(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXReluZeroSelects(
-    "agx-relu-zero-selects", cl::init(true), cl::Hidden,
-    cl::desc("maximum(x, +0)'s portable zero select dropped where maxnum(x, "
-             "+0) is x > 0 ? x : +0"));
-
 /// AIR has no maximum: the portable lowering of MLIR's arith.maximumf(x, 0)
 /// (relu) is maxnum(x, +0), then select(x == 0, +0, ...) for -0 (maxnum may
 /// give either zero) and the NaN select. maxnum(x, +0) as x > 0 ? x : +0
@@ -444,8 +422,6 @@ static cl::opt<bool> AGXReluZeroSelects(
 /// a minnum of it with a constant above zero (relu6's min(..., 6)): the
 /// zero select's arms then agree and it goes (L15-E399).
 bool AGXCGP::reluZeroSelects(Function &F) {
-  if (!AGXReluZeroSelects)
-    return false;
   using namespace PatternMatch;
   SmallVector<SelectInst *, 8> Selects;
   for (Instruction &I : instructions(F))
@@ -488,11 +464,6 @@ bool AGXCGP::reluZeroSelects(Function &F) {
   }
   return Changed;
 }
-
-static cl::opt<bool> AGXNeverNaNTests(
-    "agx-never-nan-tests", cl::init(true), cl::Hidden,
-    cl::desc("Fold NaN tests of values no execution makes a NaN (a running "
-             "maximumnum from a number, through its loop's phi)"));
 
 namespace {
 /// V is never a NaN, given that the phis in Assumed are not: a number
@@ -583,8 +554,6 @@ struct NeverNaN {
 /// running maximum from a number (softmax_online, attn_decode) it never is
 /// (L15-E388).
 bool AGXCGP::foldNeverNaNTests(Function &F) {
-  if (!AGXNeverNaNTests)
-    return false;
   SimplifyQuery Q(F.getDataLayout());
   SmallVector<FCmpInst *, 8> Tests;
   for (Instruction &I : instructions(F))
@@ -620,17 +589,6 @@ static cl::opt<bool> AGXZeroSignFreeMinMax(
              "depends on the sign of a zero (lowered without its zero fix)"));
 
 namespace {
-static cl::opt<bool> AGXZeroSignFreeOrderedMax(
-    "agx-zero-sign-free-ordered-max", cl::init(true), cl::Hidden,
-    cl::desc("A value whose bits only make MLIR's maximumf subgroup "
-             "reduction key keeps no zero sign if the decoded maximum does "
-             "not"));
-
-static cl::opt<bool> AGXZeroSignFreeSums(
-    "agx-zero-sign-free-sums", cl::init(true), cl::Hidden,
-    cl::desc("A sum whose other operand is never the zero that would tell "
-             "the signs apart keeps no zero sign of the operand"));
-
 /// Every use of a value (through the values it reaches) gives the same
 /// result for +0 and -0 in its place, or a result differing at most in the
 /// sign of a zero: a compare; an exponential (e^+-0 = 1); fabs; the
@@ -695,8 +653,6 @@ struct ZeroSignFree {
   /// whose decoded value M (orderedSIMDMaxOf) is free of zero signs: m's
   /// zero sign only orders -0 below +0 there (L15-E477).
   bool orderedMaxKey(BitCastInst *BC) {
-    if (!AGXZeroSignFreeOrderedMax)
-      return false;
     Value *Src = BC->getOperand(0);
     // every user of the bits within the key's compare / select / xor, up
     // to the reduction
@@ -780,9 +736,8 @@ struct ZeroSignFree {
     // a + b, a's zero either sign: (+-0) + b is b's value then unless b is
     // -0, and b - (+-0) likewise; (+-0) - b unless b is +0. A log-sum-exp's
     // m + log(s), s >= 1 (L15-E475).
-    if (AGXZeroSignFreeSums &&
-        (I->getOpcode() == Instruction::FAdd ||
-         I->getOpcode() == Instruction::FSub)) {
+    if (I->getOpcode() == Instruction::FAdd ||
+        I->getOpcode() == Instruction::FSub) {
       Value *Other = I->getOperand(1 - U.getOperandNo());
       FPClassTest Never = I->getOpcode() == Instruction::FSub &&
                                   U.getOperandNo() == 0
@@ -867,19 +822,18 @@ bool AGX::zeroSignFreeValue(Instruction &I) {
 
 static cl::opt<bool> AGXDeferredMinMax(
     "agx-deferred-minmax-reductions", cl::init(true), cl::Hidden,
-    cl::desc("A loop's running llvm.maximum / minimum as an ordered compare-"
-             "select, a NaN carried beside it and a flag for zeros of the "
-             "result's sign, combined after the loop"));
+    cl::desc("A loop's running llvm.maximum / minimum without the order of "
+             "zeros and a flag for zeros of the result's sign, combined "
+             "after the loop"));
 
 /// A loop's running m = maximum(m, v) (minimum likewise, of float or float
 /// vectors) used only by itself in the loop: maximum's NaN result and its
 /// -0 below +0 are deferred to the loop's exits (L15-E444). In the loop
-///   m' = v > m ? v : m      (a NaN v leaves m),
-///   n' = v uno v ? v : n    (the last NaN seen, the initial value at first),
+///   m' = maximum nsz(m, v)  (one fcmpsel, which keeps a NaN; L15-E453),
 ///   z' = smax(z, bits(v))   (smin for minimum),
-/// three instructions for maximum's five (compare-select, the and of the
+/// two compare-selects for maximum's five (compare-select, the and of the
 /// bits, its flush, the equal select and the NaN select); after the loop
-///   r = n uno n ? n : (m == 0 && z >= 0 (z < 0) ? +0 (-0) : m),
+///   r = m == 0 && z >= 0 (z < 0) ? +0 (-0) : m,
 /// which is maximum's value: a NaN if one was seen, else the largest, of
 /// the zeros +0 if one was seen (a zero m means every value is at most a
 /// zero or a denormal, which the compares flush: a clear sign among their
@@ -893,7 +847,7 @@ static cl::opt<bool> AGXDeferredMinMaxNum(
 
 static cl::opt<bool> AGXDeferredNaNSideUses(
     "agx-deferred-minmax-side-uses", cl::init(true), cl::Hidden,
-    cl::desc("agx-deferred-minmax-nan-in-m's running maximum / minimum "
+    cl::desc("agx-deferred-minmax-reductions' running maximum / minimum "
              "also with zero-sign-free uses in the loop"));
 
 static cl::opt<bool> AGXDeferredHalf(
@@ -904,12 +858,6 @@ static cl::opt<bool> AGXDeferredLaneResults(
     "agx-deferred-minmax-lane-results", cl::init(true), cl::Hidden,
     cl::desc("agx-deferred-minmax-reductions' results of a vector's elements "
              "per element, and maximum / minimum of two results as one"));
-
-static cl::opt<bool> AGXDeferredNaNInM(
-    "agx-deferred-minmax-nan-in-m", cl::init(true), cl::Hidden,
-    cl::desc("agx-deferred-minmax-reductions' running value as maximum / "
-             "minimum without the order of zeros (one fcmpsel that keeps a "
-             "NaN), no NaN carried beside it"));
 
 bool AGXCGP::deferredMinMaxReductions(Function &F) {
   if (!AGXDeferredMinMax)
@@ -933,8 +881,7 @@ bool AGXCGP::deferredMinMaxReductions(Function &F) {
       if (!U || !L->contains(U) || !DT.dominates(U->getParent(), Latch))
         continue;
       Intrinsic::ID ID = U->getIntrinsicID();
-      // maximumnum / minimumnum from a number (never a NaN, so no NaN is
-      // carried), whose running values may also have uses in the loop that
+      // maximumnum / minimumnum from a number (never a NaN), whose running values may also have uses in the loop that
       // no zero's sign reaches (ZeroSignFree: an online softmax's rescale
       // e^(m - m')), which take the deferred value (L15-E446)
       bool Num = ID == Intrinsic::maximumnum || ID == Intrinsic::minimumnum;
@@ -947,7 +894,6 @@ bool AGXCGP::deferredMinMaxReductions(Function &F) {
           continue;
       }
       bool Max = ID == Intrinsic::maximum || ID == Intrinsic::maximumnum;
-      bool NaNInM = !Num && AGXDeferredNaNInM;
       // (the uses in the loop besides the chain, for Num: zero-sign free)
       std::optional<ThreadgroupAccesses> TGA;
       ZeroSignFree ZSF(TGA);
@@ -975,8 +921,8 @@ bool AGXCGP::deferredMinMaxReductions(Function &F) {
           // (also maximum's, whose deferred value carries its NaN: the
           // same value but for a zero's sign, or a denormal for the zero
           // a compare of it flushes to, L15-E463)
-          if ((Num || (NaNInM && AGXDeferredNaNSideUses)) && L->contains(UI) &&
-              UI != P && ZSF.use(Us)) {
+          if ((Num || AGXDeferredNaNSideUses) && L->contains(UI) && UI != P &&
+              ZSF.use(Us)) {
             Side.push_back({&Us, unsigned(Chain.size())});
             continue;
           }
@@ -1010,7 +956,7 @@ bool AGXCGP::deferredMinMaxReductions(Function &F) {
         auto *I = cast<Instruction>(Us.getUser());
         if (I == P || !L->contains(I))
           continue;
-        if ((Num || (NaNInM && AGXDeferredNaNSideUses)) && ZSF.use(Us))
+        if ((Num || AGXDeferredNaNSideUses) && ZSF.use(Us))
           Side.push_back({&Us, unsigned(Chain.size())});
         else
           OK = false;
@@ -1053,9 +999,8 @@ bool AGXCGP::deferredMinMaxReductions(Function &F) {
         return B.CreateBitCast(X, ITy);
       };
       PHINode *M = PHINode::Create(Ty, 2, P->getName() + ".m", P->getIterator());
-      PHINode *N = PHINode::Create(Ty, 2, P->getName() + ".nan", P->getIterator());
       PHINode *Z = PHINode::Create(ITy, 2, P->getName() + ".z", P->getIterator());
-      Value *M2 = M, *N2 = N, *Z2 = Z;
+      Value *M2 = M, *Z2 = Z;
       // the deferred value before each link and after the last
       SmallVector<Value *, 4> MK{M};
       for (unsigned K = 0; K < Chain.size(); ++K) {
@@ -1073,21 +1018,14 @@ bool AGXCGP::deferredMinMaxReductions(Function &F) {
           MK.push_back(M2);
           continue;
         }
-        if (NaNInM) {
-          // m' = maximum(m, v) without the order of zeros: one fcmpsel
-          // whose "n" condition makes a number lose to a NaN (the last NaN
-          // seen, as maximum's chain gives), a v equal to m taken
-          // (L15-E453)
-          auto *MM = cast<Instruction>(B.CreateBinaryIntrinsic(
-              ID, M2, V, nullptr, P->getName() + ".m.next"));
-          MM->setHasNoSignedZeros(true);
-          M2 = MM;
-        } else {
-          Value *Cmp = Max ? B.CreateFCmpOGT(V, M2) : B.CreateFCmpOLT(V, M2);
-          M2 = B.CreateSelect(Cmp, V, M2, P->getName() + ".m.next");
-          N2 = B.CreateSelect(B.CreateFCmpUNO(V, V), V, N2,
-                              P->getName() + ".nan.next");
-        }
+        // m' = maximum(m, v) without the order of zeros: one fcmpsel
+        // whose "n" condition makes a number lose to a NaN (the last NaN
+        // seen, as maximum's chain gives), a v equal to m taken
+        // (L15-E453)
+        auto *MM = cast<Instruction>(B.CreateBinaryIntrinsic(
+            ID, M2, V, nullptr, P->getName() + ".m.next"));
+        MM->setHasNoSignedZeros(true);
+        M2 = MM;
         Value *VB = Bits(B, V);
         Z2 = B.CreateSelect(Max ? B.CreateICmpSGT(VB, Z2) : B.CreateICmpSLT(VB, Z2),
                             VB, Z2, P->getName() + ".z.next");
@@ -1095,13 +1033,10 @@ bool AGXCGP::deferredMinMaxReductions(Function &F) {
       }
       M->addIncoming(Init, Pre);
       M->addIncoming(M2, Latch);
-      N->addIncoming(Init, Pre);
-      N->addIncoming(N2, Latch);
       Z->addIncoming(Bits(PB, Init), Pre);
       Z->addIncoming(Z2, Latch);
       // the result at a point after U
-      auto ResultW = [&](IRBuilder<> &RB, Value *MV, Value *NV,
-                         Value *ZV) -> Value * {
+      auto ResultW = [&](IRBuilder<> &RB, Value *MV, Value *ZV) -> Value * {
         // (of the vector or, for an extraction, of its element)
         Type *RTy = MV->getType(), *RITy = ZV->getType();
         Value *Zero = ConstantFP::get(RTy, Max ? 0.0 : -0.0);
@@ -1109,20 +1044,15 @@ bool AGXCGP::deferredMinMaxReductions(Function &F) {
         Value *Seen = Max ? RB.CreateICmpSGE(ZV, Constant::getNullValue(RITy))
                           : RB.CreateICmpSLT(ZV, Constant::getNullValue(RITy));
         Value *R = RB.CreateSelect(RB.CreateAnd(IsZero, Seen), Zero, MV);
-        if (Num || NaNInM) {
-          // (a result combineDeferredMinMax may merge: its z belongs to m)
-          if (NaNInM)
-            if (auto *RI = dyn_cast<Instruction>(R))
-              RI->setMetadata("agx.deferred.minmax",
-                              MDNode::get(RI->getContext(), {}));
-          return R;
-        }
-        return RB.CreateSelect(RB.CreateFCmpUNO(NV, NV), NV, R,
-                               U->getName() + ".r");
+        // (a result combineDeferredMinMax may merge: its z belongs to m)
+        if (!Num)
+          if (auto *RI = dyn_cast<Instruction>(R))
+            RI->setMetadata("agx.deferred.minmax",
+                            MDNode::get(RI->getContext(), {}));
+        return R;
       };
-      auto Result = [&](IRBuilder<> &RB, Value *MV, Value *NV,
-                        Value *ZV) -> Value * {
-        Value *R = ResultW(RB, MV, NV, ZV);
+      auto Result = [&](IRBuilder<> &RB, Value *MV, Value *ZV) -> Value * {
+        Value *R = ResultW(RB, MV, ZV);
         return Narrow ? RB.CreateFPExt(R, FTy) : R;
       };
       // the zero-sign-free uses in the loop: the deferred value (the same
@@ -1151,7 +1081,7 @@ bool AGXCGP::deferredMinMaxReductions(Function &F) {
             BasicBlock *E = SplitBlockPredecessors(LP->getParent(), {In},
                                                    ".deferred", &DT, &LI);
             IRBuilder<> RB(E->getTerminator());
-            Value *R = Result(RB, M2, N2, Z2);
+            Value *R = Result(RB, M2, Z2);
             for (unsigned K = 0; K < LP->getNumIncomingValues(); ++K)
               if (LP->getIncomingBlock(K) == E)
                 LP->setIncomingValue(K, R);
@@ -1165,14 +1095,12 @@ bool AGXCGP::deferredMinMaxReductions(Function &F) {
             EE && AGXDeferredLaneResults && EE->getVectorOperand() == U) {
           Value *Idx = EE->getIndexOperand();
           Value *R = Result(RB, RB.CreateExtractElement(M2, Idx),
-                            NaNInM || Num ? nullptr
-                                          : RB.CreateExtractElement(N2, Idx),
                             RB.CreateExtractElement(Z2, Idx));
           EE->replaceAllUsesWith(R);
           EE->eraseFromParent();
           continue;
         }
-        Value *R = Result(RB, M2, N2, Z2);
+        Value *R = Result(RB, M2, Z2);
         I->replaceUsesOfWith(U, R);
       }
       for (IntrinsicInst *C : reverse(Chain)) {
@@ -1183,10 +1111,6 @@ bool AGXCGP::deferredMinMaxReductions(Function &F) {
       P->eraseFromParent();
       for (Instruction *E : OldExts)
         RecursivelyDeleteTriviallyDeadInstructions(E);
-      if (Num || NaNInM) {
-        N->replaceAllUsesWith(PoisonValue::get(Ty));
-        N->eraseFromParent();
-      }
       Changed = true;
     }
   }
@@ -1194,7 +1118,7 @@ bool AGXCGP::deferredMinMaxReductions(Function &F) {
 }
 
 /// maximum(r1, r2) of two deferred maxima's results r = m == 0 && z >= 0 ?
-/// +0 : m (agx-deferred-minmax-nan-in-m's, minimum mirrored) is the result of
+/// +0 : m (deferredMinMaxReductions', minimum mirrored) is the result of
 /// maximum nsz(m1, m2) (a NaN if either is one, m2's if both: maximum's NaN
 /// of r1 and r2) and smax(z1, z2): the larger m's result, and for two zero
 /// m's +0 where either has a clear sign among its values' bits (maximum's
@@ -1262,17 +1186,11 @@ bool AGXCGP::combineDeferredMinMax(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXOtherBaseExps(
-    "agx-other-base-exps", cl::init(true), cl::Hidden,
-    cl::desc("exp2 and exp10 in the online softmax and below-maximum "
-             "rewrites of exp"));
-
 /// exp, or (L15-E484) exp2 / exp10: b^x is 1 at x = +-0 and a NaN at a NaN
 /// as e^x is, and only its overflow clamp needs x above 0.
 bool AGXCGP::isExpOfAnyBase(Intrinsic::ID ID) {
-  return ID == Intrinsic::exp ||
-         (AGXOtherBaseExps &&
-          (ID == Intrinsic::exp2 || ID == Intrinsic::exp10));
+  return ID == Intrinsic::exp || ID == Intrinsic::exp2 ||
+         ID == Intrinsic::exp10;
 }
 
 static cl::opt<bool> AGXOnlineSoftmaxExp(
@@ -1282,27 +1200,13 @@ static cl::opt<bool> AGXOnlineSoftmaxExp(
 
 static cl::opt<bool> AGXOnlineSoftmaxSharedNum(
     "agx-online-softmax-shared-one-num", cl::init(true), cl::Hidden,
-    cl::desc("agx-online-softmax-shared-one also for maxnum / maximumnum of a "
-             "running value from a number"));
-
-static cl::opt<bool> AGXOnlineSoftmaxAbsArg(
-    "agx-online-softmax-abs-arg", cl::init(true), cl::Hidden,
-    cl::desc("agx-online-softmax-shared-one's exponent as -|b - a|, its clamp "
-             "a compare of |b - a|"));
+    cl::desc("agx-online-softmax-exp's shared trivial side also for maxnum / "
+             "maximumnum of a running value from a number"));
 
 static cl::opt<unsigned> AGXOnlineSoftmaxAbsArgMaxChain(
     "agx-online-softmax-abs-arg-max-chain", cl::init(8), cl::Hidden,
-    cl::desc("agx-online-softmax-abs-arg where a block's running maximum "
-             "chain has at most this many pairs"));
-
-static cl::opt<bool> AGXOnlineSoftmaxDiffCompare(
-    "agx-online-softmax-diff-compare", cl::init(true), cl::Hidden,
-    cl::desc("agx-online-softmax-abs-arg's selects on b - a > 0, not b > a"));
-
-static cl::opt<bool> AGXOnlineSoftmaxShared(
-    "agx-online-softmax-shared-one", cl::init(true), cl::Hidden,
-    cl::desc("agx-online-softmax-exp's trivial side as u 0 + 1, one for "
-             "both, for maximum and exp"));
+    cl::desc("agx-online-softmax-exp's exponent as -|b - a| where a block's "
+             "running maximum chain has at most this many pairs"));
 
 /// e^(a - u) and e^(b - u), u = maximum(a, b) (or maximumnum or maxnum, which
 /// return an operand too and drop one NaN; nsz or not; L15-E466 for maxnum):
@@ -1436,13 +1340,11 @@ bool AGXCGP::onlineSoftmaxExps(Function &F) {
           UI->getIntrinsicID() == Intrinsic::maximumnum) &&
          NeverNaN(A, 0));
     Value *Triv =
-        AGXOnlineSoftmaxShared && Shared &&
-                (E1->getIntrinsicID() == Intrinsic::exp ||
-                 (E1->getIntrinsicID() == Intrinsic::exp2 &&
-                  AGX::uniformConstantsEnabled()))
+        Shared && (E1->getIntrinsicID() == Intrinsic::exp ||
+                   (E1->getIntrinsicID() == Intrinsic::exp2 &&
+                    AGX::uniformConstantsEnabled()))
             ? Bld.CreateIntrinsic(Intrinsic::fma, {E->getType()},
-                                  {UI, ConstantFP::get(E->getType(), 0.0),
-                                   One})
+                                  {UI, ConstantFP::get(E->getType(), 0.0), One})
             : nullptr;
     // The argument as -|b - a| (L15-E529): b > a gives a - b, else b - u
     // is b - a, or b - b where u = b (a tie, or a NaN a with maximum: a NaN
@@ -1453,8 +1355,7 @@ bool AGXCGP::onlineSoftmaxExps(Function &F) {
     // selects b - a itself, one instruction less than the select and
     // subtraction (E513 tried -|b - a| clamped as a value, which took one
     // more register for nothing).
-    if (AGXOnlineSoftmaxAbsArg && Shared &&
-        E1->getIntrinsicID() == Intrinsic::exp &&
+    if (Shared && E1->getIntrinsicID() == Intrinsic::exp &&
         // (with the constants in uniforms, the exponentials running ahead
         // hold no coefficient registers: no limit, L15-E541)
         (AGX::uniformConstantsEnabled() ||
@@ -1471,8 +1372,7 @@ bool AGXCGP::onlineSoftmaxExps(Function &F) {
       // denormal): e is then e^-0 = 1, and the trivial side is 1 (b finite),
       // so both select 1 and 1; b <= a never gives b - a > 0, and NaNs and
       // infinite ties fail both.
-      if (AGXOnlineSoftmaxDiffCompare)
-        C = Bld.CreateFCmpOGT(D, ConstantFP::get(D->getType(), 0.0));
+      C = Bld.CreateFCmpOGT(D, ConstantFP::get(D->getType(), 0.0));
     }
     Value *EA = Bld.CreateSelect(C, E, Triv ? Triv : Bld.CreateFAdd(One, FA));
     Value *EB = Bld.CreateSelect(C, Triv ? Triv : Bld.CreateFAdd(One, FB), E);

@@ -1,6 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-merge-up-counters=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-merge-up-counters-variable-step=0 < %s | FileCheck %s --check-prefix=VOFF
 
 ; An MLIR strided loop from the lane in steps of 32 after narrowing: a
 ; counter from zero against the trip n (min(n - lane, 1024)), beside the
@@ -26,11 +24,6 @@ declare i64 @llvm.umin.i64(i64, i64)
 ; CHECK: iadd
 ; CHECK-NOT: iadd
 ; CHECK: while_icmp r0l, nueq, r{{[0-9]+}}, r{{[0-9]+}}, 1
-; OFF-LABEL: rowmax:
-; OFF: Loop Header
-; OFF: iadd r{{[0-9]+}}, r{{[0-9]+}}, 32
-; OFF: iadd r{{[0-9]+}}, r{{[0-9]+}}, 32
-; OFF: while_icmp r0l, ult
 define agx_kernel void @rowmax(ptr addrspace(1) %x, ptr addrspace(1) %out, i64 %n) {
 entry:
   %lane = tail call i32 @llvm.agx.thread.index.in.simdgroup()
@@ -218,11 +211,6 @@ attributes #0 = { "agx-upper-bounds:air.threadgroup_position_in_grid"="256,0,0" 
 ; CHECK: iadd r{{[0-9]+}}, r{{[0-9]+}}, r{{[0-9]+}}
 ; CHECK-NOT: iadd
 ; CHECK: while_icmp r0l, ult
-; VOFF-LABEL: grid_stride:
-; VOFF: .LBB4_2:
-; VOFF: iadd
-; VOFF: iadd
-; VOFF: while_icmp r0l, ult
 define agx_kernel void @grid_stride(ptr addrspace(1) nofree readonly captures(none) %0, ptr addrspace(1) nofree captures(none) %1, ptr addrspace(4) noalias noundef nonnull readonly byref(float) align 4 captures(none) dereferenceable(4) %2, ptr addrspace(4) noalias noundef nonnull readonly byref(i64) align 8 captures(none) dereferenceable(8) %3) #9 {
 entry:
   %.val = load float, ptr addrspace(4) %2, align 4

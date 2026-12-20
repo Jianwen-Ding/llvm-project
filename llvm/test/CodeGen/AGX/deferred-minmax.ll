@@ -1,11 +1,10 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare -agx-deferred-minmax-nan-in-m=0 < %s | FileCheck %s --check-prefix=CARRY
 
 ; A loop's running llvm.maximum used only by itself: in the loop maximum
 ; without the order of zeros (nsz: one fcmpsel, which keeps a NaN: L15-E453)
 ; and the signed maximum of the values' bits, maximum's +0 decided after it
 ; (L15-E444; before E453 an ordered compare-select and the last NaN seen beside
-; it, CARRY). @twice's running value has another use in the loop: it stays.
+; it). @twice's running value has another use in the loop: it stays.
 
 declare float @llvm.maximum.f32(float, float)
 
@@ -18,16 +17,6 @@ declare float @llvm.maximum.f32(float, float)
 ; CHECK:       icmp sge i32
 ; CHECK-NOT:   fcmp uno float
 ; CHECK:       ret void
-; CARRY-LABEL: @rowmax(
-; CARRY:       loop:
-; CARRY-NOT:   @llvm.maximum
-; CARRY:       fcmp ogt float
-; CARRY:       fcmp uno float
-; CARRY:       icmp sgt i32
-; CARRY:       done:
-; CARRY:       icmp sge i32
-; CARRY:       fcmp uno float
-; CARRY:       ret void
 define agx_kernel void @rowmax(ptr addrspace(1) %x, ptr addrspace(1) %o, i32 %n) {
 entry:
   br label %loop
