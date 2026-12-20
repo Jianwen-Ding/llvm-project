@@ -35,6 +35,7 @@
 
 #include "AGX.h"
 #include "AGXSoftF64.h"
+#include "AGXSoftFloat.h"
 #include "AGXSubtarget.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/Analysis/ConstantFolding.h"
@@ -42,6 +43,7 @@
 #include "llvm/Analysis/SimplifyQuery.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
@@ -54,15 +56,15 @@
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Target/TargetMachine.h"
-#include "llvm/IR/Dominators.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
-#include "llvm/Transforms/Utils/ValueMapper.h"
 #include "llvm/Transforms/Utils/PromoteMemToReg.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include <cmath>
 
 using namespace llvm;
+using namespace llvm::AGX::softfp;
 
 #define DEBUG_TYPE "agx-strict-fp"
 
@@ -78,35 +80,6 @@ public:
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     AU.addRequired<TargetPassConfig>();
   }
-};
-
-/// A binary floating point format.
-struct Format {
-  unsigned Precision; // significand bits, including the implicit one
-  int Bias;
-  unsigned Width;
-  int minLSB() const { return 2 - Bias - int(Precision); }
-  uint32_t fracMask() const { return (1u << (Precision - 1)) - 1; }
-  uint32_t expMask() const { return uint32_t(2 * Bias + 1); }
-  uint32_t infBits() const { return expMask() << (Precision - 1); }
-  uint32_t signBit() const { return 1u << (Width - 1); }
-};
-constexpr Format Binary32 = {24, 127, 32};
-constexpr Format Binary16 = {11, 15, 16};
-
-/// Rounding directions, numbered like FLT_ROUNDS and llvm.get.rounding.
-enum RoundingCode : uint32_t {
-  RoundTowardZero = 0,
-  RoundNearestEven = 1,
-  RoundUp = 2,
-  RoundDown = 3,
-};
-
-/// sign * M * 2^E: Sign is i1, M is i64 and E is i32.
-struct Term {
-  Value *Sign;
-  Value *M;
-  Value *E;
 };
 
 static cl::opt<bool> CompareGeKeys(

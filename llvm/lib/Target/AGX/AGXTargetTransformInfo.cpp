@@ -451,8 +451,10 @@ static bool isNaNMinMax(Intrinsic::ID ID) {
   return ID == Intrinsic::maximum || ID == Intrinsic::minimum;
 }
 
-/// maxnum / minnum / maximum / minimum (not the minimumnum / maximumnum that
-/// AGX::isFloatMinMax also takes).
+/// maxnum / minnum / maximum / minimum: the min/max the unrolling heuristics
+/// count as light. Not the minimumnum / maximumnum that AGX::isFloatMinMax
+/// also takes, which lowerFMinMaxNum makes a maxnum / minnum and its fix for
+/// zeros of two signs (the heuristics were measured without them).
 static bool isClassicMinMax(Intrinsic::ID ID) {
   return ID == Intrinsic::maxnum || ID == Intrinsic::minnum || isNaNMinMax(ID);
 }

@@ -18,15 +18,15 @@
 //===----------------------------------------------------------------------===//
 
 #include "AGXSoftF64.h"
-#include "AGX.h"
-#include "AGXSubtarget.h"
 #include "../AIR/SoftF64Fmod.h"
+#include "AGX.h"
+#include "AGXSoftFloat.h"
+#include "AGXSubtarget.h"
 #include "llvm/ADT/FloatingPointMode.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/IR/IRBuilder.h"
-#include "llvm/Support/KnownBits.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -36,6 +36,7 @@
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/KnownBits.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/IntegerDivision.h"
@@ -44,6 +45,7 @@
 #include <functional>
 
 using namespace llvm;
+using namespace llvm::AGX::softfp;
 
 #define DEBUG_TYPE "agx-soft-f64"
 
@@ -161,38 +163,6 @@ static cl::opt<unsigned> AGXSoftF64SlowRunsInputs(
 
 namespace {
 
-/// A binary interchange format.
-struct Fmt {
-  unsigned P; // significand bits, including the implicit one
-  int Bias;
-  unsigned W;
-  int minLSB() const { return 2 - Bias - int(P); }
-  uint64_t expAll() const { return 2 * Bias + 1; }
-  uint64_t fracMask() const { return (uint64_t(1) << (P - 1)) - 1; }
-  uint64_t infBits() const { return expAll() << (P - 1); }
-  uint64_t signBit() const { return uint64_t(1) << (W - 1); }
-  uint64_t maxFinite() const { return infBits() - 1; }
-  uint64_t quietBit() const { return uint64_t(1) << (P - 2); }
-};
-constexpr Fmt F64 = {53, 1023, 64};
-constexpr Fmt F32 = {24, 127, 32};
-constexpr Fmt F16 = {11, 15, 16};
-constexpr Fmt BF16 = {8, 127, 16};
-
-enum RoundingCode : uint32_t {
-  RoundTowardZero = 0,
-  RoundNearestEven = 1,
-  RoundUp = 2,
-  RoundDown = 3,
-};
-
-/// sign * M * 2^E, with Sign i1, M i64 (or i128 for products) and E i32.
-struct Term {
-  Value *Sign;
-  Value *M;
-  Value *E;
-};
-
 class SoftDouble {
   IRBuilderBase &B;
   Type *I1, *I32, *I64, *I128;
@@ -225,16 +195,17 @@ public:
   }
 
   /// i1 Neg as the sign bit of format F (in an i64).
-  Value *signBitIf(Value *Neg, Fmt F) {
+  Value *signBitIf(Value *Neg, Format F) {
     return select(Neg, c64(F.signBit()), c64(0));
   }
   /// A double's exponent field, as i32.
   Value *expField(Value *Bits) {
-    return B.CreateTrunc(B.CreateAnd(B.CreateLShr(Bits, 52), c64(F64.expAll())), I32);
+    return B.CreateTrunc(
+        B.CreateAnd(B.CreateLShr(Bits, 52), c64(Binary64.expMask())), I32);
   }
   /// Whether an exponent field (an i32) is a normal double's: 1 to 2046.
   Value *normalExp(Value *E) {
-    return B.CreateICmpULT(B.CreateSub(E, c32(1)), c32(F64.expAll() - 1));
+    return B.CreateICmpULT(B.CreateSub(E, c32(1)), c32(Binary64.expMask() - 1));
   }
   /// A double's exponent field where it is in the high word, 20 places up,
   /// and whether such a field is a normal double's.
@@ -246,7 +217,7 @@ public:
   }
   /// A double's fraction with the implicit bit set.
   Value *significand(Value *Bits) {
-    return B.CreateOr(B.CreateAnd(Bits, c64(F64.fracMask())), c64(F64.fracMask() + 1));
+    return B.CreateOr(B.CreateAnd(Bits, c64(Binary64.fracMask())), c64(Binary64.fracMask() + 1));
   }
   /// Sig rounded to nearest even on the bit below it (Guard) and whether any
   /// below that is set (Rest).
@@ -303,22 +274,22 @@ public:
   Term widen(Term T) { return {T.Sign, B.CreateZExt(T.M, I128), T.E}; }
 
   // Classification of bits (an i64 holding a value of format F).
-  Value *magnitude(Value *Bits, Fmt F) {
+  Value *magnitude(Value *Bits, Format F) {
     return B.CreateAnd(Bits, c64(F.signBit() - 1));
   }
-  Value *signOf(Value *Bits, Fmt F) {
+  Value *signOf(Value *Bits, Format F) {
     return B.CreateICmpNE(B.CreateAnd(Bits, c64(F.signBit())), c64(0));
   }
-  Value *isNaN(Value *Bits, Fmt F) {
+  Value *isNaN(Value *Bits, Format F) {
     return B.CreateICmpUGT(magnitude(Bits, F), c64(F.infBits()));
   }
-  Value *isInf(Value *Bits, Fmt F) {
+  Value *isInf(Value *Bits, Format F) {
     return B.CreateICmpEQ(magnitude(Bits, F), c64(F.infBits()));
   }
-  Value *isZero(Value *Bits, Fmt F) {
+  Value *isZero(Value *Bits, Format F) {
     return B.CreateICmpEQ(magnitude(Bits, F), c64(0));
   }
-  Value *isInfOrNaN(Value *Bits, Fmt F) {
+  Value *isInfOrNaN(Value *Bits, Format F) {
     return B.CreateICmpUGE(magnitude(Bits, F), c64(F.infBits()));
   }
 
@@ -327,19 +298,20 @@ public:
   /// there is none. With canonical NaNs the default NaN is PTX's canonical
   /// one, and only double precision operations keep payloads (PTX ISA
   /// 9.7.3): conversions from or to other formats give the canonical NaN.
-  Value *nanResult(ArrayRef<Value *> Ops, Fmt In, Fmt Out) {
-    if (CanonicalNaN && (In.P != F64.P || Out.P != F64.P))
+  Value *nanResult(ArrayRef<Value *> Ops, Format In, Format Out) {
+    if (CanonicalNaN && (In.Precision != Binary64.Precision || Out.Precision != Binary64.Precision))
       return c64(Out.signBit() - 1);
     Value *R = CanonicalNaN ? c64(Out.signBit() - 1) : c64(Out.infBits() | Out.quietBit());
     for (Value *X : reverse(Ops)) {
-      if (In.P == Out.P) {
+      if (In.Precision == Out.Precision) {
         // the same format: a NaN quieted is itself with the quiet bit set
         R = select(isNaN(X, In), B.CreateOr(X, c64(Out.quietBit())), R);
         continue;
       }
       Value *Payload = B.CreateAnd(X, c64(In.fracMask()));
-      Payload = In.P > Out.P ? B.CreateLShr(Payload, In.P - Out.P)
-                             : B.CreateShl(Payload, Out.P - In.P);
+      Payload = In.Precision > Out.Precision
+                    ? B.CreateLShr(Payload, In.Precision - Out.Precision)
+                    : B.CreateShl(Payload, Out.Precision - In.Precision);
       Value *Q = B.CreateOr(B.CreateOr(Payload, c64(Out.infBits() | Out.quietBit())),
                             signBitIf(signOf(X, In), Out));
       R = select(isNaN(X, In), Q, R);
@@ -347,21 +319,21 @@ public:
     return R;
   }
 
-  Term unpack(Value *Bits, Fmt F) {
-    Value *Exp = B.CreateAnd(B.CreateLShr(Bits, F.P - 1), c64(F.expAll()));
+  Term unpack(Value *Bits, Format F) {
+    Value *Exp = B.CreateAnd(B.CreateLShr(Bits, F.Precision - 1), c64(F.expMask()));
     Value *Frac = B.CreateAnd(Bits, c64(F.fracMask()));
     Value *Denormal = B.CreateICmpEQ(Exp, c64(0));
     Value *M = select(Denormal, Frac, B.CreateOr(Frac, c64(F.fracMask() + 1)));
     Value *E = B.CreateTrunc(select(Denormal, c64(1), Exp), I32);
-    E = B.CreateSub(E, c32(F.Bias + int(F.P) - 1));
+    E = B.CreateSub(E, c32(F.Bias + int(F.Precision) - 1));
     return {signOf(Bits, F), M, E};
   }
 
   /// T rounded to format F in the rounding direction, as bits in an i64.
   /// T.M may hold a sticky bit below the bits that matter.
-  Value *round(Term T, Fmt F) {
+  Value *round(Term T, Format F) {
     Value *L = bitLength(T.M);
-    Value *Shift = smax(B.CreateSub(L, c32(F.P)), B.CreateSub(c32(F.minLSB()), T.E));
+    Value *Shift = smax(B.CreateSub(L, c32(F.Precision)), B.CreateSub(c32(F.minLSB()), T.E));
     Value *Right = B.CreateICmpSGT(Shift, c32(0));
     Value *RS = smax(Shift, c32(0));
     Value *Q = select(Right, lshr(T.M, RS),
@@ -382,8 +354,8 @@ public:
     // bits = k << (P - 1) + Q, with k the biased exponent of the lowest bit
     // of Q; a carry out of Q increments the exponent.
     Value *K = B.CreateSub(B.CreateAdd(T.E, Shift), c32(F.minLSB()));
-    K = umin(K, c32(F.expAll() + 1));
-    Value *Bits = B.CreateAdd(B.CreateShl(B.CreateZExt(K, I64), F.P - 1),
+    K = umin(K, c32(F.expMask() + 1));
+    Value *Bits = B.CreateAdd(B.CreateShl(B.CreateZExt(K, I64), F.Precision - 1),
                               B.CreateZExtOrTrunc(Q, I64));
     Bits = select(B.CreateICmpEQ(T.M, cw(T.M, 0)), c64(0), Bits);
     Value *Overflow = B.CreateICmpUGE(Bits, c64(F.infBits()));
@@ -432,7 +404,7 @@ public:
     return select(BothZero, select(Down, B.CreateOr(SX, SY), B.CreateAnd(SX, SY)), Down);
   }
 
-  Value *withZeroSign(Term T, Value *ZeroSign, Fmt F = F64) {
+  Value *withZeroSign(Term T, Value *ZeroSign, Format F = Binary64) {
     // round() gives the sign of T to a zero.
     return round({select(B.CreateICmpEQ(T.M, cw(T.M, 0)), ZeroSign, T.Sign), T.M, T.E}, F);
   }
@@ -442,9 +414,10 @@ public:
   /// is needed to order them; both significands go 10 places up (the sum of
   /// two of 63 bits fits) and the smaller one is aligned with a sticky bit.
   Term addF64(Value *X, Value *Y) {
-    Value *YBigger = B.CreateICmpUGT(magnitude(Y, F64), magnitude(X, F64));
+    Value *YBigger =
+        B.CreateICmpUGT(magnitude(Y, Binary64), magnitude(X, Binary64));
     Value *Big = select(YBigger, Y, X), *Small = select(YBigger, X, Y);
-    Term TB = unpack(Big, F64), TS = unpack(Small, F64);
+    Term TB = unpack(Big, Binary64), TS = unpack(Small, Binary64);
     Value *BM = B.CreateShl(TB.M, 10), *SM = B.CreateShl(TS.M, 10);
     Value *D = B.CreateSub(TB.E, TS.E);
     SM = B.CreateOr(lshrTopClear(SM, D), B.CreateZExt(lostBelow(SM, D), I64));
@@ -455,30 +428,32 @@ public:
 
   Value *add(Value *X, Value *Y, bool Sub) {
     if (Sub)
-      Y = B.CreateXor(Y, c64(F64.signBit()));
-    Term TX = unpack(X, F64), TY = unpack(Y, F64);
+      Y = B.CreateXor(Y, c64(Binary64.signBit()));
+    Term TX = unpack(X, Binary64), TY = unpack(Y, Binary64);
     Term S = addF64(X, Y);
     Value *R = withZeroSign(
-        S, zeroSumSign(B.CreateAnd(isZero(X, F64), isZero(Y, F64)), TX.Sign, TY.Sign));
+        S, zeroSumSign(B.CreateAnd(isZero(X, Binary64), isZero(Y, Binary64)),
+                       TX.Sign, TY.Sign));
     // Infinities: the infinite operand, or NaN for opposite infinities.
-    Value *XInf = isInf(X, F64), *YInf = isInf(Y, F64);
+    Value *XInf = isInf(X, Binary64), *YInf = isInf(Y, Binary64);
     Value *Special = select(XInf, X, Y);
-    Value *NaN = B.CreateOr(B.CreateOr(isNaN(X, F64), isNaN(Y, F64)),
-                            B.CreateAnd(B.CreateAnd(XInf, YInf), B.CreateICmpNE(X, Y)));
+    Value *NaN =
+        B.CreateOr(B.CreateOr(isNaN(X, Binary64), isNaN(Y, Binary64)),
+                   B.CreateAnd(B.CreateAnd(XInf, YInf), B.CreateICmpNE(X, Y)));
     R = select(B.CreateOr(XInf, YInf), Special, R);
-    Value *OrigY = Sub ? B.CreateXor(Y, c64(F64.signBit())) : Y;
-    return select(NaN, nanResult({X, OrigY}, F64, F64), R);
+    Value *OrigY = Sub ? B.CreateXor(Y, c64(Binary64.signBit())) : Y;
+    return select(NaN, nanResult({X, OrigY}, Binary64, Binary64), R);
   }
 
   /// Whether a double is zero or normal (finite, not denormal).
   Value *isNormalOrZero(Value *Bits) {
-    return B.CreateOr(isNormal(Bits), isZero(Bits, F64));
+    return B.CreateOr(isNormal(Bits), isZero(Bits, Binary64));
   }
   /// Whether a double's exponent field is that of a normal number.
   /// (in 32 bits: the field is in the high word)
   Value *isNormal(Value *Bits) {
     Value *Hi = B.CreateTrunc(B.CreateLShr(Bits, 32), I32);
-    Value *Exp = B.CreateAnd(B.CreateLShr(Hi, 20), c32(F64.expAll()));
+    Value *Exp = B.CreateAnd(B.CreateLShr(Hi, 20), c32(Binary64.expMask()));
     return normalExp(Exp);
   }
   /// The bits of a normal double rounded to nearest even from a 64-bit N
@@ -505,12 +480,13 @@ public:
       // E of 1 to 2045: the field after a rounding carry 1 to 2046 (the top
       // binade, E 2046, takes the general path; L15-E662), without the
       // result's field
-      return {Bits, B.CreateICmpULT(B.CreateSub(E, c32(1)), c32(F64.expAll() - 2))};
+      return {Bits, B.CreateICmpULT(B.CreateSub(E, c32(1)),
+                                    c32(Binary64.expMask() - 2))};
     }
     Value *Field = B.CreateLShr(B.CreateTrunc(B.CreateLShr(Bits, 32), I32), 20);
     Value *Valid = B.CreateAnd(
         B.CreateICmpSGE(E, c32(1)),
-        B.CreateICmpULT(B.CreateSub(Field, c32(1)), c32(F64.expAll() - 1)));
+        B.CreateICmpULT(B.CreateSub(Field, c32(1)), c32(Binary64.expMask() - 1)));
     return {Bits, Valid};
   }
   /// The 128-bit product of A and B below 2^54 each, as its high and low
@@ -556,16 +532,18 @@ public:
     Value *P = mulWide53x(MX, MY);
     Value *H = B.CreateTrunc(B.CreateLShr(P, 42), I64);
     Value *Low = B.CreateICmpNE(
-        B.CreateAnd(B.CreateTrunc(P, I64), c64((uint64_t(1) << 42) - 1)), c64(0));
+        B.CreateAnd(B.CreateTrunc(P, I64), c64((uint64_t(1) << 42) - 1)),
+        c64(0));
     Value *Top = B.CreateICmpSLT(H, c64(0)); // product >= 2^105
-    Value *N = B.CreateOr(select(Top, H, B.CreateShl(H, 1)), B.CreateZExt(Low, I64));
-    Value *E = B.CreateAdd(B.CreateSub(B.CreateAdd(EX, EY), c32(F64.Bias)),
+    Value *N =
+        B.CreateOr(select(Top, H, B.CreateShl(H, 1)), B.CreateZExt(Low, I64));
+    Value *E = B.CreateAdd(B.CreateSub(B.CreateAdd(EX, EY), c32(Binary64.Bias)),
                            B.CreateZExt(Top, I32));
     auto [Bits, Valid] = roundNormalRNE(N, E);
-    Value *SignBits = B.CreateAnd(B.CreateXor(X, Y), c64(F64.signBit()));
+    Value *SignBits = B.CreateAnd(B.CreateXor(X, Y), c64(Binary64.signBit()));
     Bits = B.CreateOr(Bits, SignBits);
     // a zero operand: a zero with the sign of the product
-    Value *AnyZero = B.CreateOr(isZero(X, F64), isZero(Y, F64));
+    Value *AnyZero = B.CreateOr(isZero(X, Binary64), isZero(Y, Binary64));
     Bits = select(AnyZero, SignBits, Bits);
     Valid = B.CreateOr(AnyZero, Valid);
     return {Bits, B.CreateAnd(Valid, B.CreateAnd(isNormalOrZero(X), isNormalOrZero(Y)))};
@@ -604,16 +582,16 @@ public:
     Sig = roundIncRNE(Sig, Guard, Rest);
     Value *Bits = B.CreateAdd(Sig, B.CreateShl(B.CreateZExt(HiAdd, I64), 32));
     Value *Valid = B.CreateICmpULT(HiAdd, c32(2045u << 20));
-    Value *SignBits = B.CreateAnd(B.CreateXor(X, Y), c64(F64.signBit()));
+    Value *SignBits = B.CreateAnd(B.CreateXor(X, Y), c64(Binary64.signBit()));
     Bits = B.CreateOr(Bits, SignBits);
-    Value *AnyZero = B.CreateOr(isZero(X, F64), isZero(Y, F64));
+    Value *AnyZero = B.CreateOr(isZero(X, Binary64), isZero(Y, Binary64));
     Bits = select(AnyZero, SignBits, Bits);
     Valid = B.CreateOr(AnyZero, Valid);
     // (an operand known normal or zero, a result of the same run: no check)
     if (KnownXOk && KnownYOk)
       return {Bits, Valid};
-    Value *XOk = KnownXOk ? nullptr : B.CreateOr(normalField(FX), isZero(X, F64));
-    Value *YOk = KnownYOk ? nullptr : B.CreateOr(normalField(FY), isZero(Y, F64));
+    Value *XOk = KnownXOk ? nullptr : B.CreateOr(normalField(FX), isZero(X, Binary64));
+    Value *YOk = KnownYOk ? nullptr : B.CreateOr(normalField(FY), isZero(Y, Binary64));
     if (!XOk || !YOk)
       return {Bits, B.CreateAnd(Valid, XOk ? XOk : YOk)};
     return {Bits, B.CreateAnd(Valid, B.CreateAnd(XOk, YOk))};
@@ -625,18 +603,18 @@ public:
   /// and the signs combined; and whether it is (L15-E327).
   std::pair<Value *, Value *> mulPow2Fast(Value *X, Value *Y) {
     Value *EX = expField(X), *EY = expField(Y);
-    Value *SignY = B.CreateAnd(Y, c64(F64.signBit()));
+    Value *SignY = B.CreateAnd(Y, c64(Binary64.signBit()));
     // (Y's magnitude is its exponent field << 52)
     Value *Bits = B.CreateXor(
         B.CreateAdd(X, B.CreateSub(B.CreateXor(Y, SignY),
-                                   c64(uint64_t(F64.Bias) << 52))),
+                                   c64(uint64_t(Binary64.Bias) << 52))),
         SignY);
     Value *YNormal = normalExp(EY);
     Value *Valid = B.CreateAnd(
         B.CreateAnd(normalExp(EX), YNormal),
-        normalExp(B.CreateSub(B.CreateAdd(EX, EY), c32(F64.Bias))));
+        normalExp(B.CreateSub(B.CreateAdd(EX, EY), c32(Binary64.Bias))));
     // a zero X: a zero with the sign of the product
-    Value *Zero = isZero(X, F64);
+    Value *Zero = isZero(X, Binary64);
     Bits = select(Zero, B.CreateXor(X, SignY), Bits);
     return {Bits, B.CreateOr(B.CreateAnd(Zero, YNormal), Valid)};
   }
@@ -648,7 +626,7 @@ public:
   /// two places needs exponents at most one apart, when nothing was shifted
   /// out, so the shifted sticky bit stays below the guard bit.
   std::pair<Value *, Value *> addFast(Value *X, Value *Y, bool BothOk = false) {
-    Value *YBigger = B.CreateICmpUGT(magnitude(Y, F64), magnitude(X, F64));
+    Value *YBigger = B.CreateICmpUGT(magnitude(Y, Binary64), magnitude(X, Binary64));
     Value *Big = select(YBigger, Y, X), *Small = select(YBigger, X, Y);
     if (AGXSoftF64AddFrame3 && AGXSoftF64RangeFromExponent)
       return addFast3(X, Y, Big, Small, BothOk);
@@ -660,27 +638,28 @@ public:
     auto Implicit = [&](Value *E) {
       return B.CreateShl(B.CreateZExt(B.CreateICmpNE(E, c32(0)), I64), 52);
     };
-    Value *MB = B.CreateShl(B.CreateOr(B.CreateAnd(Big, c64(F64.fracMask())), Implicit(EB)), 10);
-    Value *MS = B.CreateShl(B.CreateOr(B.CreateAnd(Small, c64(F64.fracMask())), Implicit(ES)), 10);
+    Value *MB = B.CreateShl(B.CreateOr(B.CreateAnd(Big, c64(Binary64.fracMask())), Implicit(EB)), 10);
+    Value *MS = B.CreateShl(B.CreateOr(B.CreateAnd(Small, c64(Binary64.fracMask())), Implicit(ES)), 10);
     Value *D = B.CreateSub(EB, ES);
     MS = B.CreateOr(lshrTopClear(MS, D), B.CreateZExt(lostBelow(MS, D), I64));
     Value *Same = B.CreateICmpSGE(B.CreateXor(X, Y), c64(0));
     Value *S = addOrSub(Same, MB, MS);
     // (a zero S gives 64, clamped so that the shift is defined: the branch
     // on Valid must not see poison)
-    Value *Lz = umin64(B.CreateBinaryIntrinsic(Intrinsic::ctlz, S, B.getFalse()), 63);
+    Value *Lz =
+        umin64(B.CreateBinaryIntrinsic(Intrinsic::ctlz, S, B.getFalse()), 63);
     Value *N = B.CreateShl(S, Lz);
     Value *E = B.CreateSub(B.CreateAdd(EB, c32(1)), B.CreateTrunc(Lz, I32));
     auto [Bits, Valid] = roundNormalRNE(N, E);
-    Bits = B.CreateOr(Bits, B.CreateAnd(Big, c64(F64.signBit())));
+    Bits = B.CreateOr(Bits, B.CreateAnd(Big, c64(Binary64.signBit())));
     // a zero sum (an exact cancellation, or two zeros): +0, or -0 where both
     // are -0, the signs ANDed (a zero Small and a nonzero Big: Big, exactly)
     Value *SZero = B.CreateICmpEQ(S, c64(0));
-    Bits = select(SZero, B.CreateAnd(B.CreateAnd(Big, Small), c64(F64.signBit())), Bits);
+    Bits = select(SZero, B.CreateAnd(B.CreateAnd(Big, Small), c64(Binary64.signBit())), Bits);
     Valid = B.CreateOr(SZero, Valid);
     // (the two operands are Big and Small: their exponent fields at hand)
     auto NormalOrZero = [&](Value *V, Value *E) {
-      return B.CreateOr(normalExp(E), isZero(V, F64));
+      return B.CreateOr(normalExp(E), isZero(V, Binary64));
     };
     Value *Operands =
         AGXSoftF64RangeFromExponent
@@ -704,12 +683,12 @@ public:
     Aligned3 A = align3(X, Y, Big, Small);
     Value *S = addOrSub(A.Same, A.MB, A.MS);
     auto [Bits, Valid] = roundSum3(S, A.FB);
-    Bits = B.CreateOr(Bits, B.CreateAnd(Big, c64(F64.signBit())));
+    Bits = B.CreateOr(Bits, B.CreateAnd(Big, c64(Binary64.signBit())));
     // an exact cancellation: +0; two zeros: -0 where both are -0
     Value *SZero = B.CreateICmpEQ(S, c64(0));
-    Value *BigZero = isZero(Big, F64);
+    Value *BigZero = isZero(Big, Binary64);
     Bits = select(SZero, c64(0), Bits);
-    Bits = select(BigZero, B.CreateAnd(B.CreateAnd(Big, Small), c64(F64.signBit())), Bits);
+    Bits = select(BigZero, B.CreateAnd(B.CreateAnd(Big, Small), c64(Binary64.signBit())), Bits);
     Valid = B.CreateOr(B.CreateOr(SZero, BigZero), Valid);
     // (both operands known normal or zero, results of the same run)
     if (BothOk)
@@ -726,13 +705,13 @@ public:
   Aligned3 align3(Value *X, Value *Y, Value *Big, Value *Small) {
     Value *FB = fieldUp(Big), *FS = fieldUp(Small);
     // (a zero Small 64 places down: only its sticky bit is left)
-    Value *SmallZero = isZero(Small, F64);
+    Value *SmallZero = isZero(Small, Binary64);
     Value *D = select(SmallZero, c32(64), B.CreateLShr(B.CreateSub(FB, FS), 20));
     auto Sig3 = [&](Value *V) {
-      return B.CreateShl(B.CreateAnd(V, c64(F64.fracMask())), 3);
+      return B.CreateShl(B.CreateAnd(V, c64(Binary64.fracMask())), 3);
     };
-    Value *MB = B.CreateOr(Sig3(Big), c64((F64.fracMask() + 1) << 3));
-    Value *MS = B.CreateOr(Sig3(Small), c64((F64.fracMask() + 1) << 3));
+    Value *MB = B.CreateOr(Sig3(Big), c64((Binary64.fracMask() + 1) << 3));
+    Value *MS = B.CreateOr(Sig3(Small), c64((Binary64.fracMask() + 1) << 3));
     MS = B.CreateOr(lshrTopClear(MS, D), B.CreateZExt(lostBelow(MS, D), I64));
     Value *Same = B.CreateICmpSGE(B.CreateXor(X, Y), c64(0));
     return {FB, FS, SmallZero, MB, MS, Same};
@@ -765,13 +744,13 @@ public:
   /// the other one, the sign of a nonzero result Big's flipped where Y is
   /// the bigger, and two zeros -0 where X is -0 and Y +0.
   std::array<Value *, 4> addSubFast(Value *X, Value *Y, bool BothOk = false) {
-    Value *YBigger = B.CreateICmpUGT(magnitude(Y, F64), magnitude(X, F64));
+    Value *YBigger = B.CreateICmpUGT(magnitude(Y, Binary64), magnitude(X, Binary64));
     Value *Big = select(YBigger, Y, X), *Small = select(YBigger, X, Y);
     Aligned3 A = align3(X, Y, Big, Small);
     Value *Plus = B.CreateAdd(A.MB, A.MS), *Minus = B.CreateSub(A.MB, A.MS);
-    Value *BigZero = isZero(Big, F64);
+    Value *BigZero = isZero(Big, Binary64);
     Value *Ok = BothOk ? nullptr : normalOrZero3(A, BigZero);
-    Value *Sign = c64(F64.signBit());
+    Value *Sign = c64(Binary64.signBit());
     auto Finish = [&](Value *S, Value *SignBits,
                       Value *Zeros) -> std::pair<Value *, Value *> {
       auto [Bits, Valid] = roundSum3(S, A.FB);
@@ -809,7 +788,7 @@ public:
     // (the implicit bit only with a nonzero exponent: a zero's significand
     // is 0; denormals take another path)
     auto Sig = [&](Value *V, Value *E, unsigned Up) {
-      Value *M = B.CreateOr(B.CreateAnd(V, c64(F64.fracMask())),
+      Value *M = B.CreateOr(B.CreateAnd(V, c64(Binary64.fracMask())),
                             B.CreateShl(B.CreateZExt(B.CreateICmpNE(E, c32(0)), I64), 52));
       return B.CreateShl(M, Up);
     };
@@ -867,16 +846,16 @@ public:
     // P 2^(EX + EY - 2151) as N 2^(E - 1086) with N P's bits from 44 up:
     // E = EX + EY - 1021 - lz; Z 2^(EZ - 1075) with 10 places: E = EZ + 1 -
     // lz
-    Value *E = B.CreateSub(
-        select(PBig, B.CreateSub(B.CreateAdd(EX, EY), c32(1021)),
-               B.CreateAdd(EZ, c32(1))),
-        Lz);
+    Value *E =
+        B.CreateSub(select(PBig, B.CreateSub(B.CreateAdd(EX, EY), c32(1021)),
+                           B.CreateAdd(EZ, c32(1))),
+                    Lz);
     auto [Bits, Valid] = roundNormalRNE(N, E);
-    Bits = B.CreateOr(Bits, signBitIf(select(PBig, SignP, SignZ), F64));
+    Bits = B.CreateOr(Bits, signBitIf(select(PBig, SignP, SignZ), Binary64));
     // both zero: -0 only for both negative
     Value *BothZero = B.CreateAnd(PZero, ZZero);
     Bits = select(BothZero,
-                  signBitIf(B.CreateAnd(SignP, SignZ), F64),
+                  signBitIf(B.CreateAnd(SignP, SignZ), Binary64),
                   Bits);
     Valid = B.CreateAnd(B.CreateOr(Valid, BothZero), Apart);
     Valid = B.CreateAnd(Valid, B.CreateAnd(isNormalOrZero(X),
@@ -893,19 +872,19 @@ public:
   /// rounded. A cancellation of more than two places needs the alignment to be
   /// at most 20 places, when nothing was shifted out.
   std::pair<Value *, Value *> fmaFast(Value *X, Value *Y, Value *Z) {
-    Value *Implicit = c64(F64.fracMask() + 1);
+    Value *Implicit = c64(Binary64.fracMask() + 1);
     // a zero's significand is 0 (and its exponent below any other's); with
     // -agx-soft-f64-fma-frame11 a zero told by its exponent field (a
     // denormal, the other one of field 0, is not Valid)
     bool ByField = AGXSoftF64FmaFrame11 && AGXSoftF64MulLimbs;
     auto Sig = [&](Value *V) {
-      Value *F = B.CreateAnd(V, c64(F64.fracMask()));
+      Value *F = B.CreateAnd(V, c64(Binary64.fracMask()));
       if (ByField)
         return B.CreateOr(F, select(B.CreateICmpNE(expField(V), c32(0)), Implicit, c64(0)));
-      return select(isZero(V, F64), c64(0), B.CreateOr(F, Implicit));
+      return select(isZero(V, Binary64), c64(0), B.CreateOr(F, Implicit));
     };
     auto IsZero = [&](Value *V) {
-      return ByField ? B.CreateICmpEQ(expField(V), c32(0)) : isZero(V, F64);
+      return ByField ? B.CreateICmpEQ(expField(V), c32(0)) : isZero(V, Binary64);
     };
     Value *PZero = B.CreateOr(IsZero(X), IsZero(Y));
     Value *ZZero = IsZero(Z);
@@ -917,15 +896,15 @@ public:
       // 116, 11 and 64 zero bits below, no 128-bit shift of either
       A = mulWide53x(B.CreateShl(Sig(X), 10), B.CreateShl(Sig(Y), 1));
       C = B.CreateShl(B.CreateZExt(Sig(Z), I128), 64);
-      EA = B.CreateSub(B.CreateAdd(expField(X), expField(Y)), c32(2 * (F64.Bias + 52) + 11));
-      EC = B.CreateSub(expField(Z), c32(F64.Bias + 52 + 64));
+      EA = B.CreateSub(B.CreateAdd(expField(X), expField(Y)), c32(2 * (Binary64.Bias + 52) + 11));
+      EC = B.CreateSub(expField(Z), c32(Binary64.Bias + 52 + 64));
     } else {
       Value *P = mulWide53x(Sig(X), Sig(Y));
       A = B.CreateShl(P, 20);
       C = B.CreateShl(B.CreateZExt(Sig(Z), I128), 72);
       // exponents of the lowest bits of A and C
-      EA = B.CreateSub(B.CreateAdd(expField(X), expField(Y)), c32(2 * (F64.Bias + 52) + 20));
-      EC = B.CreateSub(expField(Z), c32(F64.Bias + 52 + 72));
+      EA = B.CreateSub(B.CreateAdd(expField(X), expField(Y)), c32(2 * (Binary64.Bias + 52) + 20));
+      EC = B.CreateSub(expField(Z), c32(Binary64.Bias + 52 + 72));
     }
     // (L15-E836) the operands' checks from what is at hand, as soon as it
     // is (one bit live, not the product): an infinity or NaN by the largest
@@ -938,7 +917,7 @@ public:
       Value *MaxE = B.CreateBinaryIntrinsic(
           Intrinsic::umax, B.CreateBinaryIntrinsic(Intrinsic::umax, expField(X), expField(Y)),
           expField(Z));
-      OperandsBad = B.CreateICmpEQ(MaxE, c32(F64.expAll()));
+      OperandsBad = B.CreateICmpEQ(MaxE, c32(Binary64.expMask()));
       OperandsBad = B.CreateOr(OperandsBad,
                                B.CreateAnd(PZero, B.CreateICmpNE(A, cw(A, 0))));
       OperandsBad = B.CreateOr(
@@ -980,7 +959,7 @@ public:
     Value *N = B.CreateOr(Hi, B.CreateZExt(B.CreateICmpNE(B.CreateTrunc(Norm, I64), c64(0)), I64));
     Value *E = B.CreateAdd(B.CreateSub(Base, B.CreateTrunc(Lz, I32)), c32(64 + 1086));
     auto [Bits, Valid] = roundNormalRNE(N, E);
-    Bits = B.CreateOr(Bits, signBitIf(Sign, F64));
+    Bits = B.CreateOr(Bits, signBitIf(Sign, Binary64));
     // an exact zero: -0 only for a zero product and a zero Z both negative,
     // +0 for a cancellation
     // (L15-E839) a nonzero S normalizes to its top bit set, a zero one to 0:
@@ -990,7 +969,7 @@ public:
                                          c32(-1))
                        : B.CreateICmpEQ(S, cw(S, 0));
     Value *ZeroSign = B.CreateAnd(B.CreateAnd(PZero, ZZero), B.CreateAnd(SignP, SignZ));
-    Bits = select(SZero, signBitIf(ZeroSign, F64), Bits);
+    Bits = select(SZero, signBitIf(ZeroSign, Binary64), Bits);
     Valid = B.CreateOr(Valid, SZero);
     if (OperandsBad)
       return {Bits, B.CreateAnd(Valid, B.CreateNot(OperandsBad))};
@@ -1011,7 +990,7 @@ public:
     APInt Min = Signed ? APInt::getSignedMinValue(W) : APInt::getZero(W);
     Value *Sat = select(B.CreateICmpSLT(X, c64(0)), ConstantInt::get(Ty, Min),
                         ConstantInt::get(Ty, Max));
-    Sat = select(isNaN(X, F64), ConstantInt::get(Ty, 0), Sat);
+    Sat = select(isNaN(X, Binary64), ConstantInt::get(Ty, 0), Sat);
     return select(Valid, FastV, Sat);
   }
   std::pair<Value *, Value *> extFast(Value *X) {
@@ -1039,13 +1018,14 @@ public:
     // span both, the rest is in the low word
     Value *Hi = B.CreateTrunc(B.CreateLShr(X, 32), I32);
     Value *Lo = B.CreateTrunc(X, I32);
-    Value *E = B.CreateAnd(B.CreateLShr(Hi, 20), c32(F64.expAll()));
+    Value *E = B.CreateAnd(B.CreateLShr(Hi, 20), c32(Binary64.expMask()));
     Value *M = B.CreateTrunc(
-        B.CreateLShr(B.CreateAnd(X, c64(F64.fracMask())), 29), I32);
+        B.CreateLShr(B.CreateAnd(X, c64(Binary64.fracMask())), 29), I32);
     Value *Rest = B.CreateAnd(Lo, c32((1 << 29) - 1));
     Value *Half = c32(1 << 28);
-    Value *Inc = B.CreateOr(B.CreateICmpUGT(Rest, Half),
-                            B.CreateAnd(B.CreateICmpEQ(Rest, Half), B.CreateTrunc(M, I1)));
+    Value *Inc = B.CreateOr(
+        B.CreateICmpUGT(Rest, Half),
+        B.CreateAnd(B.CreateICmpEQ(Rest, Half), B.CreateTrunc(M, I1)));
     // the exponent field E - 896, the rounding carry into it (out of range,
     // the sum may wrap, but the field check fails)
     Value *EF = B.CreateSub(E, c32(1023 - 127));
@@ -1054,7 +1034,7 @@ public:
     Value *Valid =
         B.CreateAnd(B.CreateICmpULT(B.CreateSub(EF, c32(1)), c32(254)),
                     B.CreateICmpULT(Bits, c32(0x7f800000)));
-    Value *Zero = isZero(X, F64);
+    Value *Zero = isZero(X, Binary64);
     Bits = B.CreateSelect(Zero, c32(0), Bits);
     Bits = B.CreateOr(Bits, B.CreateAnd(Hi, c32(int32_t(0x80000000u))));
     return {B.CreateZExt(Bits, I64), B.CreateOr(Valid, Zero)};
@@ -1062,29 +1042,29 @@ public:
   /// A double rounded to nearest even to a 16-bit format Out (half or
   /// bfloat; bits in an i64), where the double is zero or the result normal,
   /// and whether it is: truncFast's steps with Out's fields (L15-E314).
-  std::pair<Value *, Value *> truncFastTo(Value *X, Fmt Out) {
-    unsigned K = Out.P - 1, D = 52 - K;
-    uint64_t OutExpAll = (uint64_t(1) << (Out.W - 1 - K)) - 1;
+  std::pair<Value *, Value *> truncFastTo(Value *X, Format Out) {
+    unsigned K = Out.Precision - 1, D = 52 - K;
+    uint64_t OutExpAll = (uint64_t(1) << (Out.Width - 1 - K)) - 1;
     Value *E = expField(X);
-    Value *Frac = B.CreateAnd(X, c64(F64.fracMask()));
+    Value *Frac = B.CreateAnd(X, c64(Binary64.fracMask()));
     Value *M = B.CreateTrunc(B.CreateLShr(Frac, D), I32);
     Value *Rest = B.CreateAnd(Frac, c64((uint64_t(1) << D) - 1));
     Value *Half = c64(uint64_t(1) << (D - 1));
-    Value *Inc =
-        B.CreateOr(B.CreateICmpUGT(Rest, Half),
-                   B.CreateAnd(B.CreateICmpEQ(Rest, Half), B.CreateTrunc(M, I1)));
+    Value *Inc = B.CreateOr(
+        B.CreateICmpUGT(Rest, Half),
+        B.CreateAnd(B.CreateICmpEQ(Rest, Half), B.CreateTrunc(M, I1)));
     // the exponent field, and the rounding carry into it (out of range the
     // sum may wrap, but the field check fails)
-    Value *EF = B.CreateSub(E, c32(F64.Bias - Out.Bias));
+    Value *EF = B.CreateSub(E, c32(Binary64.Bias - Out.Bias));
     Value *Bits = B.CreateAdd(B.CreateAdd(B.CreateShl(EF, K), M),
                               B.CreateZExt(Inc, I32));
     Value *Valid = B.CreateAnd(
         B.CreateICmpULT(B.CreateSub(EF, c32(1)), c32(OutExpAll - 1)),
         B.CreateICmpULT(Bits, c32(OutExpAll << K)));
-    Value *Zero = isZero(X, F64);
+    Value *Zero = isZero(X, Binary64);
     Bits = B.CreateSelect(Zero, c32(0), Bits);
     Value *Sign = B.CreateTrunc(B.CreateLShr(X, 63), I32);
-    Bits = B.CreateOr(Bits, B.CreateShl(Sign, Out.W - 1));
+    Bits = B.CreateOr(Bits, B.CreateShl(Sign, Out.Width - 1));
     return {B.CreateZExt(Bits, I64), B.CreateOr(Valid, Zero)};
   }
   /// A double truncated to an integer of type Ty where it fits (finite, of
@@ -1096,7 +1076,7 @@ public:
     Value *M = significand(X);
     // X = M 2^(E - 1075); E below 1023 is below 1 (zero, denormal or not):
     // the shifts give 0
-    Value *Sh = B.CreateSub(E, c32(F64.Bias + 52));
+    Value *Sh = B.CreateSub(E, c32(Binary64.Bias + 52));
     // (where it fits, a left shift by at most W - 53 places; a right shift
     // by 53 or more gives 0, so 63 places do)
     Value *Left = B.CreateShl(M, B.CreateZExt(B.CreateAnd(Sh, c32(63)), I64));
@@ -1106,14 +1086,14 @@ public:
                         I64));
     Value *Mag = select(B.CreateICmpSGT(Sh, c32(0)), Left, Right);
     Value *Neg = B.CreateICmpSLT(X, c64(0));
-    Value *Fits = B.CreateICmpULT(E, c32(F64.Bias + W - (Signed ? 1 : 0)));
+    Value *Fits = B.CreateICmpULT(E, c32(Binary64.Bias + W - (Signed ? 1 : 0)));
     Value *R;
     if (Signed) {
       R = select(Neg, B.CreateNeg(Mag), Mag);
     } else {
       R = select(Neg, c64(0), Mag);
       // any negative value (not NaN) saturates to 0
-      Fits = B.CreateOr(Fits, B.CreateAnd(Neg, B.CreateICmpULT(E, c32(F64.expAll()))));
+      Fits = B.CreateOr(Fits, B.CreateAnd(Neg, B.CreateICmpULT(E, c32(Binary64.expMask()))));
     }
     return {B.CreateTrunc(R, Ty), Fits};
   }
@@ -1135,17 +1115,18 @@ public:
                         I64));
     // biased exponent 1075 - Sh, minus one for the implicit bit added by M
     Value *Bits = B.CreateAdd(
-        B.CreateShl(B.CreateZExt(B.CreateSub(c32(F64.Bias + 52 - 1), Sh), I64),
-                    52),
+        B.CreateShl(
+            B.CreateZExt(B.CreateSub(c32(Binary64.Bias + 52 - 1), Sh), I64),
+            52),
         M);
     Bits = select(B.CreateICmpEQ(A, c64(0)), c64(0), Bits);
-    Bits = B.CreateOr(Bits, signBitIf(Neg, F64));
+    Bits = B.CreateOr(Bits, signBitIf(Neg, Binary64));
     return {Bits, B.CreateOr(Valid, B.CreateICmpEQ(A, c64(0)))};
   }
 
   /// T (a double's significand) with its top bit at bit 52, unless it is 0.
   Term normalize53(Term T) {
-    Value *S = B.CreateSub(c32(F64.P), bitLength(T.M));
+    Value *S = B.CreateSub(c32(Binary64.Precision), bitLength(T.M));
     return {T.Sign, B.CreateShl(T.M, B.CreateZExt(S, I64)), B.CreateSub(T.E, S)};
   }
 
@@ -1153,23 +1134,24 @@ public:
     // With both significands normalized the product has 105 or 106 bits (or
     // is 0): its top 64 bits and a sticky bit for the 42 below are exact
     // enough to round, without finding its length.
-    Term TX = normalize53(unpack(X, F64)), TY = normalize53(unpack(Y, F64));
+    Term TX = normalize53(unpack(X, Binary64)),
+         TY = normalize53(unpack(Y, Binary64));
     Value *Sign = B.CreateXor(TX.Sign, TY.Sign);
     Value *P = mulWide53x(TX.M, TY.M);
     Value *Low = B.CreateAnd(B.CreateTrunc(P, I64), c64((uint64_t(1) << 42) - 1));
     Value *M = B.CreateOr(B.CreateTrunc(B.CreateLShr(P, 42), I64),
                           B.CreateZExt(B.CreateICmpNE(Low, c64(0)), I64));
-    Value *R = round({Sign, M, B.CreateAdd(B.CreateAdd(TX.E, TY.E), c32(42))}, F64);
-    Value *XInf = isInf(X, F64), *YInf = isInf(Y, F64);
-    Value *Inf = B.CreateOr(c64(F64.infBits()), signBitIf(Sign, F64));
+    Value *R = round({Sign, M, B.CreateAdd(B.CreateAdd(TX.E, TY.E), c32(42))}, Binary64);
+    Value *XInf = isInf(X, Binary64), *YInf = isInf(Y, Binary64);
+    Value *Inf = B.CreateOr(c64(Binary64.infBits()), signBitIf(Sign, Binary64));
     Value *NaN = B.CreateOr(
-        B.CreateOr(isNaN(X, F64), isNaN(Y, F64)),
-        B.CreateOr(B.CreateAnd(XInf, isZero(Y, F64)), B.CreateAnd(YInf, isZero(X, F64))));
+        B.CreateOr(isNaN(X, Binary64), isNaN(Y, Binary64)),
+        B.CreateOr(B.CreateAnd(XInf, isZero(Y, Binary64)), B.CreateAnd(YInf, isZero(X, Binary64))));
     R = select(B.CreateOr(XInf, YInf), Inf, R);
-    return select(NaN, nanResult({X, Y}, F64, F64), R);
+    return select(NaN, nanResult({X, Y}, Binary64, Binary64), R);
   }
 
-  Value *fma(Value *X, Value *Y, Value *Z, Fmt F = F64) {
+  Value *fma(Value *X, Value *Y, Value *Z, Format F = Binary64) {
     Term TX = unpack(X, F), TY = unpack(Y, F), TZ = unpack(Z, F);
     Term P{B.CreateXor(TX.Sign, TY.Sign),
            mulWide53x(TX.M, TY.M),
@@ -1198,10 +1180,10 @@ public:
   /// 2^Scale and lowered by 2^-19 so that it is below the exact value, as an
   /// i64.
   Value *estimate(Intrinsic::ID ID, Value *V, int Scale) {
-    Type *F32 = B.getFloatTy();
-    Value *F = B.CreateUIToFP(B.CreateTrunc(V, I32), F32);
-    Value *Est = B.CreateIntrinsic(ID, {F32}, {F});
-    Est = B.CreateFMul(Est, ConstantFP::get(F32, std::ldexp(1.0 - 0x1p-19, Scale)));
+    Type *Binary32 = B.getFloatTy();
+    Value *F = B.CreateUIToFP(B.CreateTrunc(V, I32), Binary32);
+    Value *Est = B.CreateIntrinsic(ID, {Binary32}, {F});
+    Est = B.CreateFMul(Est, ConstantFP::get(Binary32, std::ldexp(1.0 - 0x1p-19, Scale)));
     return B.CreateZExt(B.CreateFPToUI(Est, I32), I64);
   }
   Value *mulWide(Value *X, Value *Y, bool Signed = false) {
@@ -1333,9 +1315,9 @@ public:
                                  select(Less, c32(1021 << 20), c32(1022 << 20)));
       Value *Bits = B.CreateAdd(Sig, B.CreateShl(B.CreateZExt(HiAdd, I64), 32));
       Value *Valid = B.CreateICmpULT(HiAdd, c32(2045u << 20));
-      Value *SignBits = B.CreateAnd(B.CreateXor(X, Y), c64(F64.signBit()));
+      Value *SignBits = B.CreateAnd(B.CreateXor(X, Y), c64(Binary64.signBit()));
       Bits = B.CreateOr(Bits, SignBits);
-      Value *XZero = isZero(X, F64);
+      Value *XZero = isZero(X, Binary64);
       Bits = select(XZero, SignBits, Bits);
       Valid = B.CreateOr(Valid, XZero);
       Value *Ok = B.CreateAnd(B.CreateOr(normalField(FX), XZero), normalField(FY));
@@ -1345,20 +1327,20 @@ public:
     Value *EX = expField(X);
     Value *EY = expField(Y);
     // M 2^(EX - EY - 55 - Less), M << 8 as N 2^(E - 1086)
-    Value *E = B.CreateSub(B.CreateAdd(B.CreateSub(EX, EY), c32(F64.Bias)),
+    Value *E = B.CreateSub(B.CreateAdd(B.CreateSub(EX, EY), c32(Binary64.Bias)),
                            B.CreateZExt(Less, I32));
     auto [Bits, Valid] = roundNormalRNE(B.CreateShl(M, 8), E);
-    Value *SignBits = B.CreateAnd(B.CreateXor(X, Y), c64(F64.signBit()));
+    Value *SignBits = B.CreateAnd(B.CreateXor(X, Y), c64(Binary64.signBit()));
     Bits = B.CreateOr(Bits, SignBits);
     // a zero dividend: a zero with the quotient's sign
-    Value *XZero = isZero(X, F64);
+    Value *XZero = isZero(X, Binary64);
     Bits = select(XZero, SignBits, Bits);
     Valid = B.CreateOr(Valid, XZero);
     return {Bits, B.CreateAnd(Valid, B.CreateAnd(isNormalOrZero(X), isNormal(Y)))};
   }
 
   Value *div(Value *X, Value *Y) {
-    Term TX = unpack(X, F64), TY = unpack(Y, F64);
+    Term TX = unpack(X, Binary64), TY = unpack(Y, Binary64);
     Value *Sign = B.CreateXor(TX.Sign, TY.Sign);
     // Both significands with their top bit at 52, the dividend doubled if it
     // is the smaller: the quotient Q = floor(N * 2^54 / Dv) has 55 bits.
@@ -1378,15 +1360,15 @@ public:
     Value *M = quotientSticky(N, DvE);
     Value *E = B.CreateSub(B.CreateSub(TX.E, SX), B.CreateSub(TY.E, SY));
     E = B.CreateSub(E, B.CreateAdd(c32(55), B.CreateZExt(Less, I32)));
-    Value *Res = round({Sign, M, E}, F64);
-    Value *SignBits = signBitIf(Sign, F64);
-    Value *XZero = isZero(X, F64), *YZero = isZero(Y, F64);
-    Value *XInf = isInf(X, F64), *YInf = isInf(Y, F64);
+    Value *Res = round({Sign, M, E}, Binary64);
+    Value *SignBits = signBitIf(Sign, Binary64);
+    Value *XZero = isZero(X, Binary64), *YZero = isZero(Y, Binary64);
+    Value *XInf = isInf(X, Binary64), *YInf = isInf(Y, Binary64);
     Res = select(B.CreateOr(XZero, YInf), SignBits, Res);
-    Res = select(B.CreateOr(XInf, YZero), B.CreateOr(c64(F64.infBits()), SignBits), Res);
-    Value *NaN = B.CreateOr(B.CreateOr(isNaN(X, F64), isNaN(Y, F64)),
+    Res = select(B.CreateOr(XInf, YZero), B.CreateOr(c64(Binary64.infBits()), SignBits), Res);
+    Value *NaN = B.CreateOr(B.CreateOr(isNaN(X, Binary64), isNaN(Y, Binary64)),
                             B.CreateOr(B.CreateAnd(XZero, YZero), B.CreateAnd(XInf, YInf)));
-    return select(NaN, nanResult({X, Y}, F64, F64), Res);
+    return select(NaN, nanResult({X, Y}, Binary64, Binary64), Res);
   }
 
   /// rootSticky's result in two digits, as quotientDigitParts (L16-E218):
@@ -1479,7 +1461,7 @@ public:
     Value *M0 = significand(X);
     Value *EX = expField(X);
     // X = M0 2^(EX - 1075): with an odd exponent, M0 one place up
-    Value *E0 = B.CreateSub(EX, c32(F64.Bias + 52));
+    Value *E0 = B.CreateSub(EX, c32(Binary64.Bias + 52));
     Value *Odd = B.CreateTrunc(E0, I1);
     Value *N = B.CreateShl(M0, B.CreateZExt(Odd, I64));
     Value *E = B.CreateSub(E0, B.CreateZExt(Odd, I32));
@@ -1488,14 +1470,14 @@ public:
     Value *EF = B.CreateAdd(B.CreateAShr(E, 1), c32(1086 - 29 - 8));
     auto [Bits, Valid] = roundNormalRNE(B.CreateShl(M, 8), EF);
     // the root of a zero is that zero
-    Value *XZero = isZero(X, F64);
+    Value *XZero = isZero(X, Binary64);
     Bits = select(XZero, X, Bits);
     Valid = B.CreateAnd(Valid, B.CreateAnd(isNormal(X), B.CreateICmpSGE(X, c64(0))));
     return {Bits, B.CreateOr(Valid, XZero)};
   }
 
   Value *sqrt(Value *X) {
-    Term TX = unpack(X, F64);
+    Term TX = unpack(X, Binary64);
     // The radicand with its top bit at 52 or 53 and an even exponent; the
     // root S = floor(sqrt(N * 2^56)) has 55 bits.
     Value *S = B.CreateSub(c32(53), bitLength(TX.M));
@@ -1508,19 +1490,19 @@ public:
     // the exact remainder corrects.
     Value *NE = select(B.CreateICmpEQ(N, c64(0)), c64(uint64_t(1) << 52), N);
     Value *M = rootSticky(N, NE);
-    Value *R = round({B.getFalse(), M, B.CreateSub(B.CreateAShr(E, 1), c32(29))}, F64);
-    R = select(B.CreateOr(isZero(X, F64), B.CreateICmpEQ(X, c64(F64.infBits()))), X, R);
-    Value *NaN = B.CreateOr(isNaN(X, F64),
-                            B.CreateAnd(signOf(X, F64), B.CreateNot(isZero(X, F64))));
-    return select(NaN, nanResult({X}, F64, F64), R);
+    Value *R = round({B.getFalse(), M, B.CreateSub(B.CreateAShr(E, 1), c32(29))}, Binary64);
+    R = select(B.CreateOr(isZero(X, Binary64), B.CreateICmpEQ(X, c64(Binary64.infBits()))), X, R);
+    Value *NaN = B.CreateOr(isNaN(X, Binary64),
+                            B.CreateAnd(signOf(X, Binary64), B.CreateNot(isZero(X, Binary64))));
+    return select(NaN, nanResult({X}, Binary64, Binary64), R);
   }
 
   /// A value of format In converted to format Out.
-  Value *convert(Value *X, Fmt In, Fmt Out) {
-    Value *R = In.P < Out.P && In.Bias < Out.Bias ? widenExact(X, In, Out)
-                                                  : round(unpack(X, In), Out);
-    Value *Inf = B.CreateOr(c64(Out.infBits()),
-                            signBitIf(signOf(X, In), Out));
+  Value *convert(Value *X, Format In, Format Out) {
+    Value *R = In.Precision < Out.Precision && In.Bias < Out.Bias
+                   ? widenExact(X, In, Out)
+                   : round(unpack(X, In), Out);
+    Value *Inf = B.CreateOr(c64(Out.infBits()), signBitIf(signOf(X, In), Out));
     R = select(isInf(X, In), Inf, R);
     return select(isNaN(X, In), nanResult({X}, In, Out), R);
   }
@@ -1528,18 +1510,18 @@ public:
   /// Finite X of format In in the wider format Out, which holds it exactly:
   /// the exponent rebiased and the fraction shifted, a denormal normalized
   /// (its leading one moved to the implicit bit).
-  Value *widenExact(Value *X, Fmt In, Fmt Out) {
-    Value *Exp = B.CreateAnd(B.CreateLShr(X, In.P - 1), c64(In.expAll()));
+  Value *widenExact(Value *X, Format In, Format Out) {
+    Value *Exp = B.CreateAnd(B.CreateLShr(X, In.Precision - 1), c64(In.expMask()));
     Value *Frac = B.CreateAnd(X, c64(In.fracMask()));
     Value *Denormal = B.CreateICmpEQ(Exp, c64(0));
     Value *Clz = B.CreateBinaryIntrinsic(Intrinsic::ctlz, Frac, B.getFalse());
-    Value *Sh = select(Denormal, B.CreateSub(Clz, c64(64 - In.P)), c64(0));
+    Value *Sh = select(Denormal, B.CreateSub(Clz, c64(64 - In.Precision)), c64(0));
     Value *E = B.CreateAdd(B.CreateSub(Exp, Sh),
                            c64(Out.Bias - In.Bias));
     E = B.CreateAdd(E, B.CreateZExt(Denormal, I64));
     Value *M = B.CreateAnd(B.CreateShl(Frac, Sh), c64(In.fracMask()));
-    Value *R = B.CreateOr(B.CreateShl(E, Out.P - 1),
-                          B.CreateShl(M, Out.P - In.P));
+    Value *R = B.CreateOr(B.CreateShl(E, Out.Precision - 1),
+                          B.CreateShl(M, Out.Precision - In.Precision));
     R = select(isZero(X, In), c64(0), R);
     return B.CreateOr(R, signBitIf(signOf(X, In), Out));
   }
@@ -1550,19 +1532,19 @@ public:
                         : B.getFalse();
     Value *Mag = Signed ? select(Neg, B.CreateNeg(V), V) : V;
     Value *M = N < 64 ? B.CreateZExt(Mag, I64) : Mag;
-    return round({Neg, M, c32(0)}, F64);
+    return round({Neg, M, c32(0)}, Binary64);
   }
 
   /// X truncated toward zero to an integer of the type Ty, saturated (NaN
   /// gives 0).
   Value *toInt(Value *X, Type *Ty, bool Signed) {
     unsigned N = Ty->getIntegerBitWidth();
-    Term T = widen(unpack(X, F64));
+    Term T = widen(unpack(X, Binary64));
     Value *E = T.E;
     Value *Big = B.CreateICmpSGT(E, c32(int(N)));
-    Value *V = select(B.CreateICmpSGE(E, c32(0)),
-                      shl(T.M, umin(E, c32(127))),
-                      lshr(T.M, B.CreateNeg(B.CreateBinaryIntrinsic(Intrinsic::smin, E, c32(0)))));
+    Value *V = select(B.CreateICmpSGE(E, c32(0)), shl(T.M, umin(E, c32(127))),
+                      lshr(T.M, B.CreateNeg(B.CreateBinaryIntrinsic(
+                                    Intrinsic::smin, E, c32(0)))));
     APInt Max = Signed ? APInt::getSignedMaxValue(N) : APInt::getMaxValue(N);
     APInt MinMag = Signed ? APInt::getOneBitSet(N, N - 1) : APInt(N, 0);
     Value *MaxV = ConstantInt::get(I128, Max.zext(128));
@@ -1573,7 +1555,7 @@ public:
     R = select(T.Sign, B.CreateNeg(R), R);
     if (!Signed)
       R = select(T.Sign, ConstantInt::get(Ty, 0), R);
-    return select(isNaN(X, F64), ConstantInt::get(Ty, 0), R);
+    return select(isNaN(X, Binary64), ConstantInt::get(Ty, 0), R);
   }
 
   enum Integral { Floor, Ceil, Trunc, Nearest, Even, Away };
@@ -1586,11 +1568,11 @@ public:
   std::pair<Value *, Value *> integralFast(Value *X, Integral Mode) {
     Value *E = expField(X);
     Value *Neg = B.CreateICmpSLT(X, c64(0));
-    Value *Sign = B.CreateAnd(X, c64(F64.signBit()));
-    Value *Mag = magnitude(X, F64);
+    Value *Sign = B.CreateAnd(X, c64(Binary64.signBit()));
+    Value *Mag = magnitude(X, Binary64);
     // 1 <= |X| < 2^52: K = 1075 - E fraction bits (1 to 52)
-    Value *EC = umin(B.CreateBinaryIntrinsic(Intrinsic::umax, E, c32(F64.Bias)), c32(F64.Bias + 51));
-    Value *K = B.CreateZExt(B.CreateSub(c32(F64.Bias + 52), EC), I64);
+    Value *EC = umin(B.CreateBinaryIntrinsic(Intrinsic::umax, E, c32(Binary64.Bias)), c32(Binary64.Bias + 51));
+    Value *K = B.CreateZExt(B.CreateSub(c32(Binary64.Bias + 52), EC), I64);
     Value *Unit = B.CreateShl(c64(1), K);
     Value *Mask = B.CreateSub(Unit, c64(1));
     Value *Frac = B.CreateAnd(X, Mask);
@@ -1636,12 +1618,12 @@ public:
     else if (Mode == Ceil)
       One = c64(0x3ff0000000000000ULL);
     Value *Small = select(SmallOne, One, Sign);
-    Value *R = select(B.CreateICmpUGE(E, c32(F64.Bias + 52)), X,
-                      select(B.CreateICmpULT(E, c32(F64.Bias)), Small, Mid));
-    return {R, B.CreateNot(isNaN(X, F64))};
+    Value *R = select(B.CreateICmpUGE(E, c32(Binary64.Bias + 52)), X,
+                      select(B.CreateICmpULT(E, c32(Binary64.Bias)), Small, Mid));
+    return {R, B.CreateNot(isNaN(X, Binary64))};
   }
   Value *integral(Value *X, Integral Mode) {
-    Term T = unpack(X, F64);
+    Term T = unpack(X, Binary64);
     Value *NE = B.CreateNeg(B.CreateBinaryIntrinsic(Intrinsic::smin, T.E, c32(0)));
     Value *Q = lshr(T.M, NE);
     Value *Rem = B.CreateSub(T.M, shl(Q, NE));
@@ -1678,23 +1660,23 @@ public:
       break;
     }
     Q = B.CreateAdd(Q, B.CreateZExt(Inc, I64));
-    Value *R = round({T.Sign, Q, c32(0)}, F64);
+    Value *R = round({T.Sign, Q, c32(0)}, Binary64);
     // Values of at least 2^52 are integers.
-    Value *Integer = B.CreateICmpUGE(magnitude(X, F64), c64(uint64_t(1075) << 52));
+    Value *Integer = B.CreateICmpUGE(magnitude(X, Binary64), c64(uint64_t(1075) << 52));
     R = select(Integer, X, R);
-    return select(isNaN(X, F64), nanResult({X}, F64, F64), R);
+    return select(isNaN(X, Binary64), nanResult({X}, Binary64, Binary64), R);
   }
 
   /// A signed integer whose order is that of the non-NaN values, with -0 and
   /// +0 equal (or -0 below +0 with ZeroOrder).
   Value *orderKey(Value *X, bool ZeroOrder) {
-    Value *Mag = magnitude(X, F64);
+    Value *Mag = magnitude(X, Binary64);
     Value *Neg = ZeroOrder ? B.CreateNot(Mag) : B.CreateNeg(Mag);
-    return select(signOf(X, F64), Neg, Mag);
+    return select(signOf(X, Binary64), Neg, Mag);
   }
 
   Value *compare(CmpInst::Predicate P, Value *X, Value *Y) {
-    Value *Uno = B.CreateOr(isNaN(X, F64), isNaN(Y, F64));
+    Value *Uno = B.CreateOr(isNaN(X, Binary64), isNaN(Y, Binary64));
     Value *KX = orderKey(X, false), *KY = orderKey(Y, false);
     Value *R;
     switch (P) {
@@ -1739,33 +1721,36 @@ public:
 
   /// minnum, maxnum and the IEEE 754-2019 minimum, maximum, minimumNumber
   /// and maximumNumber.
-  Value *minMax(Value *X, Value *Y, bool Min, bool PropagateNaN, bool ZeroOrder) {
+  Value *minMax(Value *X, Value *Y, bool Min, bool PropagateNaN,
+                bool ZeroOrder) {
     Value *KX = orderKey(X, ZeroOrder), *KY = orderKey(Y, ZeroOrder);
     Value *PickX = Min ? B.CreateICmpSLE(KX, KY) : B.CreateICmpSGE(KX, KY);
     Value *R = select(PickX, X, Y);
-    Value *XNaN = isNaN(X, F64), *YNaN = isNaN(Y, F64);
+    Value *XNaN = isNaN(X, Binary64), *YNaN = isNaN(Y, Binary64);
     if (PropagateNaN)
-      return select(B.CreateOr(XNaN, YNaN), nanResult({X, Y}, F64, F64), R);
+      return select(B.CreateOr(XNaN, YNaN),
+                    nanResult({X, Y}, Binary64, Binary64), R);
     R = select(XNaN, Y, select(YNaN, X, R));
-    return select(B.CreateAnd(XNaN, YNaN), nanResult({X, Y}, F64, F64), R);
+    return select(B.CreateAnd(XNaN, YNaN),
+                  nanResult({X, Y}, Binary64, Binary64), R);
   }
 
   Value *isFPClass(Value *X, uint64_t Mask) {
-    Value *Sign = signOf(X, F64);
-    Value *Mag = magnitude(X, F64);
+    Value *Sign = signOf(X, Binary64);
+    Value *Mag = magnitude(X, Binary64);
     Value *R = B.getFalse();
     auto Add = [&](unsigned Test, Value *C) {
       if (Mask & Test)
         R = B.CreateOr(R, C);
     };
-    Value *SNaN = B.CreateAnd(isNaN(X, F64),
-                              B.CreateICmpEQ(B.CreateAnd(X, c64(F64.quietBit())), c64(0)));
-    Value *QNaN = B.CreateAnd(isNaN(X, F64), B.CreateNot(SNaN));
-    Value *Inf = isInf(X, F64);
-    Value *Zero = isZero(X, F64);
-    Value *Sub = B.CreateAnd(B.CreateNot(Zero), B.CreateICmpULT(Mag, c64(F64.fracMask() + 1)));
-    Value *Normal = B.CreateAnd(B.CreateICmpUGE(Mag, c64(F64.fracMask() + 1)),
-                                B.CreateICmpULT(Mag, c64(F64.infBits())));
+    Value *SNaN = B.CreateAnd(isNaN(X, Binary64),
+                              B.CreateICmpEQ(B.CreateAnd(X, c64(Binary64.quietBit())), c64(0)));
+    Value *QNaN = B.CreateAnd(isNaN(X, Binary64), B.CreateNot(SNaN));
+    Value *Inf = isInf(X, Binary64);
+    Value *Zero = isZero(X, Binary64);
+    Value *Sub = B.CreateAnd(B.CreateNot(Zero), B.CreateICmpULT(Mag, c64(Binary64.fracMask() + 1)));
+    Value *Normal = B.CreateAnd(B.CreateICmpUGE(Mag, c64(Binary64.fracMask() + 1)),
+                                B.CreateICmpULT(Mag, c64(Binary64.infBits())));
     Value *Pos = B.CreateNot(Sign);
     Add(fcSNan, SNaN);
     Add(fcQNan, QNaN);
@@ -1787,12 +1772,12 @@ static bool isDouble(const Value *V) {
   return V->getType()->isDoubleTy();
 }
 
-static Fmt formatOf(Type *Ty) {
+static Format formatOf(Type *Ty) {
   if (Ty->isFloatTy())
-    return F32;
+    return Binary32;
   if (Ty->isBFloatTy())
-    return BF16;
-  return F16;
+    return BFloat16;
+  return Binary16;
 }
 
 bool AGX::isDoubleArithmetic(const Instruction &I) {
@@ -1853,8 +1838,8 @@ bool AGX::isDoubleArithmetic(const Instruction &I) {
 Value *AGX::buildSoftFMA(IRBuilderBase &B, Value *X, Value *Y, Value *Z,
                          Value *Rounding, bool CanonicalNaN) {
   Type *Ty = X->getType();
-  Fmt F = Ty->isDoubleTy() ? F64 : formatOf(Ty);
-  Type *IntTy = B.getIntNTy(F.W);
+  Format F = Ty->isDoubleTy() ? Binary64 : formatOf(Ty);
+  Type *IntTy = B.getIntNTy(F.Width);
   auto Bits = [&](Value *V) {
     return B.CreateZExt(B.CreateBitCast(V, IntTy), B.getInt64Ty());
   };
@@ -1985,7 +1970,7 @@ static std::pair<Value *, Value *> fastArith(Instruction &I, SoftDouble &SD,
   }
   if (Mul)
     return SD.mulFast(X, Y, XOk, YOk);
-  return SD.addFast(X, Sub ? B.CreateXor(Y, SD.c64(F64.signBit())) : Y,
+  return SD.addFast(X, Sub ? B.CreateXor(Y, SD.c64(Binary64.signBit())) : Y,
                     XOk && YOk);
 }
 
@@ -2053,23 +2038,22 @@ Value *AGX::lowerDoubleArithmetic(Instruction &I, Value *Rounding,
       break;
     }
     auto [Fast, Valid] = SD.divFast(X, Y);
-    R = Dbl(WithSlow(Fast, Valid, [&](SoftDouble &Slow) {
-      return Slow.div(X, Y);
-    }));
+    R = Dbl(WithSlow(Fast, Valid,
+                     [&](SoftDouble &Slow) { return Slow.div(X, Y); }));
     break;
   }
   case Instruction::FRem:
     R = Dbl(fmodBits(I, B, Bits(0), Bits(1), CanonicalNaN));
     break;
   case Instruction::FNeg:
-    R = Dbl(B.CreateXor(Bits(0), SD.c64(F64.signBit())));
+    R = Dbl(B.CreateXor(Bits(0), SD.c64(Binary64.signBit())));
     break;
   case Instruction::FPExt: {
     Type *SrcTy = I.getOperand(0)->getType();
-    Fmt In = formatOf(SrcTy);
+    Format In = formatOf(SrcTy);
     Value *X = Bits(0);
     if (!UseFast || !(SrcTy->isHalfTy() || SrcTy->isFloatTy())) {
-      R = Dbl(SD.convert(X, In, F64));
+      R = Dbl(SD.convert(X, In, Binary64));
       break;
     }
     // A half: the float conversion is exact for every finite half (its
@@ -2083,25 +2067,25 @@ Value *AGX::lowerDoubleArithmetic(Instruction &I, Value *Rounding,
     }
     auto [FastBits, Valid] = SD.extFast(FloatBits);
     R = Dbl(WithSlow(FastBits, Valid, [&](SoftDouble &Slow) {
-      return Slow.convert(X, In, F64);
+      return Slow.convert(X, In, Binary64);
     }));
     break;
   }
   case Instruction::FPTrunc: {
     Type *Ty = I.getType();
-    Fmt Out = formatOf(Ty);
+    Format Out = formatOf(Ty);
     Value *X = Bits(0);
     Value *V;
     if (UseFast && (Ty->isHalfTy() || Ty->isBFloatTy() || Ty->isFloatTy())) {
       auto [FastBits, Valid] =
           Ty->isFloatTy() ? SD.truncFast(X) : SD.truncFastTo(X, Out);
       V = WithSlow(FastBits, Valid, [&](SoftDouble &Slow) {
-        return Slow.convert(X, F64, Out);
+        return Slow.convert(X, Binary64, Out);
       });
     } else {
-      V = SD.convert(X, F64, Out);
+      V = SD.convert(X, Binary64, Out);
     }
-    R = B.CreateBitCast(B.CreateTrunc(V, B.getIntNTy(Out.W)), Ty);
+    R = B.CreateBitCast(B.CreateTrunc(V, B.getIntNTy(Out.Width)), Ty);
     break;
   }
   case Instruction::SIToFP:
@@ -2177,11 +2161,11 @@ Value *AGX::lowerDoubleArithmetic(Instruction &I, Value *Rounding,
       break;
     }
     case Intrinsic::fabs:
-      R = Dbl(SD.magnitude(Bits(0), F64));
+      R = Dbl(SD.magnitude(Bits(0), Binary64));
       break;
     case Intrinsic::copysign:
-      R = Dbl(B.CreateOr(SD.magnitude(Bits(0), F64),
-                         B.CreateAnd(Bits(1), SD.c64(F64.signBit()))));
+      R = Dbl(B.CreateOr(SD.magnitude(Bits(0), Binary64),
+                         B.CreateAnd(Bits(1), SD.c64(Binary64.signBit()))));
       break;
     case Intrinsic::minnum:
     case Intrinsic::maxnum:
@@ -2212,7 +2196,7 @@ Value *AGX::lowerDoubleArithmetic(Instruction &I, Value *Rounding,
         // integralFast is right but for a NaN (Valid), whose result is the
         // NaN quieted: a select, not the general integral() behind a branch.
         if (AGXSoftF64IntegralNaNSelect)
-          R = Dbl(SD.select(Valid, FastBits, SD.nanResult({X}, F64, F64)));
+          R = Dbl(SD.select(Valid, FastBits, SD.nanResult({X}, Binary64, Binary64)));
         else
           R = Dbl(WithSlow(FastBits, Valid, [&](SoftDouble &Slow) {
             return Slow.integral(X, Mode);
@@ -2224,7 +2208,7 @@ Value *AGX::lowerDoubleArithmetic(Instruction &I, Value *Rounding,
     }
     case Intrinsic::canonicalize: {
       Value *X = Bits(0);
-      R = Dbl(SD.select(SD.isNaN(X, F64), SD.nanResult({X}, F64, F64), X));
+      R = Dbl(SD.select(SD.isNaN(X, Binary64), SD.nanResult({X}, Binary64, Binary64), X));
       break;
     }
     case Intrinsic::is_fpclass:
