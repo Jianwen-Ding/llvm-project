@@ -78,13 +78,6 @@ static cl::opt<bool> AGXSignBitCompares(
 
 bool llvm::AGX::signBitCompares() { return AGXSignBitCompares; }
 
-static cl::opt<bool> AGXShl16Halves(
-    "agx-shl16-halves", cl::init(true), cl::Hidden,
-    cl::desc("x << 16 as x's low half under a zero half (two moves), not a "
-             "bfi (the shared unit's)"));
-
-bool llvm::AGX::shl16Halves() { return AGXShl16Halves; }
-
 static cl::opt<bool> AGXSignSplatCompares(
     "agx-sign-splat-compares", cl::init(true), cl::Hidden,
     cl::desc("With -agx-uniform-constants, x >> 31 (arithmetic) as icmpsel "

@@ -143,12 +143,6 @@ static Value *genericPointer(Instruction &I) {
   return P && P->getType()->getPointerAddressSpace() == Generic ? P : nullptr;
 }
 
-static cl::opt<bool> AGXGenericDeviceProvenance(
-    "agx-generic-device-provenance", cl::init(true), cl::Hidden,
-    cl::desc("Test a generic access only for the memories its pointer can "
-             "name (from where it comes from and, for called functions, what "
-             "their callers pass), and not at all when that is one memory"));
-
 static cl::opt<unsigned> AGXGenericGroupMax(
     "agx-generic-group-max", cl::init(64), cl::Hidden,
     cl::desc("Most instructions from the first to the last of a run of generic "
@@ -542,8 +536,7 @@ bool AGXLowerGenericAddresses::runOnFunction(Function &F) {
   // (at the first function, before any function's casts are lowered)
   if (agxExperimentalLeafCallsEnabled() && !Scanned) {
     scanModule(*F.getParent());
-    if (AGXGenericDeviceProvenance)
-      computeParamKinds(*F.getParent());
+    computeParamKinds(*F.getParent());
   }
   bool Called = agxExperimentalLeafCallsEnabled() &&
                 F.getCallingConv() != CallingConv::AGX_KERNEL;
@@ -602,46 +595,44 @@ bool AGXLowerGenericAddresses::runOnFunction(Function &F) {
   // time (tagKey), to test once for all of them.
   DenseMap<const Instruction *, unsigned> AccessKinds;
   SmallVector<SmallVector<Instruction *, 8>, 8> Groups;
-  if (AGXGenericDeviceProvenance) {
-    AddressKinds Kinds(ParamKinds);
-    for (Instruction &I : instructions(F))
-      if (Value *P = genericPointer(I))
-        AccessKinds[&I] = Kinds.of(P);
-    if (AGXGenericGroupMax)
-      for (BasicBlock &BB : F) {
-        SmallVector<Instruction *, 8> Run;
-        TagKey RunKey;
-        unsigned Since = 0;
-        auto End = [&]() {
-          if (Run.size() > 1)
-            Groups.push_back(Run);
-          Run.clear();
-        };
-        for (Instruction &I : BB) {
-          if (!Run.empty() && ++Since > AGXGenericGroupMax)
-            End();
-          if (Value *P = genericPointer(I)) {
-            unsigned K = AccessKinds.lookup(&I);
-            if (SpacesOf(&I, K).size() > 1) {
-              TagKey Key = tagKey(P, K, Kinds);
-              if (Run.empty() || !(Key == RunKey)) {
-                End();
-                RunKey = std::move(Key);
-                Since = 0;
-              }
-              Run.push_back(&I);
-              continue;
+  AddressKinds Kinds(ParamKinds);
+  for (Instruction &I : instructions(F))
+    if (Value *P = genericPointer(I))
+      AccessKinds[&I] = Kinds.of(P);
+  if (AGXGenericGroupMax)
+    for (BasicBlock &BB : F) {
+      SmallVector<Instruction *, 8> Run;
+      TagKey RunKey;
+      unsigned Since = 0;
+      auto End = [&]() {
+        if (Run.size() > 1)
+          Groups.push_back(Run);
+        Run.clear();
+      };
+      for (Instruction &I : BB) {
+        if (!Run.empty() && ++Since > AGXGenericGroupMax)
+          End();
+        if (Value *P = genericPointer(I)) {
+          unsigned K = AccessKinds.lookup(&I);
+          if (SpacesOf(&I, K).size() > 1) {
+            TagKey Key = tagKey(P, K, Kinds);
+            if (Run.empty() || !(Key == RunKey)) {
+              End();
+              RunKey = std::move(Key);
+              Since = 0;
             }
+            Run.push_back(&I);
+            continue;
           }
-          // (what cannot be copied into the branches of the test)
-          auto *CB = dyn_cast<CallBase>(&I);
-          if (I.isTerminator() || isa<PHINode, AllocaInst>(I) ||
-              I.getType()->isTokenTy() || (CB && CB->isConvergent()))
-            End();
         }
-        End();
+        // (what cannot be copied into the branches of the test)
+        auto *CB = dyn_cast<CallBase>(&I);
+        if (I.isTerminator() || isa<PHINode, AllocaInst>(I) ||
+            I.getType()->isTokenTy() || (CB && CB->isConvergent()))
+          End();
       }
-  }
+      End();
+    }
 
   LLVMContext &Ctx = F.getContext();
   Type *I64 = Type::getInt64Ty(Ctx), *I32 = Type::getInt32Ty(Ctx);

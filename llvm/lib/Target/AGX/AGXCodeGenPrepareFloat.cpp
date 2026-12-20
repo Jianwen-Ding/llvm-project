@@ -1536,11 +1536,6 @@ PreservedAnalyses AGXMarkExpsBelowMaxPass::run(Function &F,
   return PreservedAnalyses::all();
 }
 
-static cl::opt<bool> AGXReciprocalAboveOne(
-    "agx-reciprocal-above-one", cl::init(true), cl::Hidden,
-    cl::desc("1 / (e^x + c), c >= 1, as the reciprocal step without the "
-             "division's scaling and NaN select"));
-
 static cl::opt<bool> AGXReciprocalAboveOneNonNegative(
     "agx-reciprocal-above-one-non-negative", cl::init(true), cl::Hidden,
     cl::desc("1 / (a + c) and 1 / fma(k, a, c), a never below 0, k > 0, "
@@ -1645,8 +1640,6 @@ bool AGXCGP::tanhPlusOnes(Function &F) {
 }
 
 static bool reciprocalsAboveOne(Function &F) {
-  if (!AGXReciprocalAboveOne)
-    return false;
   using namespace PatternMatch;
   auto IsExp = [](Intrinsic::ID ID) {
     return ID == Intrinsic::exp || ID == Intrinsic::exp2 ||

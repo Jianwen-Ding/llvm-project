@@ -117,11 +117,6 @@ static bool foldableOffset(Value *Off, unsigned ElemLog2, unsigned Extra,
   return true;
 }
 
-static cl::opt<bool> SplitRowIndex(
-    "agx-split-row-index", cl::init(true), cl::Hidden,
-    cl::desc("Address base + ((X + ext(i32 y)) << s) as the base "
-             "base + (X << s) and the 32-bit index y"));
-
 /// V = X + ext(i32 y), X not a constant (constant offsets fold as they are).
 static bool matchRowColumn(Value *V, Value *&X, Value *&E) {
   auto *Add = dyn_cast<BinaryOperator>(V);
@@ -141,8 +136,6 @@ static bool matchRowColumn(Value *V, Value *&X, Value *&E) {
 /// Rewrites the row + column device addresses of F's loads and stores (see
 /// the file comment), in place of the address instruction.
 static bool splitRowIndices(Function &F) {
-  if (!SplitRowIndex)
-    return false;
   SmallVector<Instruction *, 16> Ptrs;
   SmallPtrSet<Value *, 16> Seen;
   for (Instruction &I : instructions(F)) {

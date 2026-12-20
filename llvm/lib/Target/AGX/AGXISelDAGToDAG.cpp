@@ -27,11 +27,6 @@
 
 using namespace llvm;
 
-static cl::opt<bool> FoldFrameOffsets(
-    "agx-fold-frame-offsets", cl::init(true), cl::Hidden,
-    cl::desc("A stack object's address plus a constant as one move "
-             "(FRAME_ADDR_OFF)"));
-
 #define DEBUG_TYPE "agx-isel"
 #define PASS_NAME "AGX DAG->DAG Pattern Instruction Selection"
 
@@ -866,11 +861,6 @@ bool AGXDAGToDAGISel::trySelectShift64(SDNode *N) {
   return true;
 }
 
-static cl::opt<bool> FoldConstantChains(
-    "agx-fold-constant-address-chains", cl::init(true), cl::Hidden,
-    cl::desc("A device address (b + c1) + c2 takes b with c1 + c2 as its "
-             "immediate even where b + c1 has other uses"));
-
 static cl::opt<bool> ExtendedShiftIndices(
     "agx-extended-shift-indices", cl::init(true), cl::Hidden,
     cl::desc("A 64-bit device address index zext(x << c) with nuw, or "
@@ -903,8 +893,7 @@ bool AGXDAGToDAGISel::SelectDeviceAddr(SDValue Addr, unsigned ElemLog2,
         // (b + c1) + c2 with b + c1 used elsewhere too (the combiner folds
         // only a single use): b and c1 + c2, without the 64-bit add for
         // this access.
-        while (FoldConstantChains &&
-               (B.getOpcode() == ISD::ADD ||
+        while ((B.getOpcode() == ISD::ADD ||
                 (B.getOpcode() == ISD::OR && B->getFlags().hasDisjoint())) &&
                isa<ConstantSDNode>(B.getOperand(1))) {
           int64_t Sum = Off + B.getConstantOperandAPInt(1).getSExtValue();

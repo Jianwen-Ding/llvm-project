@@ -58,10 +58,6 @@ using namespace llvm;
 
 #define DEBUG_TYPE "agx-target-machine"
 
-static cl::opt<bool> AGXPruneBeforeInline(
-    "agx-prune-before-inline", cl::init(true), cl::Hidden,
-    cl::desc("Prune unreachable AGX device functions before forced inlining"));
-
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAGXTarget() {
   RegisterTargetMachine<AGXTargetMachine> X(getTheAGXTarget());
   PassRegistry &PR = *PassRegistry::getPassRegistry();
@@ -373,11 +369,6 @@ static cl::opt<unsigned> AGXSchedCoreStoreCut(
              "store for every two device loads or more, counting the stores "
              "with the loads, at this cut in tenths (0: never)"));
 
-static cl::opt<bool> AGXSchedKnownGrid(
-    "agx-sched-known-grid", cl::init(true), cl::Hidden,
-    cl::desc("Keep a schedule whose registers still let every SIMD-group of "
-             "a known grid reside on one core"));
-
 static cl::opt<bool> AGXOriginalOrderLoadsFirst(
     "agx-sched-original-order-loads-first", cl::init(true), cl::Hidden,
     cl::desc("A region kept in its original order, without barriers or "
@@ -648,7 +639,7 @@ public:
                       << " instrs " << Index.size() << " groups "
                       << CoreGroups(Before) << " -> " << CoreGroups(After)
                       << " threads " << Threads << " core " << Core << "\n");
-    if (AGXSchedKnownGrid && (Threads || Core)) {
+    if (Threads || Core) {
       const Function &Fn = MF.getFunction();
       unsigned TG =
           Fn.getFnAttributeAsParsedInteger("agx-max-threads-per-threadgroup", 0);
@@ -882,21 +873,16 @@ static cl::opt<bool> AGXNonNegativeSignSplats(
              "register ranges as 0"));
 
 namespace {
-/// Straight-line strength reduction, n-ary reassociation and the CSE after
-/// them, on functions of at most AGXStraightLineSRMaxInstructions
-/// instructions. Their scalar evolution of a kernel with millions of
-/// instructions (Blender Cycles' shade_shadow, everything inlined) took
-/// gigabytes, for address arithmetic sharing meant for unrolled tiles.
-static cl::opt<bool> AGXMergedIndexChains(
-    "agx-merged-index-chains", cl::init(true), cl::Hidden,
-    cl::desc("a device access at a chain of geps whose indices sum below "
-             "2^32 as one 32-bit index"));
-
 static cl::opt<bool> AGXFarOffsetIndices(
     "agx-far-offset-indices", cl::init(true), cl::Hidden,
     cl::desc("a device address's constant offset past the immediate index as "
              "a 32-bit index add"));
 
+/// Straight-line strength reduction, n-ary reassociation and the CSE after
+/// them, on functions of at most AGXStraightLineSRMaxInstructions
+/// instructions. Their scalar evolution of a kernel with millions of
+/// instructions (Blender Cycles' shade_shadow, everything inlined) took
+/// gigabytes, for address arithmetic sharing meant for unrolled tiles.
 class AGXStraightLineSRPass : public FunctionPass {
   TargetMachine *TM;
   unsigned Level;
@@ -964,8 +950,7 @@ public:
     }
     if (AGXFarOffsetIndices)
       Changed |= farOffsetIndices(F);
-    if (AGXMergedIndexChains)
-      Changed |= mergedIndexChains(F);
+    Changed |= mergedIndexChains(F);
     AGX::removeSpecialRegisterRanges(Ranged);
     return Changed;
   }
@@ -1167,8 +1152,7 @@ void AGXPassConfig::addIRPasses() {
   addPass(createAGXAlwaysInlinePass());
   // Internalization can leave entire unused call chains alive: the inliner
   // otherwise expands their bodies before discovering they have no roots.
-  if (AGXPruneBeforeInline)
-    addPass(createGlobalDCEPass());
+  addPass(createGlobalDCEPass());
   addPass(createAlwaysInlinerLegacyPass());
   // Inlining non-callable wrappers can leave outlined leaves with no users.
   // Removing them before per-function codegen is material for large PTX

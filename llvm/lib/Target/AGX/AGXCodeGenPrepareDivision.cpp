@@ -1345,19 +1345,12 @@ bool AGXCGP::strideDivisions(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXNonNegXorDivisions(
-    "agx-nonneg-xor-divisions", cl::init(true), cl::Hidden,
-    cl::desc("sdiv of x ^ (x >>s (w - 1)) by a positive constant as the "
-             "udiv of its low w - 1 bits"));
-
 /// sdiv (x ^ (x >>s (w - 1))), c for c > 0 (a floor division's dividend,
 /// ~x for negative x, as opt makes MLIR's affine floordiv): the dividend's
 /// sign bit is 0, so it is udiv (v & (2^(w-1) - 1)), c, whose known zero top
 /// bit lets the unsigned magic multiply go without the signed quotient's
 /// rounding correction (one and against the correction's three) (L15-E292).
 bool AGXCGP::nonNegXorDivisions(Function &F) {
-  if (!AGXNonNegXorDivisions)
-    return false;
   using namespace PatternMatch;
   bool Changed = false;
   for (Instruction &I : make_early_inc_range(instructions(F))) {
@@ -1379,19 +1372,12 @@ bool AGXCGP::nonNegXorDivisions(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXFloorModulos(
-    "agx-floor-modulos", cl::init(true), cl::Hidden,
-    cl::desc("the floor modulo of srem by a positive constant through the "
-             "unsigned floor division"));
-
 /// r < 0 ? r + c : r for r = srem x, c (c > 0 not a power of two; MLIR's
 /// affine mod): x - c * floor(x / c), the floor quotient s ^ ((x ^ s) / c)
 /// with the non-negative x ^ s divided unsigned (E292), x frozen: the
 /// unsigned magic multiply instead of the signed one's correction, and no
 /// select (L15-E294).
 bool AGXCGP::floorModulos(Function &F) {
-  if (!AGXFloorModulos)
-    return false;
   using namespace PatternMatch;
   bool Changed = false;
   for (Instruction &I : make_early_inc_range(instructions(F))) {

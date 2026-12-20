@@ -49,11 +49,6 @@ using namespace llvm::AGX::softfp;
 
 #define DEBUG_TYPE "agx-soft-f64"
 
-static cl::opt<bool> AGXSoftF64FastPaths(
-    "agx-soft-f64-fast-paths", cl::init(true), cl::Hidden,
-    cl::desc("Double precision arithmetic rounded to nearest takes a short "
-             "path for normal operands and results"));
-
 // A short path is code beside the general one: a function with many double
 // operations (strict mode's exact texture sampler: ~2000 in one kernel) would
 // take 40% more memory to compile (544 -> 764 MB); it keeps the general code
@@ -1992,8 +1987,8 @@ Value *AGX::lowerDoubleArithmetic(Instruction &I, Value *Rounding,
   // Rounded to nearest (or truncating), operations have short paths; the
   // general code is then in a conditional block.
   auto *RoundC = dyn_cast<ConstantInt>(Rounding);
-  bool UseFast = AGXSoftF64FastPaths && FastPathsHere && RoundC &&
-                 RoundC->getZExtValue() == RoundNearestEven;
+  bool UseFast =
+      FastPathsHere && RoundC && RoundC->getZExtValue() == RoundNearestEven;
   auto WithSlow = [&](Value *FastV, Value *Valid, auto Build) {
     return withSlowPath(I, B, FastV, Valid, Build, Rounding, CanonicalNaN);
   };
@@ -2191,7 +2186,7 @@ Value *AGX::lowerDoubleArithmetic(Instruction &I, Value *Rounding,
       Value *X = Bits(0);
       // rint / nearbyint round in the current direction: nearest here only
       bool Directional = Mode == SoftDouble::Nearest;
-      if (AGXSoftF64FastPaths && FastPathsHere && (!Directional || UseFast)) {
+      if (FastPathsHere && (!Directional || UseFast)) {
         auto [FastBits, Valid] = SD.integralFast(X, Mode);
         // integralFast is right but for a NaN (Valid), whose result is the
         // NaN quieted: a select, not the general integral() behind a branch.
@@ -2729,7 +2724,7 @@ bool AGXSoftF64::runOnFunction(Function &F) {
   Value *Nearest = ConstantInt::get(Type::getInt32Ty(F.getContext()),
                                     RoundNearestEven);
   bool FastPaths = Worklist.size() <= AGXSoftF64FastPathsMax;
-  if (FastPaths && AGXSoftF64FastPaths && AGXSoftF64SlowRuns &&
+  if (FastPaths && AGXSoftF64SlowRuns &&
       lowerDoubleRuns(F, ST.hasCanonicalNaN())) {
     Changed = true;
     CollectWork();

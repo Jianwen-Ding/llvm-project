@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-quad-xor-shuffles=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A SIMD-group xor shuffle by 1, 2 or 3 stays in the lane's quad: the
 ; quad-group's, which issues in half the cycles (the M2 Max coverage
@@ -9,8 +8,6 @@
 ; CHECK: simd_shuffle_xor {{r[0-9]+}}, {{r[0-9]+}}, 4
 ; CHECK: quad_shuffle_xor {{r[0-9]+}}, {{r[0-9]+}}, 2
 ; CHECK: quad_shuffle_xor {{r[0-9]+}}, {{r[0-9]+}}, 1
-; OFF-LABEL: butterfly:
-; OFF-NOT: quad_shuffle_xor
 define agx_kernel void @butterfly(ptr addrspace(1) %p) {
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
   %q = getelementptr float, ptr addrspace(1) %p, i32 %t

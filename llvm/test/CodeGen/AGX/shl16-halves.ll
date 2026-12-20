@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-shl16-halves=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; x << 16 in a loop (a bfloat's widening, L15-E559): x's low half moved
 ; under a zero half that the preheader sets once and the loop carries
@@ -16,9 +15,6 @@
 ; CHECK-NOT: bfi
 ; CHECK-NOT: bitop 0101, r{{[0-9]+}}l, r{{[0-9]+}}l, 0
 ; CHECK: jmp_exec_any
-; OFF-LABEL: loop:
-; OFF: Loop Header
-; OFF: bfi r{{[0-9]+}}, 0, r{{[0-9]+}}, 16
 ; CHECK-LABEL: straight:
 ; CHECK: bfi r{{[0-9]+}}, 0, r{{[0-9]+}}, 16
 

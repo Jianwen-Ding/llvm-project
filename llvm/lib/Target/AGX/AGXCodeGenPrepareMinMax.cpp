@@ -45,11 +45,6 @@
 using namespace llvm;
 using namespace llvm::AGXCGP;
 
-static cl::opt<bool> AGXConvertedMinMaxNum(
-    "agx-converted-minmax-num", cl::init(true), cl::Hidden,
-    cl::desc("maximum / minimum whose only use is a float-to-integer "
-             "conversion (or another such) as maxnum / minnum"));
-
 /// fptosi / fptoui (maximum(a, b)) is fpto[su]i (maxnum(a, b)), and minimum
 /// likewise, through a chain of single-use maximums and minimums: where no
 /// operand is a NaN they are the same up to a zero's sign, which converts to
@@ -58,8 +53,6 @@ static cl::opt<bool> AGXConvertedMinMaxNum(
 /// maxnum / minnum clamps it takes (L15-E281). So does a select of a NaN
 /// constant into the conversion.
 bool AGXCGP::convertedMinMaxNum(Function &F) {
-  if (!AGXConvertedMinMaxNum)
-    return false;
   using namespace PatternMatch;
   SmallVector<Instruction *, 8> Work;
   for (Instruction &I : instructions(F))

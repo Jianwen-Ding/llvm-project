@@ -107,9 +107,6 @@ bool fieldBaseAnd();
 /// Whether x >> 31 (logical) is a compare-select of x < 0, not a bfeil
 /// (-agx-sign-bit-compares).
 bool signBitCompares();
-/// Whether x << 16 is x's low half under a zero half, not a bfi
-/// (-agx-shl16-halves).
-bool shl16Halves();
 /// Whether x >> 31 (arithmetic) is a compare-select of x < 0 with a uniform
 /// -1, with -agx-uniform-constants (-agx-sign-splat-compares).
 bool signSplatCompares();

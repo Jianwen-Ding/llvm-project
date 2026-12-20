@@ -1,7 +1,5 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -o /dev/null -print-after=agx-soft-f64 < %s 2>&1 | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -verify-machineinstrs < %s | FileCheck %s --check-prefix=ASM
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -o /dev/null -print-after=agx-soft-f64 -agx-soft-f64-fast-paths=false < %s 2>&1 \
-; RUN:   | FileCheck %s --check-prefix=GENERAL
 
 ; Double precision arithmetic becomes integer arithmetic on the bits, with
 ; 128-bit intermediate values; values that are only moved stay double.
@@ -44,12 +42,6 @@ define agx_kernel void @arith(ptr addrspace(1) %out, double %a, float %b) {
 ; CHECK: [[JOIN]]:
 ; CHECK-NEXT: phi i64
 ; CHECK: ret void
-; GENERAL-LABEL: @root(
-; GENERAL-NOT: br
-; GENERAL: call float @llvm.agx.rsqrt.f32
-; GENERAL: mul i64
-; GENERAL-NOT: br
-; GENERAL: ret void
 define agx_kernel void @root(ptr addrspace(1) %out, double %a) {
   %r = call double @llvm.sqrt.f64(double %a)
   store double %r, ptr addrspace(1) %out

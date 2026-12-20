@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-reciprocal-above-one=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-reciprocal-finite-exp=0 < %s | FileCheck %s --check-prefix=SEL
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-reciprocal-sqrt=0 -agx-reciprocal-converted=0 < %s | FileCheck %s --check-prefix=OFF
 

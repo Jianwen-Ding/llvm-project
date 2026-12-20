@@ -516,8 +516,7 @@ def : Pat<(i32 (or (i32 (zext i16:$lo)), (and i32:$hi, (i32 -65536)))),
 // shared unit's (a bfloat's widening: L15-E559; outside loops, two moves for
 // the bfi, axpy_bf16 lost).
 def agx_shift16 : PatLeaf<(i32 imm), [{
-  return N->getZExtValue() == 16 && llvm::AGX::shl16Halves() && inLoop() &&
-         fewShl16();
+  return N->getZExtValue() == 16 && inLoop() && fewShl16();
 }]>;
 def : Pat<(i32 (shl i32:$a, agx_shift16)),
           (REG_SEQUENCE GPR32, (MOV_IMM16 0), lo16,
@@ -2220,7 +2219,7 @@ let isReMaterializable = 1 in
 def FRAME_ADDR_OFF : AGXALUPseudo<MOV_IMM32_g13, (outs GPR32:$dst),
                                   (ins i32imm:$imm, i32imm:$off), [],
                                   [WriteMovImm]>;
-def agx_frame_off : ImmLeaf<i32, [{ return FoldFrameOffsets && Imm > 0 && Imm < 4096; }]>;
+def agx_frame_off : ImmLeaf<i32, [{ return Imm > 0 && Imm < 4096; }]>;
 def : Pat<(i32 (add_like frameindex:$fi, agx_frame_off:$off)),
           (FRAME_ADDR_OFF (agx_to_tframeindex $fi), imm:$off)>;
 

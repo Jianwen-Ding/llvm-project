@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-sched-known-grid=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A region whose latency schedule needs more registers than its original
 ; order is reverted where that lowers the threads a threadgroup may have;
@@ -10,9 +9,6 @@
 ; CHECK-LABEL: sum16:
 ; CHECK-COUNT-6: device_load
 ; CHECK: wait
-; OFF-LABEL: sum16:
-; OFF: device_load
-; OFF-NEXT: wait
 define agx_kernel void @sum16(ptr addrspace(1) %p, ptr addrspace(1) %o) #0 {
   %t = call i32 @llvm.agx.thread.position.in.threadgroup.x()
   %b = mul i32 %t, 64

@@ -2501,11 +2501,6 @@ bool AGXTargetLowering::isLoadBitCastBeneficial(
   return TargetLowering::isLoadBitCastBeneficial(LoadVT, BitcastVT, DAG, MMO);
 }
 
-static cl::opt<bool> NarrowTruncatedOps(
-    "agx-narrow-truncated-dag-ops", cl::init(true), cl::Hidden,
-    cl::desc("The low half of a 64-bit add, sub, mul or shift left by a "
-             "constant, used only truncated, as a 32-bit operation"));
-
 /// trunc (op i64 a, b) -> op i32 (trunc a), (trunc b), for an arithmetic op
 /// whose low half depends only on the low halves of its operands, when every
 /// use of it is that truncation. A private or threadgroup address made from a generic
@@ -2517,7 +2512,7 @@ static SDValue narrowTruncatedOp(SDNode *N,
                                  TargetLowering::DAGCombinerInfo &DCI) {
   SDValue Op = N->getOperand(0);
   EVT VT = N->getValueType(0);
-  if (!NarrowTruncatedOps || VT != MVT::i32 || Op.getValueType() != MVT::i64)
+  if (VT != MVT::i32 || Op.getValueType() != MVT::i64)
     return SDValue();
   // (not and / or / xor: a 64-bit one is two 32-bit ALU operations, and the
   // generic combine makes (op (trunc a), (trunc b)) a truncated 64-bit op

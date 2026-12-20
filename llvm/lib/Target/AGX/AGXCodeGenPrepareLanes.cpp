@@ -953,11 +953,6 @@ bool AGXCGP::lowerMatrixFMA(Function &F, const AGXSubtarget &ST) {
   return !Calls.empty();
 }
 
-static cl::opt<bool> AGXRangedCompares(
-    "agx-ranged-compares", cl::init(true), cl::Hidden,
-    cl::desc("integer compares that the ranges of a lane or thread index "
-             "decide, folded"));
-
 /// The range of V through additions, subtractions and masks by constants,
 /// from the ranges ValueTracking gives its leaves (a SIMD lane's [0, 32)).
 static cl::opt<bool> AGXRangedComparesBounds(
@@ -1007,8 +1002,6 @@ static ConstantRange rangeThroughOffsets(Value *V, const SimplifyQuery &SQ,
 /// segment test lane - k < 32 once the offset k is a constant) that its
 /// range decides: the constant (L15-E300).
 bool AGXCGP::rangedCompares(Function &F) {
-  if (!AGXRangedCompares)
-    return false;
   using namespace PatternMatch;
   SimplifyQuery SQ(F.getDataLayout());
   // The special registers' ranges for the analysis only (taken off again,
@@ -1099,11 +1092,6 @@ bool AGXCGP::rangedCompares(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXOwnValueShifts(
-    "agx-own-value-shifts", cl::init(true), cl::Hidden,
-    cl::desc("a select of the own value where a SIMD-group shift by a "
-             "constant has no source lane, dropped"));
-
 /// select(lane < 32 - k, shuffle_down(v, k), v) and
 /// select(lane >= k, shuffle_up(v, k), v), k a constant in [1, 32): AIR's
 /// shifts leave the lanes without a source their own value (as
@@ -1111,8 +1099,6 @@ static cl::opt<bool> AGXOwnValueShifts(
 /// is the shuffle (a loop-written reduction's step once unrolled)
 /// (L15-E302).
 bool AGXCGP::ownValueShifts(Function &F) {
-  if (!AGXOwnValueShifts)
-    return false;
   using namespace PatternMatch;
   bool Changed = false;
   for (Instruction &I : make_early_inc_range(instructions(F))) {
@@ -1170,18 +1156,12 @@ static bool isQuadShuffleType(Type *Ty) {
                                Ty->getPrimitiveSizeInBits() == 32);
 }
 
-static cl::opt<bool> AGXQuadXorShuffles(
-    "agx-quad-xor-shuffles", cl::init(true), cl::Hidden,
-    cl::desc("a SIMD-group xor shuffle by 1, 2 or 3 as the quad-group's"));
-
 /// simd_shuffle_xor(v, m) for m in {1, 2, 3}: lane ^ m is in the lane's
 /// quad, so it is quad_shuffle_xor(v, m), which issues in half the cycles
 /// (the M2 Max coverage recordings: 1.04 against 2.0 per step, latency 3.9
 /// against 4.8): a butterfly's last two steps, a 2-D 2 x 2 exchange
 /// (L15-E304).
 bool AGXCGP::quadXorShuffles(Function &F) {
-  if (!AGXQuadXorShuffles)
-    return false;
   using namespace PatternMatch;
   bool Changed = false;
   for (Instruction &I : instructions(F)) {
@@ -1197,11 +1177,6 @@ bool AGXCGP::quadXorShuffles(Function &F) {
   }
   return Changed;
 }
-
-static cl::opt<bool> AGXQuadShifts(
-    "agx-quad-shifts", cl::init(true), cl::Hidden,
-    cl::desc("a SIMD-group shift by a constant within segments of 2 or 4 "
-             "lanes as the quad-group's"));
 
 /// The values of an integer expression of the SIMD lane alone at each of the
 /// 32 lanes, through the constant folding of its instructions, or none where
@@ -1263,8 +1238,6 @@ static std::optional<uint32_t> laneTruth(Value *Cond, const DataLayout &DL) {
 /// (L15-E305). The conditions are compared by their values at the 32 lanes,
 /// whatever their form (L15-E306).
 bool AGXCGP::quadShifts(Function &F) {
-  if (!AGXQuadShifts)
-    return false;
   const DataLayout &DL = F.getDataLayout();
   using namespace PatternMatch;
   // (through the casts of a 16-bit or float value's shuffle as i32)
