@@ -1440,10 +1440,6 @@ bool AGXTargetLowering::allowsMisalignedMemoryAccesses(
   return OK;
 }
 
-static cl::opt<bool> AGXByteVectorStores(
-    "agx-byte-vector-stores", cl::init(true), cl::Hidden,
-    cl::desc("Store 2 or 4 bytes with one device_store of the byte format"));
-
 SDValue AGXTargetLowering::lowerVectorStore(SDValue Op,
                                             SelectionDAG &DAG) const {
   auto *S = cast<StoreSDNode>(Op);
@@ -1452,7 +1448,7 @@ SDValue AGXTargetLowering::lowerVectorStore(SDValue Op,
   SDLoc DL(Op);
   // 2 or 4 bytes, naturally aligned (PTX st.v2.u8 / st.v4.u8): one access of
   // the byte format from 16-bit values
-  if (AGXByteVectorStores && (VT == MVT::v2i8 || VT == MVT::v4i8) &&
+  if ((VT == MVT::v2i8 || VT == MVT::v4i8) &&
       !S->isTruncatingStore() &&
       !S->isIndexed() && S->isSimple() &&
       S->getAddressSpace() == AGX::DEVICE_ADDRESS &&
@@ -2059,11 +2055,6 @@ static cl::opt<bool> SharedByteBias(
     cl::desc("signed bytes of one word through one xor of the word"),
     cl::init(true), cl::Hidden);
 
-static cl::opt<bool> Byte1Asr(
-    "agx-byte1-asr",
-    cl::desc("the signed byte 1 of a word as an asr of its low half"),
-    cl::init(true), cl::Hidden);
-
 /// Whether X is a word with two or more signed bytes taken from it (the
 /// shl / sra pairs and sign_extend_inregs of the type legalized sext of its
 /// <4 x i8>), or one already taken through x ^ 0x80808080.
@@ -2100,7 +2091,7 @@ static SDValue signedByteALU(SelectionDAG &DAG, const SDLoc &DL, SDValue X,
   auto C = [&](uint64_t V) { return DAG.getConstant(V, DL, MVT::i32); };
   // Byte 1: one asr of the low half by 8 (asr sign-extends its 16-bit
   // source), the shift a bfeil would take anyway, without the subtraction.
-  if (P == 8 && Byte1Asr)
+  if (P == 8)
     return DAG.getNode(ISD::SRA, DL, MVT::i32,
                        DAG.getNode(ISD::SIGN_EXTEND_INREG, DL, MVT::i32, X,
                                    DAG.getValueType(MVT::i16)),

@@ -50,11 +50,6 @@ static cl::opt<unsigned> AGXPointersAdvanceMin(
     cl::desc("Accesses a pointer needs for -agx-loop-pointers-advance-first "
              "(fewer wait less for the step's register than for its result)"));
 
-static cl::opt<bool> AGXPointersAdvanceLoadsOnly(
-    "agx-loop-pointers-advance-loads-only", cl::init(true), cl::Hidden,
-    cl::desc("-agx-loop-pointers-advance-first only for pointers no store "
-             "reads (a store reads its address late anyway: rowcopy_vec4)"));
-
 static cl::opt<unsigned> AGXPointersAdvanceMinStep(
     "agx-loop-pointers-advance-min-step", cl::init(4096), cl::Hidden,
     cl::desc("Bytes a pointer must step for -agx-loop-pointers-advance-first "
@@ -180,7 +175,7 @@ bool AGXAdvancePointersPass::runOnMachineFunction(MachineFunction &MF) {
           continue;
         auto Ops = accessOperands(*UI);
         if (!Ops || UI->getParent() != &MBB || U.getSubReg() ||
-            (AGXPointersAdvanceLoadsOnly && !UI->mayLoad()) ||
+            !UI->mayLoad() ||
             UI->getOperandNo(&U) != (*Ops)[1] ||
             !UI->getOperand((*Ops)[2]).isImm() ||
             !UI->getOperand((*Ops)[0]).isImm()) {

@@ -119,11 +119,6 @@ static cl::opt<unsigned> AliasVersioningSegmentMinStores(
     "agx-alias-versioning-segment-min-stores", cl::init(4), cl::Hidden,
     cl::desc("Device stores a straight-line run needs to be versioned"));
 
-static cl::opt<bool> AliasVersioningSegmentMath(
-    "agx-alias-versioning-segment-math", cl::init(true), cl::Hidden,
-    cl::desc("Apply -agx-alias-versioning-math-per-word to straight-line "
-             "runs too"));
-
 static cl::opt<bool> AliasVersioningDiffChecks(
     "agx-alias-versioning-diff-checks", cl::init(true), cl::Hidden,
     cl::desc("Check two ranges whose starts differ by the kernel's "
@@ -656,7 +651,7 @@ static bool versionRun(Instruction *First, Instruction *Last,
     }
   bool Reloading = 2 * Reloads >= Loads;
   LLVM_DEBUG(dbgs() << "  " << Reloads << " of " << Loads << " loads reload\n");
-  if (AliasVersioningSegmentMath && !Reloading) {
+  if (!Reloading) {
     auto [Words, Math] = work(RunInsts, DL);
     if (Words == 0 || Math > AliasVersioningMathPerWord * Words) {
       LLVM_DEBUG(dbgs() << "  math " << Math << " words " << Words << "\n");

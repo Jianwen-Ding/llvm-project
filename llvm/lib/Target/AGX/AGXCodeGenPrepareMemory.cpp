@@ -208,19 +208,12 @@ bool AGXCGP::forwardOwnSlots(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXMergeMaskedOrs(
-    "agx-merge-masked-ors", cl::init(true), cl::Hidden,
-    cl::desc("Merge the masked parts of one shifted value in an or tree "
-             "(byte permutes with constant selectors)"));
-
 /// An or tree (of 32-bit ors with one use) whose leaves are masked parts of
 /// a few shifted values, as a byte permute with a constant selector folds to
 /// (one leaf per byte): the leaves of one value and shift, (x op c) & m1 and
 /// (x op c) & m2, become one, (x op c) & (m1 | m2), which instruction
 /// selection then sees as a half of a register or a bit-field insert.
 bool AGXCGP::mergeMaskedOrs(Function &F) {
-  if (!AGXMergeMaskedOrs)
-    return false;
   using namespace PatternMatch;
   bool Changed = false;
   SmallVector<WeakVH, 16> Roots;

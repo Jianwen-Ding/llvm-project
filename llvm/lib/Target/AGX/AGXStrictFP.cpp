@@ -1179,11 +1179,6 @@ static thread_local SmallVector<Value *, 16> SPInvalid;
 /// split off later move along with the run.
 static thread_local DenseMap<const Value *, const Instruction *> GroupFast;
 
-static cl::opt<bool> GroupNormal(
-    "agx-ieee-group-normal", cl::init(true), cl::Hidden,
-    cl::desc("IEEE runs checked together: no denormal tests of the run's "
-             "results in the run"));
-
 static cl::opt<bool> Exp2FixNormal(
     "agx-ieee-exp2-fix-normal", cl::init(true), cl::Hidden,
     cl::desc("IEEE runs checked together: an approximate 2^x's bias fix "
@@ -1526,11 +1521,6 @@ static cl::opt<bool> GranSafeSingle(
     "agx-ieee-gran-safe-single", cl::init(true), cl::Hidden,
     cl::desc("Operations lowered one at a time (outside IEEE runs) also "
              "replace their result test with the load-group taint"));
-
-static cl::opt<bool> GranSafeOperands(
-    "agx-ieee-gran-safe-operands", cl::init(true), cl::Hidden,
-    cl::desc("An fma whose result test the taint stands for drops its "
-             "operands' denormal tests too"));
 
 /// The taint for operation I's condition at B (nullptr: I is not one whose
 /// result test the taint stands for; false in a run, whose check has it).
@@ -2617,10 +2607,8 @@ static bool lowerIEEE(Instruction &I) {
           // (multiples of 2^-126 while no tested load was tiny: the
           // thread's taint flag stands for the result test, and for the
           // operands' tests too, nonzero operands being at least 2^-126)
-          if (Value *T = granSafe(I, B)) {
-            Den = GranSafeOperands || isa<Constant>(Den) ? T : B.CreateOr(Den, T);
-            return orChained(B, Den);
-          }
+          if (Value *T = granSafe(I, B))
+            return orChained(B, T);
           // (an addend of at least 2^-126 in the run and a product of its
           // sign, zero included: |x y + z| >= |z|, never below the normal
           // range)
@@ -3228,11 +3216,6 @@ static cl::opt<unsigned> IEEEGroupLimit(
              "hardware results of a run of them, one unlikely branch to an "
              "exact recomputation of the whole run (1: one branch each)"));
 
-static cl::opt<bool> GroupExp2(
-    "agx-ieee-group-exp2", cl::init(true), cl::Hidden,
-    cl::desc("IEEE runs checked together take exp2 (its exponent add, the "
-             "run's exact path for a denormal result)"));
-
 static cl::opt<bool> GroupMinMax(
     "agx-ieee-group-minmax", cl::init(true), cl::Hidden,
     cl::desc("IEEE runs checked together take minnum / maxnum (and the "
@@ -3254,8 +3237,7 @@ static bool groupableIEEE(const Instruction &I) {
     break;
   }
   Intrinsic::ID ID = getIntrinsicID(I);
-  if ((ID == Intrinsic::exp2 || ID == Intrinsic::agx_exp2) && Exp2FastScale &&
-      GroupExp2)
+  if ((ID == Intrinsic::exp2 || ID == Intrinsic::agx_exp2) && Exp2FastScale)
     return true;
   if ((ID == Intrinsic::maxnum || ID == Intrinsic::minnum ||
        ID == Intrinsic::maximumnum || ID == Intrinsic::minimumnum) &&
@@ -3369,7 +3351,7 @@ static void lowerIEEEGroup(ArrayRef<Instruction *> Region,
     // (the members' hardware results, never denormal, are right where the
     // run's check passes: their operand checks in the run can go; not one
     // its lowering replaced, x + 0 say)
-    if (GroupNormal && FV == I && SPInvalid.size())
+    if (FV == I && SPInvalid.size())
       GroupFast[I] = Last;
     if (!SPInvalid.empty())
       Turn = (Turn + 1) % Bads.size();
@@ -3873,17 +3855,6 @@ static cl::opt<unsigned> TaintSpanMin(
     "agx-ieee-taint-span-min", cl::init(4), cl::Hidden,
     cl::desc("Fewest taint-only operations of a span for -agx-ieee-taint-spans"));
 
-static cl::opt<bool> TaintSpanExactTaint(
-    "agx-ieee-taint-span-exact-taint", cl::init(true), cl::Hidden,
-    cl::desc("-agx-ieee-taint-spans: the exact copy's operations still test "
-             "the taint (set there: their slow paths), not their own tests, "
-             "whose register pressure sets the kernel's"));
-
-static cl::opt<bool> TaintSpanExactSlow(
-    "agx-ieee-taint-span-exact-slow", cl::init(true), cl::Hidden,
-    cl::desc("-agx-ieee-taint-spans: the exact copy's taint-only operations "
-             "are their slow paths alone (the copy runs with the taint set)"));
-
 /// Whether a span of -agx-ieee-taint-spans may not include I: the taint's
 /// stores (the span's branch reads it once), phis, terminators and
 /// convergent calls (the branch is per thread: a barrier or a lane shuffle in
@@ -3972,8 +3943,7 @@ static bool splitTaintSpans(Function &F, SmallVectorImpl<Instruction *> &Worklis
     }
     for (Instruction &I : *Fast)
       if (GranSafeOps.contains(&I)) {
-        if (TaintSpanExactTaint)
-          GranSafeOps.insert(cast<Instruction>(VM[&I]));
+        GranSafeOps.insert(cast<Instruction>(VM[&I]));
         TaintExactOps.insert(cast<Instruction>(VM[&I]));
         // (the hardware's: multiples of 2^-126 with the taint clear)
         I.setMetadata(KeepDenormalsTag, nullptr);
@@ -4704,7 +4674,7 @@ bool AGXStrictFP::runOnFunction(Function &F) {
       continue;
     if (WantsIEEE(I)) {
       // (an exact copy's operation: its slow path alone)
-      if (TaintSpanExactSlow && !TaintSpanExactBlocks && TaintExactOps.contains(I))
+      if (!TaintSpanExactBlocks && TaintExactOps.contains(I))
         SPMode = SlowPathMode::Exact;
       Changed |= lowerIEEE(*I);
       SPMode = SlowPathMode::Normal;
@@ -5005,16 +4975,11 @@ static Constant *evaluateAssuming(Value *V, PHINode *P, Constant *C,
   return R ? ConstantFoldBinaryOpOperands(BO->getOpcode(), L, R, DL) : nullptr;
 }
 
-static cl::opt<bool> FoldModePhis(
-    "agx-fold-mode-phis", cl::init(true), cl::Hidden,
-    cl::desc("Fold the FP mode phis of loops that set the mode and restore "
-             "it to the constant they always hold"));
-
 /// The constant that integer phi P always holds: the one constant among its
 /// incoming values that every other incoming value gives back when P holds
 /// it (by induction over the executions of P).
 static Constant *constantModePhi(PHINode &P) {
-  if (!FoldModePhis || !P.getType()->isIntegerTy())
+  if (!P.getType()->isIntegerTy())
     return nullptr;
   Constant *C = nullptr;
   for (Value *In : P.incoming_values())

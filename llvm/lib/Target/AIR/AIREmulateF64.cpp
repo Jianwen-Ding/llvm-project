@@ -77,11 +77,6 @@ constexpr StringLiteral EmulationAttr = "air-emulate-f64";
 // a consumer with a floating point mode (the AGX backend) compiles them as
 // the operation, which is much cheaper than their exact emulation; the others
 // (the Metal pipeline) inline the emulation, the hint's body.
-static cl::opt<bool> HintDirected(
-    "air-hint-directed-rounding", cl::init(true), cl::Hidden,
-    cl::desc("Keep constrained operations with a directed rounding as AIR "
-             "hints whose body is their emulation"));
-
 /// An emulation that stays a hint: a constrained operation rounding toward
 /// zero, upward or downward, whose key agx-lower-air restores (no "+"
 /// operands it would miscount).
@@ -89,7 +84,7 @@ static cl::opt<bool> HintDirected(
 /// float denormals may flush; native on AGX). The "+f32-denormals" marker
 /// only chooses the emulation, and is not in the hint's key.
 static bool keepsAsHint(StringRef Key) {
-  if (!HintDirected || !Key.starts_with("call:llvm.experimental.constrained."))
+  if (!Key.starts_with("call:llvm.experimental.constrained."))
     return false;
   if ((Key.contains(".bf16") || Key.contains(".v2bf16")) &&
       !Key.contains("constrained.fpext") && !Key.contains("constrained.fptrunc"))

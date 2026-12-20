@@ -52,18 +52,10 @@
 using namespace llvm;
 using namespace llvm::AGXCGP;
 
-static cl::opt<bool> AGXFoldLaneIdentities(
-    "agx-fold-lane-identities", cl::init(true), cl::Hidden,
-    cl::desc("Fold shuffles that undo each other (see foldLaneIdentities)"));
 // For hardware experiments only (wrong code for most divergent indices).
 static cl::opt<bool> AGXUnsplitShuffles(
     "agx-unsplit-shuffles", cl::init(false), cl::Hidden,
     cl::desc("Experiments: never split shuffles of divergent indices"));
-static cl::opt<bool> AGXQuadUniformShuffles(
-    "agx-quad-uniform-shuffles", cl::init(true), cl::Hidden,
-    cl::desc("Do not split shuffles of the thread index whose source quads "
-             "hold the positions they are read at"));
-
 /// Whether a lane shuffle (AGX::isLaneShuffle) is a quad-group's, not the
 /// SIMD-group's.
 static bool isQuadShuffle(Intrinsic::ID ID) {
@@ -606,8 +598,6 @@ bool AGXCGP::simdScans(Function &F, const AGXSubtarget &ST) {
 }
 
 bool AGXCGP::foldLaneIdentities(Function &F) {
-  if (!AGXFoldLaneIdentities)
-    return false;
   if (none_of(instructions(F), [](Instruction &I) {
         return isa<IntrinsicInst>(I) && isLaneMovement(&I);
       }))
@@ -807,8 +797,7 @@ bool AGXCGP::lowerDivergentShuffles(Function &F,
   llvm::erase_if(Worklist, [&](IntrinsicInst *II) {
     if (!UI.isDivergentAtUse(II->getArgOperandUse(1)))
       return true;
-    return AGXQuadUniformShuffles &&
-           II->getIntrinsicID() == Intrinsic::agx_simd_shuffle &&
+    return II->getIntrinsicID() == Intrinsic::agx_simd_shuffle &&
            readsNamedThreads(II->getArgOperand(1), LE);
   });
 

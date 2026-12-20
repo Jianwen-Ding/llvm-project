@@ -100,11 +100,6 @@ bool AGXCGP::signedWideMuls(Function &F) {
   return Changed;
 }
 
-static cl::opt<bool> AGXSinkMulExtensions(
-    "agx-sink-mul-extensions", cl::init(true), cl::Hidden,
-    cl::desc("a 64-bit multiply's operand that is a 32-bit value extended "
-             "(and shifted) in another block, extended again next to it"));
-
 /// A 64-bit multiply whose operand is a sext / zext of a 32-bit value, or
 /// such a value shifted left by a constant, computed in another block (a
 /// loop-invariant stride LICM hoisted): the extension (and shift) are made
@@ -113,8 +108,6 @@ static cl::opt<bool> AGXSinkMulExtensions(
 /// the address addition) instead of the four-multiply 64-bit product
 /// (index_add's row offsets).
 bool AGXCGP::sinkMulExtensions(Function &F) {
-  if (!AGXSinkMulExtensions)
-    return false;
   using namespace PatternMatch;
   bool Changed = false;
   for (Instruction &I : instructions(F)) {

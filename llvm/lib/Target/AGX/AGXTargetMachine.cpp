@@ -1256,10 +1256,6 @@ void AGXPassConfig::addIRPasses() {
   TargetPassConfig::addIRPasses();
 }
 
-static cl::opt<bool> AGXUnifyExitsAfterSimplifyCFG(
-    "agx-unify-exits-after-simplifycfg", cl::init(true), cl::Hidden,
-    cl::desc("Unify the exits again after the pre-ISel SimplifyCFG"));
-
 static cl::opt<unsigned> AGXPreISelSimplifyCFG(
     "agx-preisel-simplifycfg", cl::init(2), cl::Hidden,
     cl::desc("SimplifyCFG before structurization with this bonus instruction "
@@ -1296,8 +1292,7 @@ bool AGXPassConfig::addPreISel() {
       // (SimplifyCFG ends the blocks of a llvm.trap, noreturn, with
       // unreachable again: back to branches to the single return, as
       // AGXCodeGenPrepare left them)
-      if (AGXUnifyExitsAfterSimplifyCFG)
-        addPass(createAGXUnifyExitsPass());
+      addPass(createAGXUnifyExitsPass());
     }
     // After that SimplifyCFG, which would speculate the fallbacks again.
     addPass(createAGXRareFallbacksPass());

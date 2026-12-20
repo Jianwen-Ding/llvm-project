@@ -49,11 +49,6 @@ static cl::opt<bool> AGXNarrowVectorLoads(
     "agx-narrow-vector-loads", cl::init(true), cl::Hidden,
     cl::desc("Load only the used lanes of a vector load"));
 
-static cl::opt<bool> AGXNeighbourAlignment(
-    "agx-neighbour-alignment", cl::init(true), cl::Hidden,
-    cl::desc("Raise access alignments to what accesses of the same base that "
-             "run with them prove"));
-
 static cl::opt<bool> AGXWideLanesAs32(
     "agx-wide-lanes-as-32", cl::init(true), cl::Hidden,
     cl::desc("Load and store vectors of two 64-bit lanes as four 32-bit "
@@ -346,7 +341,7 @@ bool AGXVectorAccesses::runOnFunction(Function &F) {
   if (skipFunction(F))
     return false;
   bool Changed = false;
-  if (BeforeVectorizer && AGXNeighbourAlignment)
+  if (BeforeVectorizer)
     for (BasicBlock &BB : F)
       Changed |= raiseAlignments(BB);
   // Collected first: rewriting one erases its users that follow it.

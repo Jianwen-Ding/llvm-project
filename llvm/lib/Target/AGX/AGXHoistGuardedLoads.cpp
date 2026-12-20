@@ -49,11 +49,6 @@ using namespace llvm::PatternMatch;
 
 #define DEBUG_TYPE "agx-hoist-guarded-loads"
 
-static cl::opt<bool> AGXHoistGuardedLoadsOpt(
-    "agx-hoist-skipped-loads", cl::init(true), cl::Hidden,
-    cl::desc("Hoist loads skipped only for an index whose element was loaded "
-             "before the loop into the loop header"));
-
 namespace {
 
 class AGXHoistGuardedLoads : public FunctionPass {
@@ -286,8 +281,6 @@ static bool flattenHoistedGuard(BasicBlock *Body) {
 }
 
 bool AGXHoistGuardedLoads::runOnFunction(Function &F) {
-  if (!AGXHoistGuardedLoadsOpt)
-    return false;
   DominatorTree &DT = getAnalysis<DominatorTreeWrapperPass>().getDomTree();
   LoopInfo &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
   bool Changed = false;
