@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-simd-scans=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A SIMD-group's inclusive add scan by shuffles up 1, 2, 4, 8 and 16 (CUDA's
 ; __shfl_up_sync scan, MLIR's gpu.shuffle up) is the exclusive simd_prefix
@@ -15,8 +14,6 @@ declare i32 @llvm.agx.simd.shuffle.up.i32(i32, i32)
 ; CHECK-NEXT: iadd {{r[0-9]+}}, [[P]], [[V]]
 ; CHECK-NOT: simd_shuffle_up
 ; CHECK: stop
-; OFF-LABEL: scan:
-; OFF-COUNT-5: simd_shuffle_up
 define agx_kernel void @scan(ptr addrspace(1) %p, ptr addrspace(1) %o) {
   %l = call i32 @llvm.agx.thread.index.in.simdgroup()
   %v = load i32, ptr addrspace(1) %p, align 4

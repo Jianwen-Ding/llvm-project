@@ -86,12 +86,6 @@ static cl::list<std::string> EmulateHints(
     cl::desc("Run the AIR emulation of the hints whose keys start with one "
              "of these prefixes (measuring what each kind of hint is worth)"));
 
-static cl::opt<bool> NativeF64(
-    "agx-air-native-f64", cl::init(false), cl::Hidden,
-    cl::desc("Compile calls to AIR's software f64 library (rounded to "
-             "nearest) as double operations, lowered as AGX lowers them "
-             "(off: the library is as fast; see EXPERIMENTS.md L4-E2)"));
-
 static cl::opt<bool> NativeF64Arith(
     "agx-air-native-f64-arith", cl::init(true), cl::Hidden,
     cl::desc("Compile AIR's software f64 addition, subtraction, "
@@ -99,8 +93,7 @@ static cl::opt<bool> NativeF64Arith(
              "conversions to and from float and 64-bit integers rounded to "
              "nearest as double operations, whose "
              "AGXSoftF64 lowering has a short path for normal operands and "
-             "results (the other functions stay the library's unless "
-             "-agx-air-native-f64)"));
+             "results (the other functions stay the library's)"));
 
 static cl::opt<unsigned> NativeF64ConversionsMax(
     "agx-air-native-f64-conversions-max", cl::init(256), cl::Hidden,
@@ -2532,7 +2525,7 @@ static bool recoverAtomicLoop(CallInst *CI, bool Sub) {
 }
 
 void LowerAIR::recoverDoubles() {
-  if (!NativeF64 && !NativeF64Arith)
+  if (!NativeF64Arith)
     return;
   LLVMContext &Ctx = M.getContext();
   Type *F64 = Type::getDoubleTy(Ctx), *F32 = Type::getFloatTy(Ctx);
@@ -2554,10 +2547,10 @@ void LowerAIR::recoverDoubles() {
     if (!Name.consume_front("__air_f64_"))
       continue;
     bool Directed = Name.consume_back("_r");
-    if (!NativeF64 && !is_contained({"add", "sub", "mul", "fma", "div", "sqrt", "from_f32",
-                                     "to_f32", "to_f16", "to_bf16", "to_i64", "to_u64",
-                                     "from_i64", "from_u64"},
-                                    Name))
+    if (!is_contained({"add", "sub", "mul", "fma", "div", "sqrt", "from_f32",
+                       "to_f32", "to_f16", "to_bf16", "to_i64", "to_u64",
+                       "from_i64", "from_u64"},
+                      Name))
       continue;
     for (User *U : make_early_inc_range(Lib.users())) {
       auto *CI = dyn_cast<CallInst>(U);
@@ -2568,10 +2561,10 @@ void LowerAIR::recoverDoubles() {
       // (the emulation of a subnormal-preserving float atomic in a flushing
       // function relies on them).
       bool Conversion = Name.starts_with("from_") || Name.starts_with("to_");
-      if (!NativeF64 && Conversion &&
+      if (Conversion &&
           Calls.lookup(CI->getFunction()) > NativeF64ConversionsMax)
         continue;
-      if (!NativeF64 && (Name == "from_f32" || Name == "to_f32") &&
+      if ((Name == "from_f32" || Name == "to_f32") &&
           CI->getFunction()->getDenormalMode(APFloat::IEEEsingle()) !=
               DenormalMode::getIEEE())
         continue;
@@ -2594,14 +2587,7 @@ void LowerAIR::recoverDoubles() {
                        .Default(std::nullopt);
       Intrinsic::ID Unary = StringSwitch<Intrinsic::ID>(Name)
                                 .Case("sqrt", Intrinsic::sqrt)
-                                .Case("floor", Intrinsic::floor)
-                                .Case("roundeven", Intrinsic::roundeven)
                                 .Default(Intrinsic::not_intrinsic);
-      CmpInst::Predicate Cmp = StringSwitch<CmpInst::Predicate>(Name)
-                                   .Case("unord", CmpInst::FCMP_UNO)
-                                   .Case("eq", CmpInst::FCMP_OEQ)
-                                   .Case("lt", CmpInst::FCMP_OLT)
-                                   .Default(CmpInst::BAD_FCMP_PREDICATE);
       Value *R = nullptr;
       if (BinOp && NArgs == 2)
         R = Bits(B.CreateBinOp(*BinOp, D(0), D(1)));
@@ -2631,8 +2617,6 @@ void LowerAIR::recoverDoubles() {
         R = B.CreateIntrinsic(Intrinsic::fptosi_sat, {I64, F64}, {D(0)});
       else if (Name == "to_u64" && NArgs == 1)
         R = B.CreateIntrinsic(Intrinsic::fptoui_sat, {I64, F64}, {D(0)});
-      else if (Cmp != CmpInst::BAD_FCMP_PREDICATE && NArgs == 2)
-        R = B.CreateZExt(B.CreateFCmp(Cmp, D(0), D(1)), I32);
       if (!R || R->getType() != CI->getType())
         continue;
       CI->replaceAllUsesWith(R);

@@ -47,41 +47,16 @@
 
 using namespace llvm;
 
-static cl::opt<bool> AGXAddHighWords(
-    "agx-add-high-words", cl::init(true), cl::Hidden,
-    cl::desc("A 64-bit add or subtract of a value with a zero low word as a "
-             "32-bit add of the high words"));
-
-static cl::opt<bool> FieldMaskAnyLow(
-    "agx-field-mask-any-low", cl::init(true), cl::Hidden,
-    cl::desc("(x & m) >> s as one bfeil for every m whose bits from s are "
-             "low bits, and also where the and has other users"));
-
 static cl::opt<bool> ExperimentalLeafCalls(
     "agx-experimental-leaf-calls", cl::Hidden, cl::init(false),
     cl::desc("Emit direct calls to argument-free void AGX leaf functions"));
 
 bool llvm::agxExperimentalLeafCallsEnabled() { return ExperimentalLeafCalls; }
 
-static cl::opt<bool> AGXWideHalfLoads(
-    "agx-wide-half-loads", cl::init(true), cl::Hidden,
-    cl::desc("Load 4-byte aligned vectors of 8 16-bit elements as one "
-             "16-byte access"));
-
 static cl::opt<bool> AGXWideHalfLoadsHalfStores(
     "agx-wide-half-loads-half-stores", cl::init(true), cl::Hidden,
-    cl::desc("-agx-wide-half-loads-divergent's block may store 16-bit "
-             "elements"));
-
-static cl::opt<bool> AGXWideByteVectors(
-    "agx-wide-byte-vectors", cl::init(true), cl::Hidden,
-    cl::desc("Load a thread's row of 16 4-byte aligned bytes as one 16-byte "
-             "access of words, under -agx-wide-half-loads-divergent's terms"));
-
-static cl::opt<bool> AGXWideHalfLoadsDivergent(
-    "agx-wide-half-loads-divergent", cl::init(true), cl::Hidden,
-    cl::desc("-agx-wide-half-loads only for a thread's own row, in a block "
-             "that stores nothing"));
+    cl::desc("A block of wide loads of halves (agxWideHalfLoadBlock) may "
+             "store 16-bit elements"));
 
 bool AGX::dependsOnThread(const Value *P) {
   SmallPtrSet<const Value *, 32> Seen;
@@ -114,10 +89,6 @@ bool AGX::dependsOnThread(const Value *P) {
 /// resident (L15-E585).
 /// (the block's terms, for AGXWordIndices too)
 bool llvm::agxWideHalfLoadBlock(const BasicBlock &BB) {
-  if (!AGXWideHalfLoads)
-    return false;
-  if (!AGXWideHalfLoadsDivergent)
-    return true;
   bool Loads = false;
   for (const Instruction &I : BB) {
     // (a row of halves stored as it is loaded, rowcopy_f16, once E589 kept
@@ -138,7 +109,7 @@ bool llvm::agxWideHalfLoadBlock(const BasicBlock &BB) {
 }
 
 bool llvm::agxWideByteLoadBlock(const BasicBlock &BB) {
-  return AGXWideByteVectors && agxWideHalfLoadBlock(BB);
+  return agxWideHalfLoadBlock(BB);
 }
 
 /// Whether L is a load of an IR pointer in a block that takes wide loads of
@@ -154,14 +125,7 @@ static cl::opt<bool> AGXWideHalfStores(
     cl::desc("Store 4-byte aligned vectors of 8 16-bit elements as one "
              "16-byte store of words"));
 
-static cl::opt<bool> AGXPairedHalfStores(
-    "agx-paired-half-stores", cl::Hidden, cl::init(true),
-    cl::desc("Store 4-byte aligned pairs of 16-bit elements as one 32-bit "
-             "word each"));
-
-bool llvm::agxWideHalfStores() {
-  return AGXPairedHalfStores && AGXWideHalfStores;
-}
+bool llvm::agxWideHalfStores() { return AGXWideHalfStores; }
 
 #define DEBUG_TYPE "agx-lower"
 
@@ -179,11 +143,6 @@ static cl::opt<bool> CttzHalfPopcount(
     "agx-cttz16-popcount",
     cl::desc("16-bit cttz as the popcount of (x - 1) & ~x"), cl::init(true),
     cl::Hidden);
-
-static cl::opt<bool> AGXBswapRotates(
-    "agx-bswap-rotates", cl::init(true), cl::Hidden,
-    cl::desc("A 32-bit byte swap as two rotates, two ands and an or (a 64-bit "
-             "one as two of its words)"));
 
 AGXTargetLowering::AGXTargetLowering(const TargetMachine &TM,
                                      const AGXSubtarget &ST)
@@ -247,18 +206,15 @@ AGXTargetLowering::AGXTargetLowering(const TargetMachine &TM,
                      Custom);
   // (and 8: one 16-byte access, not an 8-byte access of the i16 format and a
   // second through a pointer of its own, L15-E585)
-  if (AGXWideHalfLoads)
-    setOperationAction(ISD::LOAD, {MVT::v8i16, MVT::v8f16}, Custom);
+  setOperationAction(ISD::LOAD, {MVT::v8i16, MVT::v8f16}, Custom);
   // (and 16 bytes, L15-E596)
-  if (AGXWideByteVectors)
-    setOperationAction(ISD::LOAD, MVT::v16i8, Custom);
+  setOperationAction(ISD::LOAD, MVT::v16i8, Custom);
   // and stores: one 32-bit store per pair, its halves the elements
   // (lowerVectorStore), not a 16-bit store each
-  if (AGXPairedHalfStores)
-    setOperationAction(ISD::STORE,
-                       {MVT::v2i16, MVT::v4i16, MVT::v2f16, MVT::v4f16}, Custom);
+  setOperationAction(ISD::STORE,
+                     {MVT::v2i16, MVT::v4i16, MVT::v2f16, MVT::v4f16}, Custom);
   // (and 8: one 16-byte store of words, L15-E591)
-  if (AGXPairedHalfStores && AGXWideHalfStores)
+  if (AGXWideHalfStores)
     setOperationAction(ISD::STORE, {MVT::v8i16, MVT::v8f16}, Custom);
 
   //===--------------------------------------------------------------------===//
@@ -294,8 +250,7 @@ AGXTargetLowering::AGXTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::FSHR, MVT::i32, Legal);
   setOperationAction(ISD::BITREVERSE, MVT::i32, Legal);
   setOperationAction(ISD::BITREVERSE, MVT::i64, Custom);
-  if (AGXBswapRotates)
-    setOperationAction(ISD::BSWAP, {MVT::i32, MVT::i64}, Custom);
+  setOperationAction(ISD::BSWAP, {MVT::i32, MVT::i64}, Custom);
   setOperationAction(ISD::BITREVERSE, MVT::i16, Promote);
   // (ctlz_zero_poison too: expanded it takes 10 instructions of shifts, ors
   // and a popcount, promoted 4. cttz_zero_poison's expansion, a popcount of
@@ -413,12 +368,6 @@ AGXTargetLowering::AGXTargetLowering(const TargetMachine &TM,
   MaxStoresPerMemset = MaxStoresPerMemsetOptSize = ~0U;
 }
 
-static cl::opt<unsigned> AGXAddressingModes(
-    "agx-addressing-modes", cl::init(1), cl::Hidden,
-    cl::desc("Addressing modes reported to IR passes (LSR): 0 the generic "
-             "default, 1 the hardware's base + immediate only, 2 also base "
-             "+ scaled index"));
-
 /// The addresses loads and stores take (SelectDeviceAddr, SelectLocalAddr):
 /// a device access is a 64-bit base plus either a constant offset in
 /// elements (16-bit signed) or an extended 32-bit index scaled by the
@@ -428,8 +377,6 @@ bool AGXTargetLowering::isLegalAddressingMode(const DataLayout &DL,
                                               const AddrMode &AM, Type *Ty,
                                               unsigned AS,
                                               Instruction *I) const {
-  if (AGXAddressingModes == 0)
-    return TargetLowering::isLegalAddressingMode(DL, AM, Ty, AS, I);
   if (AM.BaseGV || AM.ScalableOffset)
     return false;
   uint64_t Elem = 1;
@@ -448,10 +395,7 @@ bool AGXTargetLowering::isLegalAddressingMode(const DataLayout &DL,
     return Device ? AM.BaseOffs % int64_t(Elem) == 0 &&
                         isInt<16>(AM.BaseOffs / int64_t(Elem))
                   : isInt<16>(AM.BaseOffs);
-  if (!Device || AGXAddressingModes < 2 || AM.BaseOffs != 0)
-    return false;
-  return AM.Scale == int64_t(Elem) || AM.Scale == int64_t(2 * Elem) ||
-         AM.Scale == int64_t(4 * Elem);
+  return false;
 }
 
 EVT AGXTargetLowering::getSetCCResultType(const DataLayout &DL,
@@ -478,42 +422,33 @@ static cl::opt<unsigned> AGXSignedBytesALU(
     cl::desc("Sign-extend bytes with an and (or a field extract), an xor and "
              "a subtraction instead of two shifts: 0 never, 1 the low byte, "
              "2 every byte, 3 every byte in functions with register headroom "
-             "(-agx-headroom-gprs), else the low byte"));
+             "(HeadroomGPRs), else the low byte"));
 
+/// Functions whose estimated register pressure (agxEstimatePressure, 32-bit
+/// registers) is at most this take the forms that trade registers for speed:
+/// their allocation stays well below the registers at which threads are lost.
 // 64 since L15-E757 (24 before): the soft doubles' 64-bit counts of
 // leading zeros at a half (cosh_f64, expm1_f64, sinh_f64, tanh_f64 -3%,
 // agx-bench ddot -3.1%, their registers the same or two more at the same
 // threads per threadgroup).
-static cl::opt<unsigned> AGXHeadroomGPRs(
-    "agx-headroom-gprs", cl::Hidden, cl::init(64),
-    cl::desc(
-        "Functions whose estimated register pressure (agxEstimatePressure, "
-        "32-bit registers) is at most this take the forms that trade "
-        "registers for speed: their allocation stays well below the "
-        "registers at which threads are lost"));
+static constexpr unsigned HeadroomGPRs = 64;
 
 static cl::opt<bool> AGXDecomposeMul(
     "agx-decompose-mul", cl::Hidden, cl::init(true),
     cl::desc("Multiply 32-bit values by 3, 5, 9 or 17 with a shifted iadd"));
-
-static cl::opt<bool> AGXDecomposeMulMore(
-    "agx-decompose-mul-more",
-    cl::desc("16-bit multiplications by 2^k + 1, and multiplications by "
-             "1 - 2^k, as a shifted add / sub"),
-    cl::init(true), cl::Hidden);
 
 bool AGXTargetLowering::decomposeMulByConstant(LLVMContext &Context, EVT VT,
                                                SDValue C) const {
   // x * (2^k + 1), k <= 4: iadd x, x << k (an ALU instruction) instead of
   // imadd (SFU).
   auto *N = dyn_cast<ConstantSDNode>(C);
-  if (!AGXDecomposeMul || !N || (VT != MVT::i32 && !(AGXDecomposeMulMore && VT == MVT::i16)))
+  if (!AGXDecomposeMul || !N || (VT != MVT::i32 && VT != MVT::i16))
     return false;
   int64_t V = N->getAPIntValue().getSExtValue();
   // and x * (1 - 2^k) for k = 3, 4: isub x, x << k (the combiner's
   // -((x << k) - x); -3 it takes as -(x + (x << 1)), two instructions, so
   // not); 16-bit likewise (L15-E356)
-  if (AGXDecomposeMulMore && (V == -7 || V == -15))
+  if (V == -7 || V == -15)
     return true;
   return V == 3 || V == 5 || V == 9 || V == 17;
 }
@@ -1379,7 +1314,7 @@ void AGXTargetLowering::ReplaceNodeResults(SDNode *N,
   }
   // Pairs of 16-bit elements: a 32-bit access each, its low half the first
   // element (a 16-bit half register, no instruction to split it).
-  // (8 of them where wideLoad, which -agx-wide-half-loads gates, takes them)
+  // (8 of them where wideLoad takes them)
   if (L->isSimple() && L->getAlign() >= Align(4) &&
       (AS == AGX::DEVICE_ADDRESS || AS == AGX::THREADGROUP_ADDRESS) &&
       (isHalfVector(VT, 4) ||
@@ -1913,22 +1848,6 @@ static SDValue performBfiInsertCombine(SDNode *N,
   return SDValue();
 }
 
-static cl::opt<bool> SelectBooleanLogic(
-    "agx-select-boolean-logic",
-    cl::desc("and / or of a comparison and a 0/1 value as one select"),
-    cl::init(true), cl::Hidden);
-
-/// and(setcc, b) and or(setcc, b) of a 0/1 value b: setcc ? b : 0 and
-/// setcc ? 1 : b, one icmpsel / fcmpsel (the comparison's), instead of
-/// materializing the comparison's 0/1 and then the and / or. The select
-/// reads the compared pair and b: at most one issue cycle more than the
-/// comparison alone (three 32-bit registers), which is what the and took.
-static cl::opt<bool> SelectBooleanLogic16(
-    "agx-select-boolean-logic16",
-    cl::desc("and / or of a comparison and a 16-bit truth value (a promoted "
-             "i1: chains of selects, as IEEE checks build) as one select"),
-    cl::init(true), cl::Hidden);
-
 /// Whether V (i16) is 0 or 1: a promoted i1 made by comparisons, 0 / 1
 /// constants, selects between such values and and / or / xor of them. Long
 /// select chains (the IEEE checks of a run of operations, each falling back
@@ -2021,13 +1940,17 @@ static SDValue performBooleanLogic16(SDNode *N, SelectionDAG &DAG) {
   return SDValue();
 }
 
+/// and(setcc, b) and or(setcc, b) of a 0/1 value b: setcc ? b : 0 and
+/// setcc ? 1 : b, one icmpsel / fcmpsel (the comparison's), instead of
+/// materializing the comparison's 0/1 and then the and / or. The select
+/// reads the compared pair and b: at most one issue cycle more than the
+/// comparison alone (three 32-bit registers), which is what the and took.
 static SDValue performBooleanLogicCombine(SDNode *N,
                                           TargetLowering::DAGCombinerInfo &DCI) {
-  if (!SelectBooleanLogic || !DCI.isAfterLegalizeDAG())
+  if (!DCI.isAfterLegalizeDAG())
     return SDValue();
-  if (SelectBooleanLogic16)
-    if (SDValue V = performBooleanLogic16(N, DCI.DAG))
-      return V;
+  if (SDValue V = performBooleanLogic16(N, DCI.DAG))
+    return V;
   if (N->getValueType(0) != MVT::i32)
     return SDValue();
   SelectionDAG &DAG = DCI.DAG;
@@ -2113,30 +2036,6 @@ static SDValue signedByteALU(SelectionDAG &DAG, const SDLoc &DL, SDValue X,
   return DAG.getNode(ISD::SUB, DL, MVT::i32, F, C(128));
 }
 
-static cl::opt<bool> AGXSignedBytesALU16(
-    "agx-signed-bytes-alu16", cl::init(true), cl::Hidden,
-    cl::desc("A byte with a zero high byte sign-extended in a 16-bit "
-             "register as (x ^ 128) - 128 on the ALU"));
-
-static cl::opt<bool> AGXSignedBytesHalfLanes(
-    "agx-signed-bytes-half-lanes", cl::init(true), cl::Hidden,
-    cl::desc("A byte in an extended 16-bit lane sign-extended in the 16-bit "
-             "register, for 32-bit users' 16-bit sources"));
-
-static cl::opt<bool> AGXSignedBytePairs(
-    "agx-signed-byte-pairs", cl::init(true), cl::Hidden,
-    cl::desc("Two byte lanes of a vector load biased by one 32-bit xor"));
-
-static cl::opt<bool> AGXShiftedFieldInsert(
-    "agx-shifted-field-insert", cl::init(true), cl::Hidden,
-    cl::desc("(x << s) | q, s above 4 and q zero in x's field, as one bfi "
-             "of x into q"));
-
-static cl::opt<bool> AGXBoundedFieldInsert(
-    "agx-bounded-field-insert", cl::init(true), cl::Hidden,
-    cl::desc("(x << s) + p or (x << s) | p, p a thread or threadgroup "
-             "position whose upper_bound is at most 2^s, as one bfi"));
-
 /// Whether Q is a thread or threadgroup position (perhaps extended or
 /// truncated) below Limit by the kernel's upper_bound or known grid
 /// (AGX::knownUpperBound), which the DAG's known bits do not see.
@@ -2157,8 +2056,7 @@ static bool positionBelow(SDValue Q, uint64_t Limit, SelectionDAG &DAG) {
 /// (L15-E864).
 static SDValue performBoundedFieldInsert(SDNode *N,
                                          TargetLowering::DAGCombinerInfo &DCI) {
-  if (!AGXBoundedFieldInsert || !DCI.isAfterLegalizeDAG() ||
-      N->getValueType(0) != MVT::i32)
+  if (!DCI.isAfterLegalizeDAG() || N->getValueType(0) != MVT::i32)
     return SDValue();
   SelectionDAG &DAG = DCI.DAG;
   for (unsigned I = 0; I < 2; ++I) {
@@ -2177,57 +2075,14 @@ static SDValue performBoundedFieldInsert(SDNode *N,
   return SDValue();
 }
 
-static cl::opt<bool> BranchLowBitXor(
-    "agx-branch-low-bit-xor",
-    cl::desc("a branch on (a ^ x) & 1, a boolean, as a != (x & 1)"),
-    cl::init(true), cl::Hidden);
+/// Most links of a chain of truth values that each also use the previous one
+/// (select c, (select d, true, p), p) under a frozen one pushed into.
+static constexpr unsigned FreezeTruthChainLinks = 12;
 
-static cl::opt<bool> FreezeTruthLogic(
-    "agx-freeze-truth-logic",
-    cl::desc("push a freeze of an and / or / xor / select of truth values "
-             "into its operands"),
-    cl::init(true), cl::Hidden);
-
-static cl::opt<unsigned> FreezeTruthChainLinks(
-    "agx-freeze-truth-chain-links", cl::init(12),
-    cl::desc("with -agx-freeze-truth-logic, most links of a chain of truth "
-             "values that each also use the previous one (select c, (select "
-             "d, true, p), p) under a frozen one pushed into"),
-    cl::Hidden);
-
-static cl::opt<unsigned> FreezeTruthBudget(
-    "agx-freeze-truth-budget", cl::init(1),
-    cl::desc("with -agx-freeze-truth-logic, most freezes pushed per IR "
-             "instruction of a function (then no more): a truth-value DAG "
-             "whose operands are shared can make the generic combine undo "
-             "and redo the pushes forever"),
-    cl::Hidden);
-
-static cl::opt<bool> HalfCompares(
-    "agx-half-compares", cl::init(true), cl::Hidden,
-    cl::desc("a select between two registers on a comparison of values with "
-             "a half known zero compares the other halves"));
-
-static cl::opt<bool> IntToHalfSources(
-    "agx-int-to-half-sources", cl::init(true), cl::Hidden,
-    cl::desc("a float of a small integer that float arithmetic uses, as a "
-             "half that its 16-bit sources widen"));
-
-static cl::opt<bool> NarrowTruthSelects(
-    "agx-narrow-truth-selects", cl::init(true), cl::Hidden,
-    cl::desc("a truth value of selects between compares and 0 / 1 that only "
-             "selects test, in 16 bits"));
-
-static cl::opt<bool> TruncatedCompares(
-    "agx-truncated-compares", cl::init(true), cl::Hidden,
-    cl::desc("a comparison's truth value truncated to 16 bits written as a "
-             "half by the compare-select"));
-
-static cl::opt<bool> SelectImpliedArms(
-    "agx-select-implied-arms",
-    cl::desc("a select's arm that compares the select condition's operands "
-             "again, as the constant the condition decides it to be"),
-    cl::init(true), cl::Hidden);
+/// Most freezes pushed per IR instruction of a function (then no more): a
+/// truth-value DAG whose operands are shared can make the generic combine
+/// undo and redo the pushes forever.
+static constexpr unsigned FreezeTruthBudget = 1;
 
 /// Whether integer condition Q holds for operands of which Known is true:
 /// true, false, or unknown. Each condition is the set of orderings (less,
@@ -2294,11 +2149,6 @@ static cl::opt<bool> SignSelect(
     "agx-sign-select",
     cl::desc("select on x > -1 as a select on x < 0, arms swapped"),
     cl::init(true), cl::Hidden);
-
-static cl::opt<bool> WideByteLoads(
-    "agx-wide-byte-loads", cl::init(true), cl::Hidden,
-    cl::desc("A byte or 16-bit value loaded into 16 bits and zero-extended "
-             "further is loaded into a 32-bit register"));
 
 static cl::opt<bool> KeepShiftPairs(
     "agx-keep-shift-pairs", cl::init(true), cl::Hidden,
@@ -2559,17 +2409,12 @@ static ISD::CondCode getUnsignedCondCode(ISD::CondCode CC) {
   }
 }
 
-/// Whether the function has register headroom (-agx-headroom-gprs).
+/// Whether the function has register headroom (HeadroomGPRs).
 static bool hasRegisterHeadroom(SelectionDAG &DAG) {
   MachineFunction &MF = DAG.getMachineFunction();
   return MF.getInfo<AGXMachineFunctionInfo>()->getEstimatedPressure(
-             MF.getFunction()) <= AGXHeadroomGPRs;
+             MF.getFunction()) <= HeadroomGPRs;
 }
-
-static cl::opt<bool> AGXSignMaskMuls(
-    "agx-sign-mask-muls", cl::init(true), cl::Hidden,
-    cl::desc("A 64-bit multiply by a value of all sign bits (0 or -1) as the "
-             "negated and of the factors"));
 
 SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
                                              DAGCombinerInfo &DCI) const {
@@ -2592,8 +2437,7 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
         return V;
     // a 64-bit value plus (or minus) one with a zero low word: the high
     // words only (L15-E660)
-    if (AGXAddHighWords && N->getValueType(0) == MVT::i64 &&
-        DCI.isAfterLegalizeDAG()) {
+    if (N->getValueType(0) == MVT::i64 && DCI.isAfterLegalizeDAG()) {
       SelectionDAG &DAG = DCI.DAG;
       for (unsigned K = 0; K < 2; ++K) {
         if (K && N->getOpcode() == ISD::SUB)
@@ -2621,9 +2465,9 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     // into (no and of the sign bit: L15-E613). DAGCombiner leaves the fabs,
     // a source modifier here.
     SDValue A = N->getOperand(0);
-    if (!FieldMaskAnyLow || N->getValueType(0) != MVT::i32 ||
-        A.getOpcode() != ISD::FABS || A.getValueType() != MVT::f32 ||
-        N->use_empty() || !all_of(N->users(), [&](const SDNode *U) {
+    if (N->getValueType(0) != MVT::i32 || A.getOpcode() != ISD::FABS ||
+        A.getValueType() != MVT::f32 || N->use_empty() ||
+        !all_of(N->users(), [&](const SDNode *U) {
           return (U->getOpcode() == ISD::AND || U->getOpcode() == ISD::SRL) &&
                  U->getOperand(0).getNode() == N &&
                  isa<ConstantSDNode>(U->getOperand(1));
@@ -2669,7 +2513,7 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     // as what !cc decides it (and the true arm's under cc): an i64 a >u K
     // (K < 2^32) after expansion is select (hi == 0, lo >u K, hi != 0),
     // whose hi != 0 is 1 there, one compare-select fewer (L15-E639).
-    if (SelectImpliedArms && C.getOpcode() == ISD::SETCC &&
+    if (C.getOpcode() == ISD::SETCC &&
         C.getOperand(0).getValueType().isScalarInteger() &&
         !N->getValueType(0).isVector()) {
       SelectionDAG &DAG = DCI.DAG;
@@ -2721,8 +2565,7 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     // PORT_BOUND; L15-E369). The arms become 16-bit (a compare's truth value
     // through its low half; an inner such select is narrowed in turn, its
     // only user then this truncation).
-    if (NarrowTruthSelects && DCI.isAfterLegalizeDAG() &&
-        N->getValueType(0) == MVT::i32) {
+    if (DCI.isAfterLegalizeDAG() && N->getValueType(0) == MVT::i32) {
       std::function<bool(SDValue, unsigned)> IsTruth = [&](SDValue V,
                                                            unsigned Depth) {
         if (auto *K = dyn_cast<ConstantSDNode>(V))
@@ -2784,8 +2627,7 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     // halves compared, unsigned (both are non-negative); of two values whose
     // low 16 bits are known zero: the high halves, as compared. The select
     // then reads two 32-bit registers, not three or four (L15-E373).
-    if (HalfCompares && DCI.isAfterLegalizeDAG() &&
-        C.getOpcode() == ISD::SETCC &&
+    if (DCI.isAfterLegalizeDAG() && C.getOpcode() == ISD::SETCC &&
         C.getOperand(0).getValueType() == MVT::i32 &&
         N->getValueType(0).getSizeInBits() == 32) {
       SDValue X = N->getOperand(1), Y = N->getOperand(2);
@@ -2848,7 +2690,7 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     // one cycle, of three in two; L15-E370).
     SDValue I = N->getOperand(0);
     EVT IVT = I.getValueType();
-    if (!IntToHalfSources || N->getValueType(0) != MVT::f32 ||
+    if (N->getValueType(0) != MVT::f32 ||
         (IVT != MVT::i32 && IVT != MVT::i16) || N->use_empty())
       return SDValue();
     SelectionDAG &DAG = DCI.DAG;
@@ -2887,7 +2729,7 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     // copy beside the original, which the generic combine keeps re-freezing
     // (nbody with 16 IEEE group live-ins: 0.4 s -> 280 s).
     SDValue V = N->getOperand(0);
-    if (!FreezeTruthLogic || V.getValueType() != MVT::i1 || !V.hasOneUse())
+    if (V.getValueType() != MVT::i1 || !V.hasOneUse())
       return SDValue();
     unsigned Opc = V.getOpcode();
     if (Opc != ISD::AND && Opc != ISD::OR && Opc != ISD::XOR &&
@@ -2916,7 +2758,7 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     // leaves frozen copies beside the originals; the generic combine makes
     // every user take the frozen one, folds the freezes of the leaves away and
     // rebuilds the nodes, which are pushed into again, forever. Past the
-    // budget the push stops, as with -agx-freeze-truth-logic=0.
+    // budget the push stops.
     {
       struct Budget {
         const Function *F = nullptr;
@@ -2995,7 +2837,7 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
       // (or a plain shift by more than iadd's 4 places: a bfi on the same
       // unit already, so the insert saves the or (L15-E317): a 2-D or 3-D
       // index (y << 6) | x)
-      bool UnitShift = AGXShiftedFieldInsert && P == Sh && S > 4;
+      bool UnitShift = P == Sh && S > 4;
       if (!Insert && !UnitShift && (S % 8 != 0 || Field.popcount() % 8 != 0))
         continue;
       if (Insert)
@@ -3045,7 +2887,7 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     bool ByteLoad = Ld && Ld->getMemoryVT() == MVT::i8 &&
                     Ld->getExtensionType() != ISD::SEXTLOAD &&
                     N->getOperand(0).hasOneUse();
-    if (N->getValueType(0) == MVT::i16 && AGXSignedBytesALU16 &&
+    if (N->getValueType(0) == MVT::i16 &&
         (ByteLoad ||
          DCI.DAG.computeKnownBits(N->getOperand(0)).countMinLeadingZeros() >=
              8) &&
@@ -3079,12 +2921,10 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     // load): (y ^ 128) - 128 in its 16-bit register and that sign-extended,
     // which a 32-bit user's 16-bit source folds (imadd, iadd: L15-E487),
     // instead of a copy to 32 bits first.
-    if (AGXSignedBytesHalfLanes &&
-        (X.getOpcode() == ISD::ANY_EXTEND ||
+    if ((X.getOpcode() == ISD::ANY_EXTEND ||
          X.getOpcode() == ISD::ZERO_EXTEND) &&
         X.getOperand(0).getValueType() == MVT::i16 &&
-        DCI.DAG.computeKnownBits(X.getOperand(0)).countMinLeadingZeros() >=
-            8 &&
+        DCI.DAG.computeKnownBits(X.getOperand(0)).countMinLeadingZeros() >= 8 &&
         // (only for users with such sources: a shift left folded the
         // subtraction into its iadd's addend, 26 -> 29 instructions)
         all_of(N->users(), [](const SDNode *U) {
@@ -3099,8 +2939,7 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
       // A lane of a byte vector load: its pair of halves biased by one
       // 32-bit xor with 0x00800080 (the pair's other lane shares it,
       // L15-E488), opaque so that the truncations do not narrow it again.
-      if (AGXSignedBytePairs &&
-          (Y.getOpcode() == AGXISD::LOAD_V2_I8 ||
+      if ((Y.getOpcode() == AGXISD::LOAD_V2_I8 ||
            Y.getOpcode() == AGXISD::LOAD_V4_I8) &&
           cast<MemSDNode>(Y)->getMemoryVT().getScalarSizeInBits() == 8) {
         unsigned K = Y.getResNo();
@@ -3154,7 +2993,7 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     // ashr x, 63, the sign corrections of a signed 64-bit multiply-high made
     // of an unsigned one, PTX's mul.hi.s64) is the negated and of the
     // factors: two 64-bit ALU operations instead of a 64 x 64-bit multiply.
-    if (!AGXSignMaskMuls || N->getValueType(0) != MVT::i64)
+    if (N->getValueType(0) != MVT::i64)
       return SDValue();
     SelectionDAG &DAG = DCI.DAG;
     for (unsigned K = 0; K < 2; ++K) {
@@ -3253,7 +3092,7 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     // of either is expanded so) and zero-extended further: loaded into the
     // 32-bit register, zero-extended, instead of a 16-bit half and a move.
     if (auto *L = dyn_cast<LoadSDNode>(A);
-        WideByteLoads && L && A.getValueType() == MVT::i16 &&
+        L && A.getValueType() == MVT::i16 &&
         (N->getValueType(0) == MVT::i32 || N->getValueType(0) == MVT::i64) &&
         ((L->getExtensionType() == ISD::ZEXTLOAD &&
           L->getMemoryVT() == MVT::i8) ||
@@ -3305,7 +3144,7 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     // out either way ((bits & 0x7fffffff) >> 23 of a log's |x|): one bfeil
     // for the shift that already is one, also where the and has other users
     // (L15-E613).
-    if (FieldMaskAnyLow && Shift < 64 && isMask_64(Mask >> Shift)) {
+    if (Shift < 64 && isMask_64(Mask >> Shift)) {
       if (!A.hasOneUse() && llvm::countr_zero(Mask) == Shift)
         return SDValue();
     } else if (!A.hasOneUse() || !isShiftedMask_64(Mask) ||
@@ -3324,8 +3163,7 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     // mask that one store packs from 16-bit halves): the compare-select
     // writes the half itself, not a 32-bit register that a move then copies
     // the low half of (L15-E548).
-    if (TruncatedCompares && DCI.isAfterLegalizeDAG() &&
-        N->getValueType(0) == MVT::i16 &&
+    if (DCI.isAfterLegalizeDAG() && N->getValueType(0) == MVT::i16 &&
         N->getOperand(0).getOpcode() == ISD::SETCC &&
         N->getOperand(0).getValueType() == MVT::i32 &&
         all_of(N->users(), [](const SDNode *U) {
@@ -3408,7 +3246,7 @@ SDValue AGXTargetLowering::PerformDAGCombine(SDNode *N,
     // branch takes, and x & 1 often computed already (bitonic's direction
     // bit, i1 trunc of the thread index), instead of an xor, an and and a
     // compare with zero.
-    if (BranchLowBitXor && Cond.getOpcode() == ISD::AND && Cond.hasOneUse() &&
+    if (Cond.getOpcode() == ISD::AND && Cond.hasOneUse() &&
         isOneConstant(Cond.getOperand(1)) &&
         Cond.getOperand(0).getOpcode() == ISD::XOR &&
         Cond.getOperand(0).hasOneUse() && Cond.getValueType() == MVT::i32) {
@@ -3504,11 +3342,6 @@ void AGXTargetLowering::computeKnownBitsForTargetNode(
   }
 }
 
-static cl::opt<bool> AGXHighHalfCompares(
-    "agx-high-half-compares", cl::init(true), cl::Hidden,
-    cl::desc("Compare only the high halves of a 64-bit value and a constant "
-             "whose low half decides nothing"));
-
 SDValue AGXTargetLowering::lowerSETCC64(SDValue Op, SelectionDAG &DAG) const {
   SDLoc DL(Op);
   EVT VT = Op.getValueType();
@@ -3529,23 +3362,17 @@ SDValue AGXTargetLowering::lowerSETCC64(SDValue Op, SelectionDAG &DAG) const {
   // equal values (x < c, c's low half 0: never; x <= c, all ones: always;
   // > and >= alike, signed or not; x < 0 and x > -1 the sign tests): the high
   // halves alone.
-  if (AGXHighHalfCompares)
-    if (auto *C = dyn_cast<ConstantSDNode>(BLo)) {
-      uint64_t L = C->getZExtValue() & 0xffffffffu;
-      ISD::CondCode U = getUnsignedCondCode(CC);
-      if (((U == ISD::SETULT || U == ISD::SETUGE) && L == 0) ||
-          ((U == ISD::SETUGT || U == ISD::SETULE) && L == 0xffffffffu))
-        return HiCmp;
-    }
+  if (auto *C = dyn_cast<ConstantSDNode>(BLo)) {
+    uint64_t L = C->getZExtValue() & 0xffffffffu;
+    ISD::CondCode U = getUnsignedCondCode(CC);
+    if (((U == ISD::SETULT || U == ISD::SETUGE) && L == 0) ||
+        ((U == ISD::SETUGT || U == ISD::SETULE) && L == 0xffffffffu))
+      return HiCmp;
+  }
   SDValue HiEq = DAG.getSetCC(DL, VT, AHi, BHi, ISD::SETEQ);
   SDValue LoCmp = DAG.getSetCC(DL, VT, ALo, BLo, getUnsignedCondCode(CC));
   return DAG.getSelect(DL, VT, HiEq, LoCmp, HiCmp);
 }
-
-static cl::opt<bool> AGXShlhiShift(
-    "agx-shlhi-shift", cl::init(true), cl::Hidden,
-    cl::desc("A 64-bit left shift by a variable amount takes the bits that "
-             "move into the high word with shlhi"));
 
 SDValue AGXTargetLowering::lowerShift64(SDValue Op, SelectionDAG &DAG) const {
   SDLoc DL(Op);
@@ -3602,29 +3429,17 @@ SDValue AGXTargetLowering::lowerShift64(SDValue Op, SelectionDAG &DAG) const {
     NewLo = DAG.getNode(AGXISD::BFI7, DL, MVT::i32, Zero, Lo, Amt);
     // (shlhi 0, lo, s: the same bits without the 64 - s, L15-E321; the
     // coverage recordings of shlhi by registers and 0..127)
-    SDValue Up =
-        AGXShlhiShift
-            ? DAG.getNode(AGXISD::SHLHI7, DL, MVT::i32, Zero, Lo, Amt)
-            : DAG.getNode(AGXISD::EXTR7, DL, MVT::i32, Zero, Lo,
-                          DAG.getNode(ISD::SUB, DL, MVT::i32, C32(64), Amt));
+    SDValue Up = DAG.getNode(AGXISD::SHLHI7, DL, MVT::i32, Zero, Lo, Amt);
     NewHi = DAG.getNode(AGXISD::BFI7, DL, MVT::i32, Up, Hi, Amt);
   } else {
     NewHi = DAG.getNode(AGXISD::SRA7, DL, MVT::i32, Hi, Amt);
     // asrh hi, s is hi's part of the low word for every s (hi << (32 - s)
     // below 32, hi >> (s - 32) with its sign from 32), and extr lo, 0, s
     // lo's (0 from 32): their or, without the select (L15-E321).
-    if (AGXShlhiShift) {
-      NewLo = DAG.getNode(
-          ISD::OR, DL, MVT::i32, DAG.getNode(AGXISD::ASRH7, DL, MVT::i32, Hi, Amt),
-          DAG.getNode(AGXISD::EXTR7, DL, MVT::i32, Lo, Zero, Amt));
-      return join64(DAG, DL, NewLo, NewHi);
-    }
-    SDValue Big = DAG.getSetCC(DL, MVT::i32, Amt, C32(31), ISD::SETUGT);
-    NewLo = DAG.getSelect(
-        DL, MVT::i32, Big,
-        DAG.getNode(AGXISD::SRA7, DL, MVT::i32, Hi,
-                    DAG.getNode(ISD::SUB, DL, MVT::i32, Amt, C32(32))),
-        DAG.getNode(AGXISD::EXTR7, DL, MVT::i32, Lo, Hi, Amt));
+    NewLo =
+        DAG.getNode(ISD::OR, DL, MVT::i32,
+                    DAG.getNode(AGXISD::ASRH7, DL, MVT::i32, Hi, Amt),
+                    DAG.getNode(AGXISD::EXTR7, DL, MVT::i32, Lo, Zero, Amt));
   }
   return join64(DAG, DL, NewLo, NewHi);
 }
@@ -3670,11 +3485,6 @@ SDValue AGXTargetLowering::lowerMUL64(SDValue Op, SelectionDAG &DAG) const {
   return join64(DAG, DL, PLo, DAG.getNode(ISD::ADD, DL, MVT::i32, PHi, Cross));
 }
 
-static cl::opt<bool> SelectCountHalf(
-    "agx-select-count-half",
-    cl::desc("64-bit ctlz / cttz: select the half, then one ffs"),
-    cl::init(true), cl::Hidden);
-
 SDValue AGXTargetLowering::lowerCTLZ_CTTZ64(SDValue Op,
                                             SelectionDAG &DAG) const {
   SDLoc DL(Op);
@@ -3687,7 +3497,7 @@ SDValue AGXTargetLowering::lowerCTLZ_CTTZ64(SDValue Op,
   SDValue FirstZero =
       DAG.getSetCC(DL, MVT::i32, First, DAG.getConstant(0, DL, MVT::i32),
                    ISD::SETEQ);
-  if (SelectCountHalf && hasRegisterHeadroom(DAG)) {
+  if (hasRegisterHeadroom(DAG)) {
     // The half selected first and one ffs (the index of the highest set
     // bit, -1 for zero, as an M2 Max gives it): 31 - ffs(first), or
     // 63 - ffs(second) where the first half is zero (64 for x = 0), instead
@@ -3743,92 +3553,85 @@ static cl::opt<bool> ConstDivisorFold(
     cl::desc("a constant divisor's significand, reciprocal and exponent "
              "factor at compile time in the correctly rounded division"));
 
-static cl::opt<bool> StackOffsetFold(
-    "agx-stack-offset-fold", cl::init(true), cl::Hidden,
-    cl::desc("a stack access at a frame index plus a constant as an "
-             "immediate offset"));
-
 /// A stack load or store whose offset is FRAME_ADDR fi + c (an iadd of the
 /// frame address and an immediate, no modifiers, shift applied) takes the
 /// frame index itself, c in its target flags, which eliminateFrameIndex
 /// adds: an immediate offset instead of the frame address and the iadd per
 /// access (a private array's elements) (L15-E288).
 void AGXTargetLowering::finalizeLowering(MachineFunction &MF) const {
-  if (StackOffsetFold) {
-    MachineRegisterInfo &MRI = MF.getRegInfo();
-    for (MachineBasicBlock &MBB : MF)
-      for (MachineInstr &MI : MBB) {
-        // An iadd of the frame address (to a private array's element at a
-        // variable index): the frame index as its immediate source, the
-        // object's offset after frame lowering, without the mov_imm.
-        // (only while every object's offset fits an ALU immediate: 8 bits;
-        // eliminateFrameIndex has a fallback for spill slots placed before)
-        if (MI.getOpcode() == AGX::IADD_I32 && !MI.getOperand(1).getImm() &&
-            MI.getOperand(2).isReg() && MI.getOperand(2).getReg().isVirtual() &&
-            MF.getFrameInfo().estimateStackSize(MF) <= 255) {
-          MachineInstr *FA = MRI.getUniqueVRegDef(MI.getOperand(2).getReg());
-          if (FA && FA->getOpcode() == AGX::FRAME_ADDR &&
-              FA->getOperand(1).isFI() && !FA->getOperand(1).getTargetFlags())
-            MI.getOperand(2).ChangeToFrameIndex(FA->getOperand(1).getIndex());
-          continue;
-        }
-        switch (MI.getOpcode()) {
-        case AGX::STACK_LOAD_16:
-        case AGX::STACK_LOAD_32:
-        case AGX::STACK_LOAD_64:
-        case AGX::STACK_LOAD_96:
-        case AGX::STACK_LOAD_128:
-        case AGX::STACK_STORE_16:
-        case AGX::STACK_STORE_32:
-        case AGX::STACK_STORE_64:
-        case AGX::STACK_STORE_96:
-        case AGX::STACK_STORE_128:
-          break;
-        default:
-          continue;
-        }
-        // (the offset: the last operand)
-        MachineOperand *O = &MI.getOperand(MI.getNumExplicitOperands() - 1);
-        if (!O->isReg() || !O->getReg().isVirtual())
-          continue;
-        MachineInstr *Add = MRI.getUniqueVRegDef(O->getReg());
-        // (the frame address plus a constant as one move: FRAME_ADDR_OFF,
-        // which frame lowering turns into the move of the sum; here the
-        // access's immediate offset instead)
-        if (Add && Add->getOpcode() == AGX::FRAME_ADDR_OFF &&
-            Add->getOperand(1).isFI() && !Add->getOperand(1).getTargetFlags() &&
-            Add->getOperand(2).isImm()) {
-          int64_t C = Add->getOperand(2).getImm();
-          if (C >= 0 && C < (1 << 12))
-            O->ChangeToFrameIndex(Add->getOperand(1).getIndex(), unsigned(C));
-          continue;
-        }
-        if (!Add || Add->getOpcode() != AGX::IADD_I32 ||
-            Add->getOperand(1).getImm() || Add->getOperand(3).getImm() ||
-            !Add->getOperand(4).isImm() || !Add->getOperand(5).isImm())
-          continue;
-        // (the frame address, or the frame index the iadd took above)
-        const MachineOperand *FI = &Add->getOperand(2);
-        if (FI->isReg()) {
-          MachineInstr *FA =
-              FI->getReg().isVirtual() ? MRI.getUniqueVRegDef(FI->getReg())
-                                       : nullptr;
-          if (!FA || FA->getOpcode() != AGX::FRAME_ADDR)
-            continue;
-          FI = &FA->getOperand(1);
-        }
-        if (!FI->isFI() || FI->getTargetFlags())
-          continue;
-        int64_t Shift = Add->getOperand(5).getImm();
-        int64_t C = Add->getOperand(4).getImm();
-        if (Shift < 0 || Shift > 4 || C < 0)
-          continue;
-        C <<= Shift;
-        if (C >= (1 << 12))
-          continue;
-        O->ChangeToFrameIndex(FI->getIndex(), unsigned(C));
+  MachineRegisterInfo &MRI = MF.getRegInfo();
+  for (MachineBasicBlock &MBB : MF)
+    for (MachineInstr &MI : MBB) {
+      // An iadd of the frame address (to a private array's element at a
+      // variable index): the frame index as its immediate source, the
+      // object's offset after frame lowering, without the mov_imm.
+      // (only while every object's offset fits an ALU immediate: 8 bits;
+      // eliminateFrameIndex has a fallback for spill slots placed before)
+      if (MI.getOpcode() == AGX::IADD_I32 && !MI.getOperand(1).getImm() &&
+          MI.getOperand(2).isReg() && MI.getOperand(2).getReg().isVirtual() &&
+          MF.getFrameInfo().estimateStackSize(MF) <= 255) {
+        MachineInstr *FA = MRI.getUniqueVRegDef(MI.getOperand(2).getReg());
+        if (FA && FA->getOpcode() == AGX::FRAME_ADDR &&
+            FA->getOperand(1).isFI() && !FA->getOperand(1).getTargetFlags())
+          MI.getOperand(2).ChangeToFrameIndex(FA->getOperand(1).getIndex());
+        continue;
       }
-  }
+      switch (MI.getOpcode()) {
+      case AGX::STACK_LOAD_16:
+      case AGX::STACK_LOAD_32:
+      case AGX::STACK_LOAD_64:
+      case AGX::STACK_LOAD_96:
+      case AGX::STACK_LOAD_128:
+      case AGX::STACK_STORE_16:
+      case AGX::STACK_STORE_32:
+      case AGX::STACK_STORE_64:
+      case AGX::STACK_STORE_96:
+      case AGX::STACK_STORE_128:
+        break;
+      default:
+        continue;
+      }
+      // (the offset: the last operand)
+      MachineOperand *O = &MI.getOperand(MI.getNumExplicitOperands() - 1);
+      if (!O->isReg() || !O->getReg().isVirtual())
+        continue;
+      MachineInstr *Add = MRI.getUniqueVRegDef(O->getReg());
+      // (the frame address plus a constant as one move: FRAME_ADDR_OFF,
+      // which frame lowering turns into the move of the sum; here the
+      // access's immediate offset instead)
+      if (Add && Add->getOpcode() == AGX::FRAME_ADDR_OFF &&
+          Add->getOperand(1).isFI() && !Add->getOperand(1).getTargetFlags() &&
+          Add->getOperand(2).isImm()) {
+        int64_t C = Add->getOperand(2).getImm();
+        if (C >= 0 && C < (1 << 12))
+          O->ChangeToFrameIndex(Add->getOperand(1).getIndex(), unsigned(C));
+        continue;
+      }
+      if (!Add || Add->getOpcode() != AGX::IADD_I32 ||
+          Add->getOperand(1).getImm() || Add->getOperand(3).getImm() ||
+          !Add->getOperand(4).isImm() || !Add->getOperand(5).isImm())
+        continue;
+      // (the frame address, or the frame index the iadd took above)
+      const MachineOperand *FI = &Add->getOperand(2);
+      if (FI->isReg()) {
+        MachineInstr *FA = FI->getReg().isVirtual()
+                               ? MRI.getUniqueVRegDef(FI->getReg())
+                               : nullptr;
+        if (!FA || FA->getOpcode() != AGX::FRAME_ADDR)
+          continue;
+        FI = &FA->getOperand(1);
+      }
+      if (!FI->isFI() || FI->getTargetFlags())
+        continue;
+      int64_t Shift = Add->getOperand(5).getImm();
+      int64_t C = Add->getOperand(4).getImm();
+      if (Shift < 0 || Shift > 4 || C < 0)
+        continue;
+      C <<= Shift;
+      if (C >= (1 << 12))
+        continue;
+      O->ChangeToFrameIndex(FI->getIndex(), unsigned(C));
+    }
   TargetLowering::finalizeLowering(MF);
 }
 
@@ -3922,24 +3725,6 @@ static bool zeroOrNotTiny(SDValue V, unsigned Depth = 0) {
     return false;
   }
 }
-
-static cl::opt<bool> BoundedDivisions(
-    "agx-fdiv-bounded-operands",
-    cl::desc("float division whose divisor is below 2^100 or dividend not "
-             "below 2^-124 by how they are computed: no size test"),
-    cl::init(true), cl::Hidden);
-
-static cl::opt<bool> FDivKnownNotNaN(
-    "agx-fdiv-known-not-nan",
-    cl::desc("float division: no NaN select for an operand known not to be "
-             "a NaN"),
-    cl::init(true), cl::Hidden);
-
-static cl::opt<bool> IntDivisorScale(
-    "agx-fdiv-int-divisor",
-    cl::desc("float division by an integer converted to float: the "
-             "divisor's scale first, no test of the dividend's size"),
-    cl::init(true), cl::Hidden);
 
 static cl::opt<bool> IntQuotient(
     "agx-fdiv-int-quotient",
@@ -4047,18 +3832,16 @@ SDValue AGXTargetLowering::lowerFDIV32(SDValue Op, SelectionDAG &DAG) const {
     // pa is +-inf, or a NaN for a = 0, as the select form gives) or of
     // magnitude in [1, 2^64], pb in [2^-63, 2]: the same argument as for a
     // moderate constant (L15-E343)
-    bool IntB = IntDivisorScale &&
-                (B.getOpcode() == ISD::SINT_TO_FP ||
+    bool IntB = (B.getOpcode() == ISD::SINT_TO_FP ||
                  B.getOpcode() == ISD::UINT_TO_FP) &&
                 B.getOperand(0).getValueType().getScalarSizeInBits() <= 64;
     // More generally a b below 2^100 in magnitude (pb >= 2^-100), and a
     // dividend that is +-0 or not below 2^-124, whose size test is known
     // (L15-E344)
-    std::optional<int> BBound =
-        BoundedDivisions && !CB ? magnitudeLog2Bound(B) : std::nullopt;
+    std::optional<int> BBound = !CB ? magnitudeLog2Bound(B) : std::nullopt;
     if (IntB || (BBound && *BBound <= 100)) {
       R = Mul(Mul(Q, PB), PA);
-    } else if (BoundedDivisions && !CPB && zeroOrNotTiny(A)) {
+    } else if (!CPB && zeroOrNotTiny(A)) {
       R = Mul(Mul(Q, PA), PB);
     } else if (CPB && CPB->getValueAPF().convertToFloat() >= 0x1p-100f) {
       // A constant b of moderate size: q (in [1/4, 1)) times pb is exact
@@ -4082,7 +3865,7 @@ SDValue AGXTargetLowering::lowerFDIV32(SDValue Op, SelectionDAG &DAG) const {
       DAG.getConstantFP(APFloat::getQNaN(APFloat::IEEEsingle()), DL, VT);
   for (SDValue X : NaNOperands) {
     // (none for an operand known not to be a NaN: L15-E345)
-    if (FDivKnownNotNaN && DAG.isKnownNeverNaN(X))
+    if (DAG.isKnownNeverNaN(X))
       continue;
     R = DAG.getSelect(DL, VT, DAG.getSetCC(DL, CCVT, X, X, ISD::SETUO), NaN,
                       R);
@@ -4177,11 +3960,6 @@ static cl::opt<bool> HalfSqrtProduct(
     cl::desc("half sqrt as the float x rsqrt_special(x) rounded to half"),
     cl::init(true), cl::Hidden);
 
-static cl::opt<bool> SqrtScaleSelect(
-    "agx-sqrt-scale-select",
-    cl::desc("float sqrt's 2^-32 rescale as a product by a selected scale"),
-    cl::init(true), cl::Hidden);
-
 /// float sqrt without afn, correctly rounded (denormals flushed): from
 /// y = rsqrt_special(x) (within 1 ulp; 1 for 0 and infinity),
 ///   s0 = x y, s = s0 + (x - s0^2) y / 2
@@ -4242,7 +4020,7 @@ SDValue AGXTargetLowering::lowerFSQRT(SDValue Op, SelectionDAG &DAG) const {
   // reads x alone, off the chain to S, where selecting between S 2^-32 and S
   // reads x and both (a 3-source fcmpsel). S is never denormal (x >= 2^-80
   // or scaled), so S 1 is S (L15-E698).
-  if (SqrtScaleSelect && AGX::uniformConstantsEnabled())
+  if (AGX::uniformConstantsEnabled())
     return DAG.getNode(ISD::FMUL, DL, VT, S,
                        DAG.getSelect(DL, VT, Small, K(0x1p-32f), K(1.0f)));
   return DAG.getSelect(DL, VT, Small,
@@ -4332,12 +4110,6 @@ static cl::opt<bool> MaxNumZeroSelect(
     cl::desc("maximumnum(x, +0) as one select on x > 0"), cl::init(true),
     cl::Hidden);
 
-static cl::opt<bool> MinMaxCompareNoZeroFix(
-    "agx-minmax-compare-no-zero-fix",
-    cl::desc("minimumnum / maximumnum read only by compares: no fix for "
-             "zeros of two signs"),
-    cl::init(true), cl::Hidden);
-
 SDValue AGXTargetLowering::lowerFMinMaxNum(SDValue Op,
                                            SelectionDAG &DAG) const {
   SDLoc DL(Op);
@@ -4377,9 +4149,9 @@ SDValue AGXTargetLowering::lowerFMinMaxNum(SDValue Op,
   // (nor where only compares read the result, which order zeros of two
   // signs alike: the DAG's or of x <= c, y <= c as min(x, y) <= c)
   bool OnlyCompared =
-      MinMaxCompareNoZeroFix && !Op->use_empty() &&
-      all_of(Op->users(),
-             [](const SDNode *U) { return U->getOpcode() == ISD::SETCC; });
+      !Op->use_empty() && all_of(Op->users(), [](const SDNode *U) {
+        return U->getOpcode() == ISD::SETCC;
+      });
   if (!Op->getFlags().hasNoSignedZeros() && !NonZeroConst(A) &&
       !NonZeroConst(B) && !OnlyCompared) {
     EVT IntVT = VT.changeTypeToInteger();
@@ -4407,10 +4179,6 @@ SDValue AGXTargetLowering::lowerFMinMaxNum(SDValue Op,
   return R;
 }
 
-static cl::opt<bool> CopysignBfi("agx-copysign-bfi",
-                                 cl::desc("copysign as one bfi"),
-                                 cl::init(true), cl::Hidden);
-
 SDValue AGXTargetLowering::lowerFCOPYSIGN(SDValue Op,
                                           SelectionDAG &DAG) const {
   SDLoc DL(Op);
@@ -4423,7 +4191,7 @@ SDValue AGXTargetLowering::lowerFCOPYSIGN(SDValue Op,
                ? DAG.getNode(ISD::FP_EXTEND, DL, VT, Sign)
                : DAG.getNode(ISD::FP_ROUND, DL, VT, Sign,
                              DAG.getTargetConstant(0, DL, MVT::i32));
-  if (CopysignBfi && !isa<ConstantFPSDNode>(Mag)) {
+  if (!isa<ConstantFPSDNode>(Mag)) {
     // The magnitude's low bits inserted into the sign's value: one bfi,
     // instead of two masks (one of them a constant in a register, the other
     // a bfeil on the same unit as the bfi) and an or. A constant magnitude
@@ -4899,12 +4667,6 @@ SDValue AGXTargetLowering::lowerFP_TO_INT64(SDValue Op,
   return R;
 }
 
-static cl::opt<bool> AGXScatteredLoads(
-    "agx-scattered-loads", cl::init(true), cl::Hidden,
-    cl::desc("Mark device loads whose lanes are 32 bytes or more apart "
-             "(AGXInsertWaits counts them twice against its outstanding "
-             "requests)"));
-
 /// The coefficient of the SIMD-group lane in integer V (V = c lane + a value
 /// the same across the SIMD group), or none where V is not of that form as
 /// far as a walk of its operations shows. A heuristic for the wait inserter
@@ -5074,8 +4836,6 @@ AGXTargetLowering::getTargetMMOFlags(const Instruction &I) const {
   MachineMemOperand::Flags F = MachineMemOperand::MONone;
   if (LI->getMetadata("agx.load.ahead"))
     F |= AGX::MOAhead;
-  if (!AGXScatteredLoads)
-    return F;
   SmallPtrSet<const PHINode *, 4> Phis;
   std::optional<int64_t> C = laneCoef(LI->getPointerOperand(), 0, Phis);
   if (C && (*C >= 32 || *C <= -32))

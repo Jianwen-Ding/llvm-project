@@ -31,36 +31,15 @@ using namespace llvm;
 
 #define DEBUG_TYPE "agx-fold-operands"
 
-static cl::opt<bool> FoldWholeCopies(
-    "agx-fold-uniform-copy-chains", cl::init(true), cl::Hidden,
-    cl::desc("Fold uniform registers through copies of their copies"));
-
 static cl::opt<bool> FoldSharedBranchCompares(
     "agx-fold-shared-branch-compares",
     cl::desc("Fold a comparison that only branches use into each branch"),
-    cl::init(true), cl::Hidden);
-
-static cl::opt<bool> FoldWidenedBranchConds(
-    "agx-fold-widened-branch-conds",
-    cl::desc("Branch on a zero-extended 16-bit condition's 16 bits"),
     cl::init(true), cl::Hidden);
 
 static cl::opt<bool> FoldWidened16Sources(
     "agx-fold-widened-16-sources",
     cl::desc("popcount / ffs / bitrev of a zero-extended 16-bit value read "
              "the 16-bit register"),
-    cl::init(true), cl::Hidden);
-
-static cl::opt<bool> HalfConstantFMASources(
-    "agx-half-constant-fma-sources",
-    cl::desc("an fmadd32 of three 32-bit registers, one a constant that half "
-             "holds exactly, reads it from a 16-bit register"),
-    cl::init(true), cl::Hidden);
-
-static cl::opt<bool> FoldNaNOperandSelects(
-    "agx-fold-nan-operand-selects",
-    cl::desc("select(x is NaN, y, maximumnum / minimumnum(x, y)) as the "
-             "min / max, which gives y then"),
     cl::init(true), cl::Hidden);
 
 namespace {
@@ -95,12 +74,6 @@ static bool isWidening16Move(const MachineInstr *Def) {
 /// Memory base registers encode uniform pairs below u128 only.
 static constexpr unsigned MaxUniformBaseHalf = 0x100;
 
-static cl::opt<bool> AGXChainConstantAdds(
-    "agx-chain-constant-adds", cl::init(true), cl::Hidden,
-    cl::desc("b + c_j as (b + c_i) + (c_j - c_i) where the difference is an "
-             "immediate or another wide constant's register, so that c_j's "
-             "mov_imm goes"));
-
 /// Additions of wide constants (mov_imm) to one base in a block, b + c_1,
 /// b + c_2, ...: each after the first as an earlier sum plus the difference
 /// (mod 2^32, exact) where that is an 8-bit immediate, a negated one, or the
@@ -110,8 +83,6 @@ static cl::opt<bool> AGXChainConstantAdds(
 /// round: one iadd), transpose_smem's row offsets b + 8192 k (L15-E420).
 static bool chainConstantAdds(MachineFunction &MF, MachineRegisterInfo &MRI,
                               const AGXInstrInfo *TII) {
-  if (!AGXChainConstantAdds)
-    return false;
   auto ConstOf = [&](const MachineOperand &O) -> std::optional<uint32_t> {
     if (!O.isReg() || !O.getReg().isVirtual() || O.getSubReg())
       return std::nullopt;
@@ -289,8 +260,7 @@ bool AGXFoldOperands::runOnMachineFunction(MachineFunction &MF) {
       // instruction selection makes of a kernel argument's for a loop's
       // fmas, which then read the uniform, L15-E687).
       if (UseMI.isCopy()) {
-        if ((Use.getSubReg() || FoldWholeCopies) &&
-            UseMI.getOperand(0).getReg().isVirtual() &&
+        if (UseMI.getOperand(0).getReg().isVirtual() &&
             !UseMI.getOperand(0).getSubReg()) {
           Use.setReg(Folded);
           Use.setSubReg(0);
@@ -375,45 +345,42 @@ bool AGXFoldOperands::runOnMachineFunction(MachineFunction &MF) {
   // boolean phi, which type legalization keeps as i16) tests the 16 bits
   // themselves, without the widening copy: every use of the copy is such a
   // branch, so the 16-bit register stays live instead of the 32-bit one.
-  if (FoldWidenedBranchConds) {
-    SmallVector<MachineInstr *, 8> Widened;
-    for (MachineBasicBlock &MBB : MF) {
-      MachineBasicBlock::iterator T = MBB.getFirstTerminator();
-      if (T == MBB.end() || !IsCondBranch(*T) ||
-          !T->getOperand(0).getReg().isVirtual())
-        continue;
-      MachineInstr *Def = MRI.getVRegDef(T->getOperand(0).getReg());
-      if (!isWidening16Move(Def) ||
-          !Def->getOperand(3).getReg().isVirtual() ||
-          Def->getOperand(3).getSubReg() || is_contained(Widened, Def))
-        continue;
-      if (all_of(MRI.use_nodbg_instructions(Def->getOperand(0).getReg()),
-                 IsBlockCondBranch))
-        Widened.push_back(Def);
+  SmallVector<MachineInstr *, 8> Widened;
+  for (MachineBasicBlock &MBB : MF) {
+    MachineBasicBlock::iterator T = MBB.getFirstTerminator();
+    if (T == MBB.end() || !IsCondBranch(*T) ||
+        !T->getOperand(0).getReg().isVirtual())
+      continue;
+    MachineInstr *Def = MRI.getVRegDef(T->getOperand(0).getReg());
+    if (!isWidening16Move(Def) || !Def->getOperand(3).getReg().isVirtual() ||
+        Def->getOperand(3).getSubReg() || is_contained(Widened, Def))
+      continue;
+    if (all_of(MRI.use_nodbg_instructions(Def->getOperand(0).getReg()),
+               IsBlockCondBranch))
+      Widened.push_back(Def);
+  }
+  for (MachineInstr *Def : Widened) {
+    Register Src = Def->getOperand(3).getReg();
+    MRI.clearKillFlags(Src);
+    SmallVector<MachineInstr *, 4> Branches;
+    for (MachineInstr &U :
+         MRI.use_nodbg_instructions(Def->getOperand(0).getReg()))
+      Branches.push_back(&U);
+    for (MachineInstr *Br : Branches) {
+      bool Loop = Br->getOpcode() == AGX::AGX_LOOP;
+      // Nonzero takes the if / breaks the loop: "not ueq 0" (cc bit 3).
+      BuildMI(*Br->getParent(), Br, Br->getDebugLoc(),
+              TII->get(Loop ? AGX::AGX_LOOP_ICMP16 : AGX::AGX_IF_ICMP16))
+          .addImm(8)
+          .addImm(0)
+          .addReg(Src)
+          .addImm(0)
+          .addImm(0)
+          .add(Br->getOperand(1));
+      Br->eraseFromParent();
     }
-    for (MachineInstr *Def : Widened) {
-      Register Src = Def->getOperand(3).getReg();
-      MRI.clearKillFlags(Src);
-      SmallVector<MachineInstr *, 4> Branches;
-      for (MachineInstr &U :
-           MRI.use_nodbg_instructions(Def->getOperand(0).getReg()))
-        Branches.push_back(&U);
-      for (MachineInstr *Br : Branches) {
-        bool Loop = Br->getOpcode() == AGX::AGX_LOOP;
-        // Nonzero takes the if / breaks the loop: "not ueq 0" (cc bit 3).
-        BuildMI(*Br->getParent(), Br, Br->getDebugLoc(),
-                TII->get(Loop ? AGX::AGX_LOOP_ICMP16 : AGX::AGX_IF_ICMP16))
-            .addImm(8)
-            .addImm(0)
-            .addReg(Src)
-            .addImm(0)
-            .addImm(0)
-            .add(Br->getOperand(1));
-        Br->eraseFromParent();
-      }
-      Def->eraseFromParent();
-      Changed = true;
-    }
+    Def->eraseFromParent();
+    Changed = true;
   }
 
   SmallVector<MachineInstr *, 8> Defs;
@@ -513,141 +480,135 @@ bool AGXFoldOperands::runOnMachineFunction(MachineFunction &MF) {
   // operand, as the condition is false), possibly under the signed-zero fix
   // fcmpsel eq, x, y, bits, M (false for a NaN x). Where x is a NaN, M is
   // y's bits already; elsewhere the select gives M. So it is M.
-  if (FoldNaNOperandSelects) {
-    auto Mods0 = [](const MachineInstr &MI) {
-      for (unsigned I : {2u, 4u, 6u, 8u})
-        if (!MI.getOperand(I).isImm() || MI.getOperand(I).getImm())
+  auto Mods0 = [](const MachineInstr &MI) {
+    for (unsigned I : {2u, 4u, 6u, 8u})
+      if (!MI.getOperand(I).isImm() || MI.getOperand(I).getImm())
+        return false;
+    return true;
+  };
+  auto VReg = [](const MachineOperand &O) {
+    return O.isReg() && O.getReg().isVirtual() && !O.getSubReg();
+  };
+  // (dst, cc, a_mods, a, b_mods, b, x_mods, x, y_mods, y)
+  auto IsSel = [&](const MachineInstr *MI, unsigned Opc) {
+    return MI && MI->getOpcode() == Opc && MI->getOperand(1).isImm() &&
+           Mods0(*MI) && VReg(MI->getOperand(3)) && VReg(MI->getOperand(5)) &&
+           VReg(MI->getOperand(7)) && VReg(MI->getOperand(9));
+  };
+  const unsigned FC_EQ = 0, FC_LTN = 3, FC_GTN = 7;
+  for (MachineBasicBlock &MBB : MF)
+    for (MachineInstr &MI : make_early_inc_range(MBB)) {
+      unsigned Opc = MI.getOpcode();
+      if ((Opc != AGX::FCMPSEL_F32 && Opc != AGX::FCMPSEL_F16) ||
+          !IsSel(&MI, Opc) || MI.getOperand(1).getImm() != FC_EQ)
+        continue;
+      Register X = MI.getOperand(3).getReg(), Y = MI.getOperand(9).getReg();
+      Register M = MI.getOperand(7).getReg();
+      if (MI.getOperand(5).getReg() != X || X == Y)
+        continue;
+      auto IsMinMax = [&](Register R) {
+        MachineInstr *D = MRI.getVRegDef(R);
+        if (!IsSel(D, Opc))
           return false;
-      return true;
-    };
-    auto VReg = [](const MachineOperand &O) {
-      return O.isReg() && O.getReg().isVirtual() && !O.getSubReg();
-    };
-    // (dst, cc, a_mods, a, b_mods, b, x_mods, x, y_mods, y)
-    auto IsSel = [&](const MachineInstr *MI, unsigned Opc) {
-      return MI && MI->getOpcode() == Opc && MI->getOperand(1).isImm() &&
-             Mods0(*MI) && VReg(MI->getOperand(3)) && VReg(MI->getOperand(5)) &&
-             VReg(MI->getOperand(7)) && VReg(MI->getOperand(9));
-    };
-    const unsigned FC_EQ = 0, FC_LTN = 3, FC_GTN = 7;
-    for (MachineBasicBlock &MBB : MF)
-      for (MachineInstr &MI : make_early_inc_range(MBB)) {
-        unsigned Opc = MI.getOpcode();
-        if ((Opc != AGX::FCMPSEL_F32 && Opc != AGX::FCMPSEL_F16) ||
-            !IsSel(&MI, Opc) || MI.getOperand(1).getImm() != FC_EQ)
-          continue;
-        Register X = MI.getOperand(3).getReg(), Y = MI.getOperand(9).getReg();
-        Register M = MI.getOperand(7).getReg();
-        if (MI.getOperand(5).getReg() != X || X == Y)
-          continue;
-        auto IsMinMax = [&](Register R) {
-          MachineInstr *D = MRI.getVRegDef(R);
-          if (!IsSel(D, Opc))
-            return false;
-          int64_t CC = D->getOperand(1).getImm();
-          return (CC == FC_GTN || CC == FC_LTN) &&
-                 D->getOperand(3).getReg() == X &&
-                 D->getOperand(5).getReg() == Y &&
-                 D->getOperand(7).getReg() == X &&
-                 D->getOperand(9).getReg() == Y;
-        };
-        bool Ok = IsMinMax(M);
-        if (!Ok) {
-          MachineInstr *Fix = MRI.getVRegDef(M);
-          Ok = IsSel(Fix, Opc) && Fix->getOperand(1).getImm() == FC_EQ &&
-               ((Fix->getOperand(3).getReg() == X &&
-                 Fix->getOperand(5).getReg() == Y) ||
-                (Fix->getOperand(3).getReg() == Y &&
-                 Fix->getOperand(5).getReg() == X)) &&
-               IsMinMax(Fix->getOperand(9).getReg());
-        }
-        if (!Ok)
-          continue;
-        Register D = MI.getOperand(0).getReg();
-        if (MRI.getRegClass(D) != MRI.getRegClass(M))
-          continue;
-        MRI.replaceRegWith(D, M);
-        MRI.clearKillFlags(M);
-        MI.eraseFromParent();
-        Changed = true;
+        int64_t CC = D->getOperand(1).getImm();
+        return (CC == FC_GTN || CC == FC_LTN) &&
+               D->getOperand(3).getReg() == X &&
+               D->getOperand(5).getReg() == Y &&
+               D->getOperand(7).getReg() == X && D->getOperand(9).getReg() == Y;
+      };
+      bool Ok = IsMinMax(M);
+      if (!Ok) {
+        MachineInstr *Fix = MRI.getVRegDef(M);
+        Ok = IsSel(Fix, Opc) && Fix->getOperand(1).getImm() == FC_EQ &&
+             ((Fix->getOperand(3).getReg() == X &&
+               Fix->getOperand(5).getReg() == Y) ||
+              (Fix->getOperand(3).getReg() == Y &&
+               Fix->getOperand(5).getReg() == X)) &&
+             IsMinMax(Fix->getOperand(9).getReg());
       }
-  }
+      if (!Ok)
+        continue;
+      Register D = MI.getOperand(0).getReg();
+      if (MRI.getRegClass(D) != MRI.getRegClass(M))
+        continue;
+      MRI.replaceRegWith(D, M);
+      MRI.clearKillFlags(M);
+      MI.eraseFromParent();
+      Changed = true;
+    }
   // An fmadd32 of three 32-bit registers where one is a constant that half
   // holds exactly (a Cody-Waite ln2 split's high part, 0.693359375; small
   // integers): that one from a 16-bit register, which the fmadd32 widens
   // exactly (recorded: fmadd32_r14_r6l_r7h_r8), so that it reads two 32-bit
   // registers, the one-cycle form, not three (L15-E371).
-  if (HalfConstantFMASources) {
-    DenseMap<MachineInstr *, Register> Half;
-    for (MachineBasicBlock &MBB : MF)
-      for (MachineInstr &MI : make_early_inc_range(MBB)) {
-        if (MI.getOpcode() != AGX::FMADD32_F32)
-          continue;
-        // An fmadd32 of three distinct 32-bit registers:
-        // (dst, a_mods, a, b_mods, b, c_mods, c).
-        auto Converts = [&](const MachineInstr &U) {
-          if (U.getOpcode() != AGX::FMADD32_F32)
-            return false;
-          SmallSet<Register, 3> Rs;
-          for (unsigned I : {2u, 4u, 6u}) {
-            const MachineOperand &O = U.getOperand(I);
-            if (!O.isReg() || !O.getReg().isVirtual() || O.getSubReg() ||
-                MRI.getRegClass(O.getReg()) != &AGX::GPR32RegClass)
-              return false;
-            Rs.insert(O.getReg());
-          }
-          return Rs.size() == 3;
-        };
-        if (!Converts(MI))
-          continue;
+  DenseMap<MachineInstr *, Register> Half;
+  for (MachineBasicBlock &MBB : MF)
+    for (MachineInstr &MI : make_early_inc_range(MBB)) {
+      if (MI.getOpcode() != AGX::FMADD32_F32)
+        continue;
+      // An fmadd32 of three distinct 32-bit registers:
+      // (dst, a_mods, a, b_mods, b, c_mods, c).
+      auto Converts = [&](const MachineInstr &U) {
+        if (U.getOpcode() != AGX::FMADD32_F32)
+          return false;
+        SmallSet<Register, 3> Rs;
         for (unsigned I : {2u, 4u, 6u}) {
-          Register R = MI.getOperand(I).getReg();
-          MachineInstr *Def = MRI.getVRegDef(R);
-          if (!Def || Def->getOpcode() != AGX::MOV_IMM32 ||
-              !Def->getOperand(1).isImm())
-            continue;
-          APFloat V(APFloat::IEEEsingle(),
-                    APInt(32, uint32_t(Def->getOperand(1).getImm())));
-          if (V.isNaN())
-            continue;
-          APFloat H = V;
-          bool Loses = false;
-          H.convert(APFloat::IEEEhalf(), APFloat::rmNearestTiesToEven, &Loses);
-          if (Loses)
-            continue;
-          // The 32-bit constant goes (all its uses convert), or stays where
-          // it was hoisted to: a second mov_imm next to the fmadd would cost
-          // what the fmadd saves.
-          if (Def->getParent() == MI.getParent() &&
-              !all_of(MRI.use_nodbg_instructions(R), Converts))
-            continue;
-          Register &R16 = Half[Def];
-          if (!R16) {
-            R16 = MRI.createVirtualRegister(&AGX::GPR16RegClass);
-            BuildMI(*Def->getParent(), std::next(Def->getIterator()),
-                    Def->getDebugLoc(), TII->get(AGX::MOV_IMM16), R16)
-                .addImm(H.bitcastToAPInt().getZExtValue());
-          }
-          static const unsigned Opc[3] = {AGX::FMADD32_M163232,
-                                          AGX::FMADD32_M321632,
-                                          AGX::FMADD32_M323216};
-          MachineInstrBuilder NewMI =
-              BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(Opc[(I - 2) / 2]),
-                      MI.getOperand(0).getReg());
-          for (unsigned J = 1; J < 7; ++J) {
-            if (J == I)
-              NewMI.addReg(R16);
-            else
-              NewMI.add(MI.getOperand(J));
-          }
-          MI.eraseFromParent();
-          if (MRI.use_nodbg_empty(R))
-            Def->eraseFromParent(), Half.erase(Def);
-          Changed = true;
-          break;
+          const MachineOperand &O = U.getOperand(I);
+          if (!O.isReg() || !O.getReg().isVirtual() || O.getSubReg() ||
+              MRI.getRegClass(O.getReg()) != &AGX::GPR32RegClass)
+            return false;
+          Rs.insert(O.getReg());
         }
+        return Rs.size() == 3;
+      };
+      if (!Converts(MI))
+        continue;
+      for (unsigned I : {2u, 4u, 6u}) {
+        Register R = MI.getOperand(I).getReg();
+        MachineInstr *Def = MRI.getVRegDef(R);
+        if (!Def || Def->getOpcode() != AGX::MOV_IMM32 ||
+            !Def->getOperand(1).isImm())
+          continue;
+        APFloat V(APFloat::IEEEsingle(),
+                  APInt(32, uint32_t(Def->getOperand(1).getImm())));
+        if (V.isNaN())
+          continue;
+        APFloat H = V;
+        bool Loses = false;
+        H.convert(APFloat::IEEEhalf(), APFloat::rmNearestTiesToEven, &Loses);
+        if (Loses)
+          continue;
+        // The 32-bit constant goes (all its uses convert), or stays where
+        // it was hoisted to: a second mov_imm next to the fmadd would cost
+        // what the fmadd saves.
+        if (Def->getParent() == MI.getParent() &&
+            !all_of(MRI.use_nodbg_instructions(R), Converts))
+          continue;
+        Register &R16 = Half[Def];
+        if (!R16) {
+          R16 = MRI.createVirtualRegister(&AGX::GPR16RegClass);
+          BuildMI(*Def->getParent(), std::next(Def->getIterator()),
+                  Def->getDebugLoc(), TII->get(AGX::MOV_IMM16), R16)
+              .addImm(H.bitcastToAPInt().getZExtValue());
+        }
+        static const unsigned Opc[3] = {
+            AGX::FMADD32_M163232, AGX::FMADD32_M321632, AGX::FMADD32_M323216};
+        MachineInstrBuilder NewMI =
+            BuildMI(MBB, MI, MI.getDebugLoc(), TII->get(Opc[(I - 2) / 2]),
+                    MI.getOperand(0).getReg());
+        for (unsigned J = 1; J < 7; ++J) {
+          if (J == I)
+            NewMI.addReg(R16);
+          else
+            NewMI.add(MI.getOperand(J));
+        }
+        MI.eraseFromParent();
+        if (MRI.use_nodbg_empty(R))
+          Def->eraseFromParent(), Half.erase(Def);
+        Changed = true;
+        break;
       }
-  }
+    }
   Changed |= chainConstantAdds(MF, MRI, TII);
   return Changed;
 }

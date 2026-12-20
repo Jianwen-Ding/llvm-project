@@ -2,7 +2,6 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s --check-prefix=THREE
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-align-version-byte-stores=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-align-version-skip-alias-fallback=0 < %s | FileCheck %s --check-prefix=FOUR
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-truncated-compares=0 < %s | FileCheck %s --check-prefix=MOVE
 
 ; A row loop that loads words and stores bytes (int8 quantization, a mask):
 ; alias versioning's copy (L15-E546) is versioned again for a 4-byte aligned
@@ -34,9 +33,6 @@
 ; CHECK: fcmpsel gt, r{{[0-9]+}}h, r{{[0-9]+}}, u4, 1, 0
 ; CHECK-NOT: bitop 0101, r{{[0-9]+}}h, r{{[0-9]+}}l, 0
 ; CHECK: device_store 0, i8, xyzw,
-; MOVE-LABEL: mask:
-; MOVE: bitop 0101, r{{[0-9]+}}h, r{{[0-9]+}}l, 0
-; MOVE: device_store 0, i8, xyzw,
 
 define agx_kernel void @quant(ptr addrspace(1) %x, ptr addrspace(1) %q, float %s) {
 entry:

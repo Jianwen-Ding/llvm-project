@@ -285,18 +285,6 @@ static bool isLaneMovement(const Value *V) {
   return isa<SelectInst, BitCastInst, ExtractElementInst, InsertElementInst>(V);
 }
 
-/// Shuffles that undo each other: a value whose every thread (and element)
-/// is, through shuffles, selects and element moves that depend only on the
-/// thread index, the same thread's (and element's) bits of one earlier value
-/// is that value. The PTX front end's mma emulation moves the elements of D from the
-/// matrix unit's layout to the PTX fragment layout and the next mma's C back:
-/// a chain of mmas keeps its accumulator in the unit's layout. Each candidate
-/// is checked in all 32 threads.
-static cl::opt<bool> AGXSIMDScans(
-    "agx-simd-scans", cl::init(true), cl::Hidden,
-    cl::desc("A SIMD-group's inclusive integer add scan by shuffles up 1, 2, "
-             "4, 8 and 16 as one simd_prefix plus the value"));
-
 /// Whether select(Cond, shuffled, 0) (ShuffleOnTrue; else the arms swapped)
 /// keeps the shuffled value exactly in the lanes D and above.
 static bool keepsLanesFrom(Value *Cond, bool ShuffleOnTrue, uint64_t D) {
@@ -322,199 +310,6 @@ static bool keepsLanesFrom(Value *Cond, bool ShuffleOnTrue, uint64_t D) {
   }
 }
 
-// Off by default: a simd reduction is 22.9 cycles of latency and of issue
-// interval (instruction-bench), the butterfly about 34 and 13 to 19; with
-// many SIMD-groups resident (agx-bench tput) the butterfly is as fast or
-// faster in every measured form (L15-E364).
-static cl::opt<bool> AGXSIMDReductions(
-    "agx-simd-reductions", cl::init(false), cl::Hidden,
-    cl::desc("A SIMD-group's xor-butterfly reduction (shuffles xor 1, 2, 4, "
-             "8 and 16) as one simd reduction"));
-
-/// The xor butterfly over a SIMD-group's 32 lanes, x' = x op shuffle_xor(x,
-/// d) for d = 1, 2, 4, 8 and 16 in any order (quad shuffles for 1 and 2 as
-/// well), leaves every lane the reduction of all 32: for a 32- or 16-bit
-/// integer add, and, or, xor, or signed / unsigned min / max (exact, in any
-/// order) it is the hardware's simd reduction of x, one instruction for ten
-/// (L15-E362). A float add or multiply is the same where the butterfly's
-/// order is the hardware's: lanes 2k and 2k+1 first, then neighbouring pairs,
-/// i.e. d = 1, 2, 4, 8, 16 (in a butterfly a lane and its partner compute
-/// a op b and b op a, the same value, so every lane holds that one pairwise
-/// tree; the coverage recordings simd_fadd fail with the halves-first tree),
-/// rounding each step like fadd / fmul and flushing fp32 denormals like
-/// them; not with IEEE fp32 denormals in software, half denormal flushing or
-/// canonical NaNs (L15-E363). The halves-first order, d = 16, 8, 4, 2, 1,
-/// is that tree over the lanes in bit-reversed order (its level l joins the
-/// lanes whose low 5 - l index bits agree, which are the neighbours-first
-/// blocks of lanes bitreverse5(i)). The reversal swaps lane bits 0 and 4,
-/// and 1 and 3: y = bit 0 != bit 4 ? shuffle_xor(x, 17) : x, then the same
-/// with bits 1 and 3 and 10, and the reduction of y, five instructions for
-/// ten (one shuffle at the reversed index would read all four threads of a
-/// quad, which the quad index merge does not allow). A shuffle
-/// from an inactive lane is undefined
-/// (as in simdScans), so where some lanes are inactive the reduction of the
-/// active ones is one of the original's results.
-bool AGXCGP::simdReductions(Function &F, const AGXSubtarget &ST) {
-  if (!AGXSIMDReductions || !ST.hasSIMDReduce())
-    return false;
-  bool Float32 = !ST.hasCanonicalNaN() &&
-                 !(ST.hasIEEEFP32() && F.getDenormalMode(APFloat::IEEEsingle()) ==
-                                           DenormalMode::getIEEE());
-  bool Float16 = !ST.hasCanonicalNaN() &&
-                 F.getDenormalMode(APFloat::IEEEhalf()) == DenormalMode::getIEEE();
-  // The value a shuffle moves, through the bitcasts around an integer shuffle
-  // of a float.
-  auto Strip = [](Value *V) {
-    if (auto *BC = dyn_cast<BitCastInst>(V))
-      return BC->getOperand(0);
-    return V;
-  };
-  // The step v' = op(v, shuffle_xor(v, d)): its op code, v, d and shuffle.
-  auto Step = [&](Value *V, int &Op, Value *&Prev, unsigned &D,
-                  Instruction *&Shuffle) {
-    auto *I = dyn_cast<Instruction>(V);
-    if (!I)
-      return false;
-    Type *Ty = I->getType();
-    bool Int = Ty->isIntegerTy(32) || Ty->isIntegerTy(16);
-    if (!Int && !(Ty->isFloatTy() && Float32) && !(Ty->isHalfTy() && Float16))
-      return false;
-    Value *A, *B;
-    int O = -1;
-    if (auto *BO = dyn_cast<BinaryOperator>(I)) {
-      A = BO->getOperand(0);
-      B = BO->getOperand(1);
-      switch (BO->getOpcode()) {
-      case Instruction::Add: O = 16; break;
-      case Instruction::And: O = 0; break;
-      case Instruction::Or: O = 2; break;
-      case Instruction::Xor: O = 4; break;
-      case Instruction::FAdd: O = 1; break;
-      case Instruction::FMul: O = 3; break;
-      default: return false;
-      }
-    } else if (auto *II = dyn_cast<IntrinsicInst>(I)) {
-      switch (II->getIntrinsicID()) {
-      case Intrinsic::smin: O = 20; break;
-      case Intrinsic::smax: O = 22; break;
-      case Intrinsic::umin: O = 28; break;
-      case Intrinsic::umax: O = 30; break;
-      default: return false;
-      }
-      A = II->getArgOperand(0);
-      B = II->getArgOperand(1);
-    } else {
-      return false;
-    }
-    for (int K = 0; K < 2; ++K, std::swap(A, B)) {
-      auto *Sh = dyn_cast<IntrinsicInst>(Strip(B));
-      if (!Sh || (Sh->getIntrinsicID() != Intrinsic::agx_simd_shuffle_xor &&
-                  Sh->getIntrinsicID() != Intrinsic::agx_quad_shuffle_xor))
-        continue;
-      Value *Src = Sh->getArgOperand(0);
-      if (Src != A && Strip(Src) != A)
-        continue;
-      if (Src->getType()->getPrimitiveSizeInBits() !=
-          Ty->getPrimitiveSizeInBits())
-        continue;
-      auto *C = dyn_cast<ConstantInt>(Sh->getArgOperand(1));
-      if (!C)
-        continue;
-      uint64_t Dist = C->getZExtValue();
-      bool Ok = (Sh->getIntrinsicID() == Intrinsic::agx_simd_shuffle_xor &&
-                 (Dist == 1 || Dist == 2 || Dist == 4 || Dist == 8 ||
-                  Dist == 16)) ||
-                (Sh->getIntrinsicID() == Intrinsic::agx_quad_shuffle_xor &&
-                 (Dist == 1 || Dist == 2));
-      if (!Ok)
-        continue;
-      Op = O;
-      Prev = A;
-      D = Dist;
-      Shuffle = Sh;
-      return true;
-    }
-    return false;
-  };
-  // Value handles: a replaced chain's dead steps may be another chain's
-  // top or base (a longer butterfly), which is then skipped.
-  // The reduction goes after the last shuffle, which the active threads of
-  // the butterfly execute (the last op may have been sunk into a branch,
-  // e.g. under thread 0's atomic); all its shuffles are in that block.
-  SmallVector<std::tuple<WeakVH, WeakVH, int, bool, WeakVH>, 4> Found;
-  for (Instruction &I : instructions(F)) {
-    int Op = -1, StepOp;
-    unsigned Seen = 0, D;
-    Value *V = &I, *Prev;
-    Instruction *Bottom = nullptr, *Sh, *Top = nullptr;
-    bool OneBlock = true;
-    // From the top: the hardware's float order is d = 16, 8, 4, 2, 1 here,
-    // the bit-reversed one d = 1, 2, 4, 8, 16.
-    bool Ordered = true, Reversed = true;
-    int N = 0;
-    for (; N < 5 && Step(V, StepOp, Prev, D, Sh); ++N) {
-      if ((Op != -1 && StepOp != Op) || (Seen & D))
-        break;
-      if (!Top)
-        Top = Sh;
-      OneBlock &= Sh->getParent() == Top->getParent();
-      Ordered &= D == (16u >> N);
-      Reversed &= D == (1u << N);
-      Op = StepOp;
-      Seen |= D;
-      Bottom = cast<Instruction>(V);
-      V = Prev;
-    }
-    if (N != 5 || Seen != 31 || !OneBlock)
-      continue;
-    bool Permute = false;
-    if (I.getType()->isFloatingPointTy()) {
-      if (!Ordered && !Reversed)
-        continue;
-      Permute = !Ordered;
-      // A multiply the first add could fuse with: the old code may differ.
-      if (Op == 1 && Bottom->hasAllowContract() && isa<FPMathOperator>(V) &&
-          cast<Operator>(V)->getOpcode() == Instruction::FMul)
-        continue;
-    }
-    Found.push_back({&I, V, Op, Permute, Top});
-  }
-  bool Changed = false;
-  Value *Swap04 = nullptr, *Swap13 = nullptr;
-  for (auto &[IH, XH, Op, Permute, TopH] : Found) {
-    auto *I = dyn_cast_or_null<Instruction>(IH);
-    auto *Top = dyn_cast_or_null<Instruction>(TopH);
-    Value *X = XH;
-    if (!I || !X || !Top)
-      continue;
-    Changed = true;
-    if (Permute && !Swap04) {
-      // Whether the thread's bits 0 and 4 (1 and 3) differ.
-      IRBuilder<> E(&*F.getEntryBlock().getFirstInsertionPt());
-      Value *Lane = E.CreateIntrinsic(Intrinsic::agx_thread_index_in_simdgroup,
-                                      ArrayRef<Type *>(), ArrayRef<Value *>());
-      Value *Mix = E.CreateXor(Lane, E.CreateLShr(Lane, 4));
-      Swap04 = E.CreateICmpNE(E.CreateAnd(Mix, 1), E.getInt32(0));
-      Value *Mix2 = E.CreateXor(Lane, E.CreateLShr(Lane, 2));
-      Swap13 = E.CreateICmpNE(E.CreateAnd(Mix2, 2), E.getInt32(0));
-    }
-    IRBuilder<> B(Top->getNextNode());
-    if (Permute)
-      for (auto [Swap, K] : {std::pair(Swap04, 17), std::pair(Swap13, 10)})
-        X = B.CreateSelect(
-            Swap,
-            B.CreateIntrinsic(Intrinsic::agx_simd_shuffle_xor, {X->getType()},
-                              {X, B.getInt32(K)}),
-            X);
-    Value *R = B.CreateIntrinsic(Intrinsic::agx_simd_reduce, {X->getType()},
-                                 {X, B.getInt32(Op)});
-    R->takeName(I);
-    I->replaceAllUsesWith(R);
-    RecursivelyDeleteTriviallyDeadInstructions(I);
-  }
-  return Changed;
-}
-
 /// The Hillis-Steele inclusive add scan of a SIMD-group's 32 lanes,
 ///   x' = x + (lane >= d ? shuffle_up(x, d) : 0), d = 1, 2, 4, 8, 16,
 /// is the hardware's exclusive simd_prefix of x0 plus x0: 2 instructions
@@ -524,7 +319,7 @@ bool AGXCGP::simdReductions(Function &F, const AGXSubtarget &ST) {
 /// active ones is one of the original's results.
 bool AGXCGP::simdScans(Function &F, const AGXSubtarget &ST) {
   using namespace PatternMatch;
-  if (!AGXSIMDScans || !ST.hasSIMDReduce())
+  if (!ST.hasSIMDReduce())
     return false;
   // The prefix goes after the last shuffle (d = 16), which the threads of
   // the scan execute together: the last add may have been sunk into a
@@ -597,6 +392,13 @@ bool AGXCGP::simdScans(Function &F, const AGXSubtarget &ST) {
   return Changed;
 }
 
+/// Shuffles that undo each other: a value whose every thread (and element)
+/// is, through shuffles, selects and element moves that depend only on the
+/// thread index, the same thread's (and element's) bits of one earlier value
+/// is that value. The PTX front end's mma emulation moves the elements of D
+/// from the matrix unit's layout to the PTX fragment layout and the next mma's
+/// C back: a chain of mmas keeps its accumulator in the unit's layout. Each
+/// candidate is checked in all 32 threads.
 bool AGXCGP::foldLaneIdentities(Function &F) {
   if (none_of(instructions(F), [](Instruction &I) {
         return isa<IntrinsicInst>(I) && isLaneMovement(&I);
@@ -955,11 +757,6 @@ bool AGXCGP::lowerMatrixFMA(Function &F, const AGXSubtarget &ST) {
 
 /// The range of V through additions, subtractions and masks by constants,
 /// from the ranges ValueTracking gives its leaves (a SIMD lane's [0, 32)).
-static cl::opt<bool> AGXRangedComparesBounds(
-    "agx-ranged-compares-bounds", cl::init(true), cl::Hidden,
-    cl::desc("Ranged compares with the positions' upper bounds and known "
-             "bits"));
-
 static ConstantRange rangeThroughOffsets(Value *V, const SimplifyQuery &SQ,
                                          unsigned Depth = 0,
                                          bool KnownBits = false) {
@@ -1009,7 +806,7 @@ bool AGXCGP::rangedCompares(Function &F) {
   // 64-bit offsets with them).
   // (with the kernel's upper bounds of positions and the grid's, as for
   // any analysis whose ranges are taken off again: L15-E491)
-  AnalysisRanges Ranges(F, /*ForAnalysis=*/AGXRangedComparesBounds);
+  AnalysisRanges Ranges(F, /*ForAnalysis=*/true);
   bool Changed = false;
   for (Instruction &I : make_early_inc_range(instructions(F))) {
     auto *Cmp = dyn_cast<ICmpInst>(&I);
@@ -1024,15 +821,13 @@ bool AGXCGP::rangedCompares(Function &F) {
     // (deciding it with known bits too: the or of two bounded positions;
     // not for the rebasing below, whose x < c - k for a loop's x + k < c
     // kept two congruent counters apart, L15-E431)
-    if (AGXRangedComparesBounds) {
-      ConstantRange RB = rangeThroughOffsets(Cmp->getOperand(0), Q, 0, true);
-      ConstantRange KB = rangeThroughOffsets(Cmp->getOperand(1), Q, 0, true);
-      if (!RB.isFullSet() && !KB.isFullSet()) {
-        if (RB.icmp(Cmp->getPredicate(), KB))
-          Known = true;
-        else if (RB.icmp(Cmp->getInversePredicate(), KB))
-          Known = false;
-      }
+    ConstantRange RB = rangeThroughOffsets(Cmp->getOperand(0), Q, 0, true);
+    ConstantRange KB = rangeThroughOffsets(Cmp->getOperand(1), Q, 0, true);
+    if (!RB.isFullSet() && !KB.isFullSet()) {
+      if (RB.icmp(Cmp->getPredicate(), KB))
+        Known = true;
+      else if (RB.icmp(Cmp->getInversePredicate(), KB))
+        Known = false;
     }
     if (!Known && (R.isFullSet() || K.isFullSet()))
       continue;
@@ -1579,131 +1374,6 @@ bool AGXCGP::lanePermutations(Function &F) {
     New->takeName(Root);
     Root->replaceAllUsesWith(New);
     RecursivelyDeleteTriviallyDeadInstructions(Root);
-    Changed = true;
-  }
-  return Changed;
-}
-
-static cl::opt<bool> AGXAtomicOptimizer(
-    "agx-atomic-optimizer", cl::init(false), cl::Hidden,
-    cl::desc("Combine the atomics of a SIMD-group to one uniform address into "
-             "one atomic of the group's reduction (as AMDGPUAtomicOptimizer)"));
-
-/// The AGX SIMD-group reduction operation (AGX::SIMDOp numbering of
-/// llvm.agx.simd.reduce) for an atomicrmw, or -1.
-static int simdOpFor(const AtomicRMWInst &RMW) {
-  bool Int32 = RMW.getType()->isIntegerTy(32);
-  switch (RMW.getOperation()) {
-  case AtomicRMWInst::Add:
-  case AtomicRMWInst::Sub:
-    return Int32 ? 16 : -1;
-  case AtomicRMWInst::And:
-    return Int32 ? 0 : -1;
-  case AtomicRMWInst::Or:
-    return Int32 ? 2 : -1;
-  case AtomicRMWInst::Xor:
-    return Int32 ? 4 : -1;
-  case AtomicRMWInst::Min:
-    return Int32 ? 20 : -1;
-  case AtomicRMWInst::Max:
-    return Int32 ? 22 : -1;
-  case AtomicRMWInst::UMin:
-    return Int32 ? 28 : -1;
-  case AtomicRMWInst::UMax:
-    return Int32 ? 30 : -1;
-  default:
-    // Not fadd: a reduction rounds and flushes denormals unlike the atomic
-    // (PTX-formalization atom-f32-ftz).
-    return -1;
-  }
-}
-
-/// Atomics of every active thread of a SIMD-group to one (uniform) address
-/// become one atomic, done by the first active thread, of the reduction of
-/// their operands; the others' results are rebuilt from the old value and an
-/// exclusive scan (only for add and sub, which have one). 32-bit integers. Same-address
-/// atomics serialize in the memory system, which agx_cost does not model:
-/// off by default until hardware measurements decide it (EXPERIMENTS.md).
-bool AGXCGP::combineUniformAtomics(Function &F,
-                                   const TargetTransformInfo &TTI) {
-  if (!AGXAtomicOptimizer)
-    return false;
-  SmallVector<AtomicRMWInst *, 8> Candidates;
-  for (Instruction &I : instructions(F))
-    if (auto *RMW = dyn_cast<AtomicRMWInst>(&I))
-      if (!RMW->isVolatile() && simdOpFor(*RMW) >= 0)
-        Candidates.push_back(RMW);
-  if (Candidates.empty())
-    return false;
-  DominatorTree DT(F);
-  CycleInfo CI;
-  CI.compute(F);
-  UniformityInfo UI(DT, CI, &TTI);
-  UI.compute();
-
-  bool Changed = false;
-  for (AtomicRMWInst *RMW : Candidates) {
-    Value *Ptr = RMW->getPointerOperand();
-    if (UI.isDivergentAtUse(RMW->getOperandUse(AtomicRMWInst::getPointerOperandIndex())))
-      continue;
-    AtomicRMWInst::BinOp Op = RMW->getOperation();
-    bool Scan = Op == AtomicRMWInst::Add || Op == AtomicRMWInst::Sub;
-    if (!RMW->use_empty() && !Scan)
-      continue;
-    Type *Ty = RMW->getType();
-    Value *V = RMW->getValOperand();
-    int HWOp = simdOpFor(*RMW);
-    IRBuilder<> B(RMW);
-    Value *Total, *Before = nullptr;
-    // From the ballot of the active threads (the active-thread special
-    // registers disagree with it in agx_run).
-    Value *Ballot = B.CreateIntrinsic(Intrinsic::agx_simd_ballot,
-                                      ArrayRef<Type *>(), {B.getTrue()});
-    Value *Lane = B.CreateIntrinsic(Intrinsic::agx_thread_index_in_simdgroup,
-                                    ArrayRef<Type *>(), ArrayRef<Value *>());
-    Value *Active =
-        B.CreateIntrinsic(Intrinsic::ctpop, {B.getInt32Ty()}, {Ballot});
-    Value *Below = B.CreateAnd(
-        Ballot, B.CreateSub(B.CreateShl(B.getInt32(1), Lane), B.getInt32(1)));
-    Value *Index =
-        B.CreateIntrinsic(Intrinsic::ctpop, {B.getInt32Ty()}, {Below});
-    if (!UI.isDivergentAtUse(RMW->getOperandUse(1)) && Ty->isIntegerTy()) {
-      // A uniform operand: n times it for add and sub, itself otherwise.
-      bool Sum = Op == AtomicRMWInst::Add || Op == AtomicRMWInst::Sub;
-      Total = Sum ? B.CreateMul(V, Active) : V;
-      if (Sum && !RMW->use_empty())
-        Before = B.CreateMul(V, Index);
-    } else {
-      Total = B.CreateIntrinsic(Intrinsic::agx_simd_reduce, {Ty},
-                                {V, B.getInt32(HWOp)});
-      if (!RMW->use_empty())
-        Before = B.CreateIntrinsic(Intrinsic::agx_simd_prefix, {Ty},
-                                   {V, B.getInt32(HWOp)});
-    }
-    Value *First = B.CreateICmpEQ(Index, B.getInt32(0));
-    Instruction *Then = SplitBlockAndInsertIfThen(First, RMW, false);
-    BasicBlock *ThenBB = Then->getParent(), *Tail = RMW->getParent();
-    B.SetInsertPoint(Then);
-    AtomicRMWInst *One = B.CreateAtomicRMW(Op, Ptr, Total, RMW->getAlign(),
-                                           RMW->getOrdering(),
-                                           RMW->getSyncScopeID());
-    One->setVolatile(false);
-    if (!RMW->use_empty()) {
-      B.SetInsertPoint(RMW);
-      PHINode *Old = B.CreatePHI(Ty, 2);
-      Old->addIncoming(One, ThenBB);
-      Old->addIncoming(PoisonValue::get(Ty), ThenBB->getSinglePredecessor());
-      // The first active thread's lane: the lowest set bit of the ballot.
-      Value *FirstLane = B.CreateIntrinsic(Intrinsic::cttz, {B.getInt32Ty()},
-                                           {Ballot, B.getTrue()});
-      Value *Base = B.CreateIntrinsic(Intrinsic::agx_simd_shuffle, {Ty},
-                                      {Old, FirstLane});
-      Value *Result = Op == AtomicRMWInst::Sub ? B.CreateSub(Base, Before)
-                                               : B.CreateAdd(Base, Before);
-      RMW->replaceAllUsesWith(Result);
-    }
-    (void)Tail;
-    RMW->eraseFromParent();
     Changed = true;
   }
   return Changed;

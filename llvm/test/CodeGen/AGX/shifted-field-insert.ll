@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-shifted-field-insert=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; (x << s) | q with s above iadd's 4 places, x within its field and q zero
 ; there: the shift is a bfi already, so one bfi inserting x into q saves the
@@ -9,8 +8,6 @@
 ; CHECK: bfi {{r[0-9]+}}, {{r[0-9]+}}, {{r[0-9]+}}, 6, mask 0x3F
 ; CHECK: bfi {{r[0-9]+}}, {{r[0-9]+}}, {{r[0-9]+}}, 12, mask 0xF
 ; CHECK-NOT: {{^	}}or	
-; OFF-LABEL: idx3:
-; OFF: {{^	}}or	
 define agx_kernel void @idx3(ptr addrspace(1) %p) {
   %x = call i32 @llvm.agx.thread.position.in.grid.x()
   %y = call i32 @llvm.agx.thread.position.in.grid.y()

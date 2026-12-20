@@ -2,8 +2,6 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-alignment-versioning=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-align-version-byte-loads=0 < %s | FileCheck %s --check-prefix=NOBL
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-alignment-versioning-elements=0 < %s | FileCheck %s --check-prefix=ONE
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-signed-bytes-half-lanes=0 < %s | FileCheck %s --check-prefix=NOLANE
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-signed-byte-pairs=0 < %s | FileCheck %s --check-prefix=NOPAIR
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-align-version-mask-bytes=0 < %s | FileCheck %s --check-prefix=NOMASK
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-align-version-converted-bytes=0 < %s | FileCheck %s --check-prefix=NOCONV
 
@@ -635,16 +633,7 @@ declare <4 x float> @llvm.fma.v4f32(<4 x float>, <4 x float>, <4 x float>)
 ; CHECK: imadd {{r[0-9]+}}, {{r[0-9]+[lh]}}.sx, {{r[0-9]+[lh]}}.sx,
 ; CHECK: stop
 ; Each pair of lanes (a 32-bit register's halves) is biased by one xor with
-; 0x00800080 (8388736) (L15-E488); with the option off, one xor per lane.
-; NOPAIR-LABEL: dot_i8:
-; NOPAIR: %loop.aligned
-; NOPAIR: xor {{r[0-9]+[lh]}}, {{r[0-9]+[lh]}}, 128
-; NOPAIR: stop
-; NOLANE-LABEL: dot_i8:
-; NOLANE: %loop.aligned
-; NOLANE: bitop 0101, {{r[0-9]+}}, {{r[0-9]+[lh]}}, 0
-; NOLANE-NOT: .sx
-; NOLANE: stop
+; 0x00800080 (8388736) (L15-E488).
 ; OFF-LABEL: dot_i8:
 ; OFF-NOT: i8, xyzw
 ; OFF: stop

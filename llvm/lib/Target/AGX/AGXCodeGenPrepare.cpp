@@ -1786,7 +1786,6 @@ bool AGXCodeGenPrepare::runOnFunction(Function &F) {
   // (before the scan recognition, which matches the folded segment tests)
   Changed |= rangedCompares(F);
   Changed |= simdScans(F, ST);
-  Changed |= simdReductions(F, ST);
   Changed |= ownValueShifts(F);
   Changed |= mergeLoopExits(F);
   {
@@ -1800,7 +1799,6 @@ bool AGXCodeGenPrepare::runOnFunction(Function &F) {
   Changed |= lanePermutations(F);
   if (ST.hasQuadShuffleIndexMerge())
     Changed |= lowerDivergentShuffles(F, TTI);
-  Changed |= combineUniformAtomics(F, TTI);
   Changed |= lowerConstrainedFP(F);
   if (!ST.hasIEEEFP32())
     Changed |= tanhPlusOnes(F);

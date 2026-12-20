@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-select-boolean-logic16=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A chain of i1 selects (the checks of IEEE binary32 operations run together,
 ; each falling back to the run's condition so far) is promoted to 16 bits,
@@ -15,9 +14,6 @@
 ; CHECK:         fcmpsel eq, r{{[0-9]+}}l, u4, 0.0, r{{[0-9]+}}l, 1
 ; CHECK-NEXT:    fcmpsel gt, [[R:r[0-9]+l]],
 ; CHECK-NEXT:    if_icmp r0l, nueq, [[R]], 0, 1
-; OFF-LABEL: k:
-; OFF:           {{^}}	or	r{{[0-9]+}}l
-; OFF:           and	r{{[0-9]+}}, r{{[0-9]+}}l, 1
 define void @k(ptr addrspace(1) %o, float %x, float %y, float %z, i32 %c) {
 entry:
   %p0 = icmp eq i32 %c, 7

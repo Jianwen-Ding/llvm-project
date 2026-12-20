@@ -1,7 +1,7 @@
 ; A long chain of truth values that each fall back to the previous one
 ; (select c, (select d, true, p), p), as the IEEE run checks build them:
 ; the freeze of truth logic is pushed into at most
-; -agx-freeze-truth-chain-links of its links (each link frozen beside the
+; FreezeTruthChainLinks (12) of its links (each link frozen beside the
 ; original doubles the work; 40 links did not finish).
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c < %s | FileCheck %s
 

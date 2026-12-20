@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants -verify-machineinstrs -agx-fold-uniform-copy-chains=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; MLIR's row_axpy_dyn: the scale, a kernel argument, reaches the versioned
 ; loop through copies across blocks; its fmas read the argument's uniform
@@ -10,9 +9,6 @@
 ; CHECK: .LBB0_4:
 ; CHECK-COUNT-8: fmadd32 r{{[0-9]+}}, u7, r{{[0-9]+}}, r{{[0-9]+}}
 ; CHECK: jmp_exec_any .LBB0_4
-; OFF-LABEL: row_axpy_dyn:
-; OFF: .LBB0_4:
-; OFF: fmadd32 r{{[0-9]+}}, r1, r{{[0-9]+}}, r{{[0-9]+}}
 
 target datalayout = "e-m:e-p:64:64-p1:64:64-p3:32:32-p4:64:64-p5:32:32-i1:8-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-v16:16-v32:32-v64:64-v96:32-v128:128-n16:32:64-S32-A5-G1"
 target triple = "agx"

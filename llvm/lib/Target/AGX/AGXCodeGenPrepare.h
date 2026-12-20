@@ -223,7 +223,6 @@ bool nonNegXorDivisions(Function &F);
 bool floorModulos(Function &F);
 
 // SIMD-group lane patterns (AGXCodeGenPrepareLanes.cpp).
-bool simdReductions(Function &F, const AGXSubtarget &ST);
 bool simdScans(Function &F, const AGXSubtarget &ST);
 bool foldLaneIdentities(Function &F);
 bool lowerDivergentShuffles(Function &F, const TargetTransformInfo &TTI);
@@ -233,7 +232,6 @@ bool ownValueShifts(Function &F);
 bool quadXorShuffles(Function &F);
 bool quadShifts(Function &F);
 bool lanePermutations(Function &F);
-bool combineUniformAtomics(Function &F, const TargetTransformInfo &TTI);
 
 // Min / max and NaN handling (AGXCodeGenPrepareMinMax.cpp).
 bool convertedMinMaxNum(Function &F);

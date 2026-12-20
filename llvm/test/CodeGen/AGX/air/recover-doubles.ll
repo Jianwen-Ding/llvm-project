@@ -1,9 +1,8 @@
-; With -agx-air-native-f64, agx-lower-air compiles calls to AIR's software f64 library (double as i64
+; agx-lower-air compiles calls to AIR's software f64 library (double as i64
 ; bits) rounded to nearest as double operations, which AGX lowers with its own
 ; software f64; a directed rounding stays a call.
 ; RUN: llc -mtriple=air -air-portable %s -o %t.air.ll
-; RUN: opt -mtriple=agx -mcpu=agx-g14g -passes=agx-lower-air -agx-air-native-f64 -S %t.air.ll | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14g -passes=agx-lower-air -agx-air-native-f64=0 -agx-air-native-f64-arith=0 -S %t.air.ll \
+; RUN: opt -mtriple=agx -mcpu=agx-g14g -passes=agx-lower-air -agx-air-native-f64-arith=0 -S %t.air.ll \
 ; RUN:   | FileCheck %s --check-prefix=OFF
 ; By default (-agx-air-native-f64-arith) only addition, subtraction,
 ; multiplication, fused multiply-add, division, square root and the
@@ -12,15 +11,6 @@
 ; short paths for them; the library's comparisons are as fast as AGX's.
 ; RUN: opt -mtriple=agx -mcpu=agx-g14g -passes=agx-lower-air -S %t.air.ll | FileCheck %s --check-prefix=ARITH
 
-; CHECK-LABEL: define agx_kernel void @k(
-; CHECK: fadd double
-; CHECK: fmul double
-; CHECK: call double @llvm.fma.f64(
-; CHECK: fcmp olt double
-; CHECK: fptrunc double {{.*}} to float
-; CHECK: fsub double
-; CHECK-NOT: fdiv double
-; CHECK: ret void
 ; OFF-NOT: fadd double
 ; ARITH-LABEL: define agx_kernel void @k(
 ; ARITH: fadd double

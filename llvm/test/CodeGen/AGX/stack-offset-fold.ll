@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-stack-offset-fold=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A stack access at a frame index plus a constant (a private array's element)
 ; is an immediate offset, the object's offset plus the constant (b, at 32: b[5]
@@ -11,10 +10,6 @@
 ; CHECK-NOT: mov_imm {{r[0-9]+}}, 32
 ; CHECK: iadd {{r[0-9]+}}, 32, {{r[0-9]+}}, lsl 2
 ; CHECK: stack_load 1, i32, x, {{r[0-9]+}}, 52
-; Without the immediate offset, b[5]'s address is still one constant.
-; OFF-LABEL: priv2:
-; OFF: mov_imm [[R:r[0-9]+]], 52
-; OFF: stack_load 1, i32, x, {{r[0-9]+}}, [[R]]
 define agx_kernel void @priv2(ptr addrspace(1) %in, ptr addrspace(1) %idx, ptr addrspace(1) %out) {
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
   %pa = getelementptr float, ptr addrspace(1) %in, i32 %t

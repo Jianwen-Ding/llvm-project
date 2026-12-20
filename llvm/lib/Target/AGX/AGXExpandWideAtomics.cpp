@@ -59,24 +59,10 @@ using namespace llvm;
 
 static constexpr unsigned NumLocks = 1024;
 
-static cl::opt<bool> UniformBatch(
-    "agx-wide-atomics-batch", cl::init(true), cl::Hidden,
-    cl::desc("Read-modify-write and compare-and-swap wide atomics whose SIMD "
-             "group's active threads all access one address take the lock "
-             "once for all of them, the operations applied in lane order"));
-
 static cl::opt<bool> CASBatchTryFirst(
     "agx-cas-batch-try-first", cl::init(false), cl::Hidden,
     cl::desc("Each thread tries one compare-and-swap before the batch (only "
              "the threads that failed are batched)"));
-
-static cl::opt<bool> CASBatch(
-    "agx-cas-batch", cl::init(true), cl::Hidden,
-    cl::desc("32-bit read-modify-write atomics that are compare-and-swap "
-             "loops (atomicInc / atomicDec, f16x2 / bf16x2 additions, float "
-             "min / max): after one try, the threads whose try failed on one "
-             "address take one compare-and-swap of their group's result, the "
-             "operations applied in lane order"));
 
 static cl::opt<unsigned> AggregateRounds(
     "agx-aggregate-atomics", cl::init(32), cl::Hidden,
@@ -330,7 +316,7 @@ static void expand(Instruction &I, unsigned Bits, GlobalVariable *Locks) {
 
   BasicBlock *UniEnd = nullptr;
   Value *UniResult = nullptr;
-  if (UniformBatch && (isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I))) {
+  if (isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I)) {
     // whether the group's active threads all access one address
     Value *Pending = B.CreateIntrinsic(B.getInt32Ty(), Intrinsic::agx_simd_ballot, {B.getTrue()});
     Value *First = B.CreateBinaryIntrinsic(Intrinsic::cttz, Pending, B.getTrue());
@@ -622,6 +608,11 @@ static bool isAggregatable(const AtomicRMWInst &RMW, bool FloatOk) {
   return false;
 }
 
+static cl::opt<bool> AggregateRoundsUnlikely(
+    "agx-aggregate-atomics-rounds-unlikely", cl::init(true), cl::Hidden,
+    cl::desc("The neighbour test's branch to the aggregation rounds weighted "
+             "unlikely, so that the plain atomics fall through"));
+
 /// The atomic addition RMW for a SIMD group (Cycles' film accumulation: up to
 /// 30 threads of a group add to one pixel, and the device serializes atomics
 /// on one word):
@@ -638,18 +629,6 @@ static bool isAggregatable(const AtomicRMWInst &RMW, bool FloatOk) {
 ///
 /// A uniform address needs one round and no test. The sum of a float group
 /// is rounded differently from any order of the single additions.
-static cl::opt<bool> AggregateNeighborTest(
-    "agx-aggregate-atomics-neighbor-test", cl::init(true), cl::Hidden,
-    cl::desc("Aggregate a SIMD group's atomic additions only where some "
-             "thread's address is the one before it's (in lane order, "
-             "cyclically): every thread its own address takes the plain "
-             "atomic, without the rounds' ballots and shuffles"));
-
-static cl::opt<bool> AggregateRoundsUnlikely(
-    "agx-aggregate-atomics-rounds-unlikely", cl::init(true), cl::Hidden,
-    cl::desc("The neighbour test's branch to the aggregation rounds weighted "
-             "unlikely, so that the plain atomics fall through"));
-
 static void expandAggregate(AtomicRMWInst &RMW, bool Uniform, unsigned Rounds) {
   LLVMContext &Ctx = RMW.getContext();
   const DataLayout &DL = RMW.getDataLayout();
@@ -682,7 +661,7 @@ static void expandAggregate(AtomicRMWInst &RMW, bool Uniform, unsigned Rounds) {
   // L15-E798)
   BasicBlock *Plain = nullptr;
   Instruction *PlainRMW = nullptr;
-  if (!Uniform && AggregateNeighborTest) {
+  if (!Uniform) {
     Plain = BasicBlock::Create(Ctx, "atomic.agg.plain", F, Exit);
     IRBuilder<> PB(Pre->getTerminator());
     Value *Addr =
@@ -864,8 +843,7 @@ bool AGXExpandWideAtomics::runOnFunction(Function &F) {
     }
     // 16-bit compare-and-swaps (AtomicExpand's partword loops)
     if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I);
-        CASBatch && CX && ST && !ST->hasMesaISA() &&
-        !CX->isVolatile() &&
+        CX && ST && !ST->hasMesaISA() && !CX->isVolatile() &&
         DL.getTypeStoreSize(CX->getCompareOperand()->getType()) == 2 &&
         CX->getAlign() >= 2 &&
         !CX->getCompareOperand()->getType()->isPointerTy() &&
@@ -881,7 +859,7 @@ bool AGXExpandWideAtomics::runOnFunction(Function &F) {
       continue;
     }
     if (auto *RMW = dyn_cast<AtomicRMWInst>(&I);
-        CASBatch && RMW && ST && !ST->hasMesaISA() &&
+        RMW && ST && !ST->hasMesaISA() &&
         (DL.getTypeStoreSize(RMW->getType()) == 4 ||
          (DL.getTypeStoreSize(RMW->getType()) == 2 && RMW->getAlign() >= 2)) &&
         !RMW->getType()->isPointerTy() &&

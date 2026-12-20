@@ -1,6 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs \
-; RUN:   -agx-copysign-bfi=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; copysign of a variable magnitude is one bfi (the magnitude's low bits into
 ; the sign's value); a constant magnitude keeps the masks on the ALUs.
@@ -8,8 +6,6 @@
 ; CHECK-LABEL: cs32:
 ; CHECK:       bfi [[R:r[0-9]+]], u3, u2, 0, mask 0x7FFFFFFF
 ; CHECK-NEXT:  device_store 0, i32, x, [[R]],
-; OFF-LABEL:   cs32:
-; OFF:         or
 ; CHECK-LABEL: cs16:
 ; CHECK:       bfi [[R:r[0-9]+l]], u2h, u2l, 0, mask 0x7FFF
 ; CHECK-NEXT:  device_store 0, i16, x, [[R]],

@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-fdiv-int-divisor=0 -agx-fdiv-bounded-operands=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A float division by an integer converted to float (a mean's sum / n): the
 ; divisor is +-0 or of magnitude in [1, 2^64], so its scale 2^(128 - eb) is
@@ -10,8 +9,6 @@
 ; CHECK: rcp
 ; CHECK-NOT: 25165824
 ; CHECK: stop
-; OFF-LABEL: mean:
-; OFF: mov_imm {{r[0-9]+}}, 25165824
 define void @mean(ptr addrspace(1) %p, float %s, i32 %n) {
   %f = sitofp i32 %n to float
   %r = fdiv float %s, %f
@@ -25,8 +22,6 @@ define void @mean(ptr addrspace(1) %p, float %s, i32 %n) {
 ; CHECK-LABEL: by_sqrt:
 ; CHECK-NOT: 25165824
 ; CHECK: stop
-; OFF-LABEL: by_sqrt:
-; OFF: 25165824
 define void @by_sqrt(ptr addrspace(1) %p, float %a, float %v) {
   %s = call float @llvm.sqrt.f32(float %v)
   %d = fadd float %s, 1.0
@@ -48,13 +43,10 @@ declare float @llvm.sqrt.f32(float)
 ; No NaN select for an operand known not to be a NaN (the converted integer
 ; divisor): one for the dividend only (L15-E345).
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s --check-prefix=NAN
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-fdiv-known-not-nan=0 < %s | FileCheck %s --check-prefix=NANOFF
 ; NAN-LABEL: mean:
 ; NAN-COUNT-1: fcmpsel eq
 ; NAN-NOT: fcmpsel eq
 ; NAN: stop
-; NANOFF-LABEL: mean:
-; NANOFF-COUNT-2: fcmpsel eq
 
 ; (1 - e) / (1 + e) with e = 2^(-c |x|) (a tanh-form GELU): e is at most 1,
 ; so the divisor is below 2^2: no size test (L15-E346).

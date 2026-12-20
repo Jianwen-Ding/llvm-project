@@ -1,7 +1,6 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs -agx-scattered-loads=false < %s | FileCheck %s --check-prefix=OFF
 
-; By default (-agx-scattered-loads), a device load whose address steps by at least 32
+; A device load whose address steps by at least 32
 ; bytes per lane touches a separate segment per lane and counts as two of the
 ; sixteen outstanding load requests (L16-E286).  Eight such loads fill the cap;
 ; loads one float apart per lane still issue twelve before waiting.
@@ -14,10 +13,6 @@
 ; CHECK-COUNT-12: device_load
 ; CHECK-NOT: device_load
 ; CHECK: wait
-; OFF-LABEL: scattered:
-; OFF-COUNT-12: device_load
-; OFF-NOT: device_load
-; OFF: wait
 
 define agx_kernel void @scattered(ptr addrspace(1) %p, ptr addrspace(1) %o) {
   %t = call i32 @llvm.agx.thread.position.in.grid.x()

@@ -39,20 +39,14 @@ using namespace llvm;
 
 #define DEBUG_TYPE "agx-advance-pointers"
 
-static cl::opt<bool> AGXPointersAdvanceFirst(
-    "agx-loop-pointers-advance-first", cl::init(true), cl::Hidden,
-    cl::desc("A single-block loop's device pointer stepped by a constant "
-             "after its accesses at immediate offsets: stepped first, the "
-             "offsets less the step"));
-
 static cl::opt<unsigned> AGXPointersAdvanceMin(
     "agx-loop-pointers-advance-min", cl::init(16), cl::Hidden,
-    cl::desc("Accesses a pointer needs for -agx-loop-pointers-advance-first "
+    cl::desc("Accesses a pointer needs to be stepped first "
              "(fewer wait less for the step's register than for its result)"));
 
 static cl::opt<unsigned> AGXPointersAdvanceMinStep(
     "agx-loop-pointers-advance-min-step", cl::init(4096), cl::Hidden,
-    cl::desc("Bytes a pointer must step for -agx-loop-pointers-advance-first "
+    cl::desc("Bytes a pointer must step to be stepped first "
              "(a column's rows apart; a row's few hundred bytes waited for "
              "the step's result longer: rowcopy_vec4, matmul_naive)"));
 
@@ -142,7 +136,7 @@ static std::optional<int64_t> stepOf(const MachineInstr &MI, Register P,
 }
 
 bool AGXAdvancePointersPass::runOnMachineFunction(MachineFunction &MF) {
-  if (!AGXPointersAdvanceFirst || skipFunction(MF.getFunction()))
+  if (skipFunction(MF.getFunction()))
     return false;
   MachineRegisterInfo &MRI = MF.getRegInfo();
   bool Changed = false;

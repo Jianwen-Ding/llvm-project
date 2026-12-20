@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-select-implied-arms=0 < %s | FileCheck %s --check-prefix=OFF
 ;
 ; An i64 compare with a constant below 2^32 expands to select (hi == 0,
 ; lo cmp K, hi cmp 0). For a >u K the false arm, hi >u 0, is hi != 0, which
@@ -11,9 +10,6 @@
 ; CHECK-NEXT: icmpsel ueq, {{r[0-9]+}}, {{r[0-9]+}}, 0, [[L]], 1
 ; CHECK-NOT: icmpsel
 ; CHECK: stop
-; OFF-LABEL: {{^}}ugtv:
-; OFF-COUNT-3: icmpsel
-; OFF: stop
 
 ; CHECK-LABEL: {{^}}ultv:
 ; CHECK: icmpsel ult, [[M:r[0-9]+]], {{r[0-9]+}}, 255, 1, 0
