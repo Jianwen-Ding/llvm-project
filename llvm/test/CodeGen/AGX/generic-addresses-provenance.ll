@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-experimental-leaf-calls -stop-after=agx-lower-generic-addresses < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-experimental-leaf-calls -agx-generic-device-provenance=false -stop-after=agx-lower-generic-addresses < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-experimental-leaf-calls -verify-machineinstrs < %s -o /dev/null
 
 ; A generic pointer read from constant memory can only hold a device address:
@@ -23,9 +22,6 @@
 ; keeps pointers in integers: either could be the pointer) still tests.
 ; CHECK: lshr i32 %{{.*}}, 30
 ; CHECK: store i32 %{{.*}}, ptr addrspace(5)
-; OFF-LABEL: define internal void @use(
-; OFF: lshr i32 %{{.*}}, 30
-; OFF: lshr i32 %{{.*}}, 30
 
 define agx_kernel void @k(ptr addrspace(1) %out, i32 %i) {
   %buf = alloca i32, align 4, addrspace(5)

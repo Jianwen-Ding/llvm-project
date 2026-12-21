@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-rare-fallbacks < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-rare-fallbacks -agx-wide-division-unlikely=false < %s | FileCheck %s --check-prefix=OFF
 
 ; A test that a 64-bit division's operands fit 32 bits, (a | b) > 2^32 - 1
 ; (CodeGenPrepare's slow-division bypass reused): the 64-bit side unlikely
@@ -11,8 +10,6 @@
 ; CHECK: br i1 %wide, label %slow, label %fast, !prof
 ; CHECK: slow:
 ; CHECK-NEXT: !agx.cold
-; OFF-LABEL: define agx_kernel void @k(
-; OFF-NOT: !agx.cold
 
 declare i32 @llvm.agx.thread.position.in.grid.x()
 

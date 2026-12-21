@@ -66,30 +66,31 @@ static cl::opt<unsigned> CallTreeMaxGPRs(
     cl::desc("At most this many 32-bit general purpose registers in functions "
              "with real calls or called (0: no cap)"));
 
+/// Max capped at Cap registers (0: no cap), but at least 16: enough for any
+/// instruction's operands and the reserved r0.
+static unsigned capGPRs(unsigned Max, unsigned Cap) {
+  constexpr unsigned MinGPRs = 16;
+  return Cap ? std::min(Max, std::max(Cap, MinGPRs)) : Max;
+}
+
 unsigned AGXSubtarget::getMaxGPRsOfAllFunctions() const {
-  unsigned Max = DefaultMaxGPRs ? std::min(getMaxGPRs(), std::max(DefaultMaxGPRs.getValue(), 16u))
-                                : getMaxGPRs();
+  unsigned Max = capGPRs(getMaxGPRs(), DefaultMaxGPRs);
   // (used only where there are calls: the callee-saved set, what a kernel with calls declares)
-  if (CallTreeMaxGPRs && agxExperimentalLeafCallsEnabled())
-    Max = std::min(Max, std::max(CallTreeMaxGPRs.getValue(), 16u));
+  if (agxExperimentalLeafCallsEnabled())
+    Max = capGPRs(Max, CallTreeMaxGPRs);
   return Max;
 }
 
 unsigned AGXSubtarget::getMaxGPRs(const Function &F) const {
-  // Enough for any instruction's operands and the reserved r0.
-  constexpr unsigned MinGPRs = 16;
-  unsigned Max = getMaxGPRs();
-  if (DefaultMaxGPRs)
-    Max = std::min(Max, std::max<unsigned>(DefaultMaxGPRs, MinGPRs));
-  if (CallTreeMaxGPRs && F.hasFnAttribute("agx-call-tree"))
-    Max = std::min(Max, std::max<unsigned>(CallTreeMaxGPRs, MinGPRs));
-  if (unsigned N = F.getFnAttributeAsParsedInteger("agx-max-gprs", 0))
-    Max = std::min(Max, std::max(N, MinGPRs));
+  unsigned Max = capGPRs(getMaxGPRs(), DefaultMaxGPRs);
+  if (F.hasFnAttribute("agx-call-tree"))
+    Max = capGPRs(Max, CallTreeMaxGPRs);
+  Max = capGPRs(Max, F.getFnAttributeAsParsedInteger("agx-max-gprs", 0));
   if (unsigned T = F.getFnAttributeAsParsedInteger(
           "agx-max-threads-per-threadgroup", 0)) {
     // The largest register count with maxThreadsForHalves(2 * GPRs) >= T.
     unsigned K = std::max<unsigned>(divideCeil(std::min(T, 1024u), 64), 1);
-    Max = std::min(Max, std::max<unsigned>(alignDown(1664 / K, 8) / 2, MinGPRs));
+    Max = capGPRs(Max, alignDown(1664 / K, 8) / 2);
   }
   return Max;
 }

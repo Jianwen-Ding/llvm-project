@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants -verify-machineinstrs -agx-half-pointer-counters=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; MLIR's hdot_dyn: LSR steps both half rows by pointers, 16 bytes an
 ; iteration beside the counter of halves j (by 8). Each pointer is its base
@@ -13,8 +12,6 @@
 ; CHECK-NOT: iadd r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}, 16
 ; CHECK: iadd r[[J]], r[[J]], 8
 ; CHECK: jmp_exec_any .LBB0_8
-; OFF-LABEL: hdot_dyn:
-; OFF: iadd r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}, 16
 
 target datalayout = "e-m:e-p:64:64-p1:64:64-p3:32:32-p4:64:64-p5:32:32-i1:8-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-v16:16-v32:32-v64:64-v96:32-v128:128-n16:32:64-S32-A5-G1"
 target triple = "agx"

@@ -38,30 +38,11 @@
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
-#include "llvm/Support/CommandLine.h"
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
 
 #define DEBUG_TYPE "agx-vector-accesses"
-
-static cl::opt<bool> AGXNarrowVectorLoads(
-    "agx-narrow-vector-loads", cl::init(true), cl::Hidden,
-    cl::desc("Load only the used lanes of a vector load"));
-
-static cl::opt<bool> AGXNeighbourAlignment(
-    "agx-neighbour-alignment", cl::init(true), cl::Hidden,
-    cl::desc("Raise access alignments to what accesses of the same base that "
-             "run with them prove"));
-
-static cl::opt<bool> AGXWideLanesAs32(
-    "agx-wide-lanes-as-32", cl::init(true), cl::Hidden,
-    cl::desc("Load and store vectors of two 64-bit lanes as four 32-bit "
-             "lanes"));
-
-static cl::opt<bool> AGXSplitPermutedStores(
-    "agx-split-permuted-stores", cl::init(true), cl::Hidden,
-    cl::desc("Split vector stores whose lanes would need register copies"));
 
 namespace {
 
@@ -307,8 +288,7 @@ static bool raiseAlignments(BasicBlock &BB) {
 static bool wideLanesAs32(Instruction &I) {
   auto *LI = dyn_cast<LoadInst>(&I);
   auto *SI = dyn_cast<StoreInst>(&I);
-  Type *T = LI ? LI->getType() : SI->getValueOperand()->getType();
-  auto *VT = dyn_cast<FixedVectorType>(T);
+  auto *VT = dyn_cast<FixedVectorType>(getLoadStoreType(&I));
   if (!VT)
     return false;
   Type *E = VT->getElementType();
@@ -322,12 +302,9 @@ static bool wideLanesAs32(Instruction &I) {
   bool BF16 = E->isBFloatTy() && Bits % 32 == 0 && Bits <= 128;
   if (!Wide64 && !BF16)
     return false;
-  if ((LI ? LI->getAlign() : SI->getAlign()) < Align(4) ||
-      (LI ? LI->isVolatile() || !LI->isSimple()
-          : SI->isVolatile() || !SI->isSimple()))
-    return false;
-  unsigned AS = LI ? LI->getPointerAddressSpace() : SI->getPointerAddressSpace();
-  if (AS != AGX::DEVICE_ADDRESS)
+  if (getLoadStoreAlignment(&I) < Align(4) ||
+      !(LI ? LI->isSimple() : SI->isSimple()) ||
+      getLoadStoreAddressSpace(&I) != AGX::DEVICE_ADDRESS)
     return false;
   IRBuilder<> B(&I);
   auto *V4 = FixedVectorType::get(B.getInt32Ty(), Bits / 32);
@@ -350,7 +327,7 @@ bool AGXVectorAccesses::runOnFunction(Function &F) {
   if (skipFunction(F))
     return false;
   bool Changed = false;
-  if (BeforeVectorizer && AGXNeighbourAlignment)
+  if (BeforeVectorizer)
     for (BasicBlock &BB : F)
       Changed |= raiseAlignments(BB);
   // Collected first: rewriting one erases its users that follow it.
@@ -360,12 +337,12 @@ bool AGXVectorAccesses::runOnFunction(Function &F) {
       if (BeforeVectorizer ? isa<LoadInst>(I) : isa<StoreInst>(I))
         Accesses.push_back(&I);
   for (Instruction *I : Accesses) {
-    if (BeforeVectorizer && AGXNarrowVectorLoads)
+    if (BeforeVectorizer)
       Changed |= narrowLoad(*cast<LoadInst>(I));
-    else if (!BeforeVectorizer && AGXSplitPermutedStores)
+    else
       Changed |= splitStore(*cast<StoreInst>(I));
   }
-  if (!BeforeVectorizer && AGXWideLanesAs32) {
+  if (!BeforeVectorizer) {
     SmallVector<Instruction *, 16> Wide;
     for (BasicBlock &BB : F)
       for (Instruction &I : BB)

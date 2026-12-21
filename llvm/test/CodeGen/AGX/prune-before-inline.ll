@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-before=always-inline %s -o - | FileCheck %s --check-prefix=PRUNED
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-prune-before-inline=false -stop-before=always-inline %s -o - | FileCheck %s --check-prefix=BASE
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs %s -o - | FileCheck %s --check-prefix=ASM
 ;
 ; Removing the unused outer wrapper leaves a whole device-call chain with no
@@ -11,8 +10,6 @@
 ; PRUNED-NOT: define {{.*}}@dead_middle
 ; PRUNED: define internal i32 @live_helper
 ; PRUNED: define agx_kernel void @kernel
-; BASE: define internal i32 @dead_leaf
-; BASE: define internal i32 @dead_middle
 ; ASM-LABEL: kernel:
 ; ASM: iadd {{.*}}, 7
 

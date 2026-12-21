@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-keep-load-lanes=false < %s | FileCheck %s --check-prefix=OFF
 
 ; A load writes its destination when the memory answers. With subregister
 ; liveness, the unused high word of the first load's destination would be
@@ -10,10 +9,6 @@
 ; CHECK: device_load 0, i32, xy, [[P:r[0-9]+]]_r{{[0-9]+}},
 ; CHECK-NEXT: device_load {{[01]}}, i16, x,
 ; CHECK-NEXT: wait
-; OFF-LABEL: k:
-; OFF: device_load 0, i32, xy,
-; OFF-NEXT: wait 0
-; OFF-NEXT: device_load
 define agx_kernel void @k(ptr addrspace(4) nofree readonly byref(i64) captures(none) %"182", ptr addrspace(4) nofree readonly byref(i64) captures(none) %"183", ptr addrspace(4) nofree readnone byref(i64) captures(none) %"184", ptr addrspace(4) nofree readonly byref(i64) captures(none) %"185") #0 {
 entry:
   %0 = load i64, ptr addrspace(4) %"182", align 8

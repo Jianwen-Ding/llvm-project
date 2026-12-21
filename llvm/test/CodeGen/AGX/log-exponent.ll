@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-log-exponent-by-add=0 < %s | FileCheck %s --check-prefix=CONVERT
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-log-offset-split=0 < %s | FileCheck %s --check-prefix=SELECTS
 
 ; log's exponent e: the biased field into the bits of 2^23 that it leaves
@@ -19,8 +18,6 @@
 ; SELECTS-LABEL: lone:
 ; SELECTS: bfeil {{r[0-9]+}}, {{r[0-9]+}}, {{r[0-9]+}}, 23, mask 0xFF
 ; SELECTS: fcmpsel gt,
-; CONVERT-LABEL: lone:
-; CONVERT: convert s16_to_f
 define agx_kernel void @lone(ptr addrspace(1) %p, ptr addrspace(1) %q) {
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
   %z = zext i32 %t to i64

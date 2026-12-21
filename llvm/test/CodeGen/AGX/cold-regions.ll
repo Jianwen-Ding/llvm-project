@@ -1,7 +1,5 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-move-cold-regions=false < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -mattr=+ieee-fp32 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-cold-else-bodies=false < %s | FileCheck %s --check-prefix=NOELSE
 
 ; An if-body entered with an unlikely edge (here double precision's general
 ; code, behind its short path) moves to the end of the kernel: skipping it is
@@ -62,9 +60,6 @@ end:
 ; CHECK: stop
 ; CHECK: [[ROUNDS]]:
 ; CHECK: atomic.agg
-; NOELSE-LABEL: scatter_add:
-; NOELSE: else_fcmp
-; NOELSE-NEXT: jmp_exec_none
 define agx_kernel void @scatter_add(ptr addrspace(1) %p, ptr addrspace(1) %idx, float %v) {
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
   %gi = getelementptr i32, ptr addrspace(1) %idx, i32 %t

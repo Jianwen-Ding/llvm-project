@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-split-invariant-indices=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; agx-bench argmax: logits[(long)blockIdx.x * n + i], i a 32-bit index (here
 ; a gathered one, which loop strength reduction leaves).
@@ -14,9 +13,6 @@
 ; CHECK:       device_load {{.*}}, i32, x, r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}, [[J]], signed
 ; CHECK-NOT:   iadd r{{[0-9]+}}_r{{[0-9]+}}
 ; CHECK:       jmp_exec_any
-; OFF-LABEL:   rowsum:
-; OFF:         Loop Header
-; OFF:         iadd r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}.sx
 
 target triple = "agx-apple-macosx"
 

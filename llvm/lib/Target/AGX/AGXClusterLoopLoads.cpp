@@ -47,26 +47,6 @@ static cl::opt<unsigned> ClusterLoopLoadsMax(
     cl::desc("Most device loads of a one-block loop moved to issue together, "
              "ahead of the loop's other work (0 or 1: off)"));
 
-static cl::opt<bool> KeepSharedData(
-    "agx-loop-loads-keep-shared-data", cl::init(true), cl::Hidden,
-    cl::desc("Leave a load in place where its address arithmetic is also a "
-             "data value of the loop's other work (an index a running argmax "
-             "keeps): moving it ahead keeps that value live across the copies"));
-
-static cl::opt<bool> InvariantPastBarriers(
-    "agx-loop-loads-invariant-past-barriers", cl::init(true), cl::Hidden,
-    cl::desc("Invariant device loads (!invariant.load: ld.global.nc) move "
-             "past the block's stores, atomics and barriers too: nothing "
-             "writes their memory while they are dereferenceable"));
-
-static cl::opt<bool> HoistToHeader(
-    "agx-loop-loads-to-header", cl::init(true), cl::Hidden,
-    cl::desc("A loop of several blocks: device loads of blocks that run "
-             "whenever its header does (control-equivalent: dominated by the "
-             "header, post-dominating it) move into the header, with their "
-             "addresses, where nothing in the loop writes memory or "
-             "synchronizes (or the load is invariant)"));
-
 namespace {
 
 class AGXClusterLoopLoads : public FunctionPass {
@@ -97,41 +77,28 @@ FunctionPass *llvm::createAGXClusterLoopLoadsPass() {
   return new AGXClusterLoopLoads();
 }
 
-static bool isDeviceLoad(const Instruction &I) {
+bool AGX::isSimpleDeviceLoad(const Instruction &I) {
   auto *LI = dyn_cast<LoadInst>(&I);
   return LI && LI->isSimple() &&
          LI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS;
 }
-
-static cl::opt<bool> MemFreeConvergentNotBarrier(
-    "agx-loop-loads-past-shuffles", cl::init(true), cl::Hidden,
-    cl::desc("Device loads move past convergent calls that access no memory "
-             "(SIMD-group shuffles and reductions)"));
-
-static cl::opt<bool> PastThreadgroupWrites(
-    "agx-loop-loads-past-threadgroup-atomics", cl::init(true), cl::Hidden,
-    cl::desc("Device loads move past relaxed threadgroup atomics (disjoint "
-             "address spaces; not past threadgroup stores: a matrix "
-             "product's tile copy, matrixMul tput +1.7%)"));
 
 /// An instruction the loads must stay after (or before): anything that may
 /// write memory or synchronize.
 static bool isBarrier(const Instruction &I) {
   // (an atomic of threadgroup memory, which no device load reads, with no
   // ordering beyond its own address: a histogram's count)
-  if (PastThreadgroupWrites) {
-    if (auto *RMW = dyn_cast<AtomicRMWInst>(&I);
-        RMW && RMW->getPointerAddressSpace() == AGX::THREADGROUP_ADDRESS &&
-        RMW->getOrdering() == AtomicOrdering::Monotonic)
-      return false;
-  }
+  if (auto *RMW = dyn_cast<AtomicRMWInst>(&I);
+      RMW && RMW->getPointerAddressSpace() == AGX::THREADGROUP_ADDRESS &&
+      RMW->getOrdering() == AtomicOrdering::Monotonic)
+    return false;
   if (isa<LoadInst>(I))
     return !cast<LoadInst>(I).isSimple();
   if (auto *CB = dyn_cast<CallBase>(&I)) {
     // (a convergent call that touches no memory, a SIMD-group shuffle or
     // reduction, orders nothing a load could see)
-    if (MemFreeConvergentNotBarrier && CB->isConvergent() &&
-        CB->doesNotAccessMemory() && !CB->mayHaveSideEffects())
+    if (CB->isConvergent() && CB->doesNotAccessMemory() &&
+        !CB->mayHaveSideEffects())
       return false;
     return CB->mayWriteToMemory() || CB->isConvergent() ||
            CB->mayHaveSideEffects();
@@ -139,10 +106,19 @@ static bool isBarrier(const Instruction &I) {
   return I.mayWriteToMemory() || I.isFenceLike() || I.mayHaveSideEffects();
 }
 
+/// Moves load I and its address arithmetic Tree, in their order, before IP.
+static void moveWithAddress(SmallVectorImpl<Instruction *> &Tree,
+                            Instruction *I, Instruction *IP) {
+  sort(Tree, [](Instruction *A, Instruction *B) { return A->comesBefore(B); });
+  for (Instruction *X : Tree)
+    X->moveBefore(IP->getIterator());
+  I->moveBefore(IP->getIterator());
+}
+
 /// Moves the device loads of BB (a loop of one block) and the arithmetic
 /// that only computes their addresses before IP-points as described above.
 static bool clusterBlock(BasicBlock &BB) {
-  unsigned NumLoads = count_if(BB, isDeviceLoad);
+  unsigned NumLoads = count_if(BB, AGX::isSimpleDeviceLoad);
   if (NumLoads < 2)
     return false;
   // (nothing to do where only the loads' own addresses sit between them)
@@ -151,7 +127,7 @@ static bool clusterBlock(BasicBlock &BB) {
     SmallVector<Instruction *, 32> Work;
     Instruction *First = nullptr, *Last = nullptr;
     for (Instruction &I : BB)
-      if (isDeviceLoad(I)) {
+      if (AGX::isSimpleDeviceLoad(I)) {
         First = First ? First : &I;
         Last = &I;
         Work.push_back(&I);
@@ -166,7 +142,7 @@ static bool clusterBlock(BasicBlock &BB) {
     }
     bool Between = false;
     for (Instruction *I = First; I != Last && !Between; I = I->getNextNode())
-      Between = !isDeviceLoad(*I) && !Addr.contains(I);
+      Between = !AGX::isSimpleDeviceLoad(*I) && !Addr.contains(I);
     if (!Between)
       return false;
   }
@@ -187,10 +163,9 @@ static bool clusterBlock(BasicBlock &BB) {
         IP = I->getNextNode();
       continue;
     }
-    if (!isDeviceLoad(*I) || Moved >= ClusterLoopLoadsMax)
+    if (!AGX::isSimpleDeviceLoad(*I) || Moved >= ClusterLoopLoadsMax)
       continue;
-    bool Inv = InvariantPastBarriers &&
-               I->hasMetadata(LLVMContext::MD_invariant_load);
+    bool Inv = I->hasMetadata(LLVMContext::MD_invariant_load);
     Instruction *&P = Inv ? InvIP : IP;
     if (I == P) {
       P = I->getNextNode();
@@ -223,12 +198,12 @@ static bool clusterBlock(BasicBlock &BB) {
     }
     // (an address value the other work keeps as data: not a compare's
     // operand, nor a select's condition, nor another address)
-    if (Ok && KeepSharedData)
+    if (Ok)
       for (Instruction *X : Tree)
         for (User *U : X->users()) {
           auto *UI = dyn_cast<Instruction>(U);
           if (!UI || UI == I || Seen.contains(UI) || isa<CmpInst>(UI) ||
-              isa<GetElementPtrInst>(UI) || isDeviceLoad(*UI))
+              isa<GetElementPtrInst>(UI) || AGX::isSimpleDeviceLoad(*UI))
             continue;
           if (auto *Sel = dyn_cast<SelectInst>(UI); Sel && Sel->getCondition() == X)
             continue;
@@ -242,10 +217,7 @@ static bool clusterBlock(BasicBlock &BB) {
     // (P itself computing the address: the insertion point is past it)
     while (Seen.contains(P))
       P = P->getNextNode();
-    sort(Tree, [](Instruction *A, Instruction *B) { return A->comesBefore(B); });
-    for (Instruction *X : Tree)
-      X->moveBefore(P->getIterator());
-    I->moveBefore(P->getIterator());
+    moveWithAddress(Tree, I, P);
     ++Moved;
     Changed = true;
   }
@@ -289,9 +261,8 @@ static bool hoistToHeader(Loop &L, DominatorTree &DT, PostDominatorTree &PDT) {
       continue;
     SmallVector<Instruction *, 16> Loads;
     for (Instruction &I : *BB)
-      if (isDeviceLoad(I) &&
-          (!Writes || (InvariantPastBarriers &&
-                       I.hasMetadata(LLVMContext::MD_invariant_load))))
+      if (AGX::isSimpleDeviceLoad(I) &&
+          (!Writes || I.hasMetadata(LLVMContext::MD_invariant_load)))
         Loads.push_back(&I);
     for (Instruction *I : Loads) {
       // its address arithmetic in BB, none of it a phi or a memory access;
@@ -322,10 +293,7 @@ static bool hoistToHeader(Loop &L, DominatorTree &DT, PostDominatorTree &PDT) {
       }
       if (!Ok)
         continue;
-      sort(Tree, [](Instruction *A, Instruction *B) { return A->comesBefore(B); });
-      for (Instruction *X : Tree)
-        X->moveBefore(H->getTerminator()->getIterator());
-      I->moveBefore(H->getTerminator()->getIterator());
+      moveWithAddress(Tree, I, H->getTerminator());
       Changed = true;
     }
   }
@@ -337,13 +305,11 @@ bool AGXClusterLoopLoads::runOnFunction(Function &F) {
     return false;
   auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
   bool Changed = false;
-  if (HoistToHeader) {
-    DominatorTree DT(F);
-    PostDominatorTree PDT(F);
-    for (Loop *L : LI.getLoopsInPreorder())
-      if (L->isInnermost() && L->getNumBlocks() > 1)
-        Changed |= hoistToHeader(*L, DT, PDT);
-  }
+  DominatorTree DT(F);
+  PostDominatorTree PDT(F);
+  for (Loop *L : LI.getLoopsInPreorder())
+    if (L->isInnermost() && L->getNumBlocks() > 1)
+      Changed |= hoistToHeader(*L, DT, PDT);
   for (Loop *L : LI.getLoopsInPreorder())
     if (L->isInnermost())
       for (BasicBlock *BB : L->blocks())

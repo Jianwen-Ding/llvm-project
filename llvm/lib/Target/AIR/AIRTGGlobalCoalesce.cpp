@@ -609,21 +609,5 @@ static bool tgGlobalCoalesce(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses AIRTGGlobalCoalescePass::run(Module &M,
-                                                 ModuleAnalysisManager &AM) {
-  return tgGlobalCoalesce(M) ? PreservedAnalyses::none()
-                             : PreservedAnalyses::all();
-}
-
-bool AIRTGGlobalCoalesceLegacy::runOnModule(Module &M) {
-  return tgGlobalCoalesce(M);
-}
-
-char AIRTGGlobalCoalesceLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRTGGlobalCoalesceLegacy, DEBUG_TYPE,
-                "AIR Threadgroup Global Coalesce", false, false)
-
-ModulePass *llvm::createAIRTGGlobalCoalesceLegacyPass() {
-  return new AIRTGGlobalCoalesceLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRTGGlobalCoalesce, tgGlobalCoalesce,
+                       "AIR Threadgroup Global Coalesce")

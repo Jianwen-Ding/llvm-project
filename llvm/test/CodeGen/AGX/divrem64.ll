@@ -1,6 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-codegenprepare < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-codegenprepare -agx-newton-div64=false < %s \
-; RUN:   | FileCheck %s --check-prefix=LOOP
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
 
 ; 64-bit division and remainder whose operands do not fit in 32 bits: a
@@ -14,8 +12,6 @@
 ; CHECK-COUNT-2: icmp uge i64
 ; CHECK-NOT:     br i1
 ; CHECK-NOT:     udiv-do-while
-; LOOP-LABEL:  define agx_kernel void @udiv64(
-; LOOP:        udiv-do-while:
 define agx_kernel void @udiv64(ptr addrspace(1) %p, i64 %a, i64 %b) {
   %q = udiv i64 %a, %b
   store i64 %q, ptr addrspace(1) %p

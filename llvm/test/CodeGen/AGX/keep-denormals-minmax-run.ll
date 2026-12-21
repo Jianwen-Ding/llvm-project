@@ -1,6 +1,5 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-strict-fp < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-strict-fp -agx-ieee-group-minmax=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-strict-fp -agx-ieee-minmax-result-test=0 < %s | FileCheck %s --check-prefix=OPS
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c < %s | FileCheck %s --check-prefix=ASM
 
 ; A keep-denormals maximumnum in a run checked together (softmax's online
@@ -23,11 +22,6 @@
 ; CHECK:         [[RX:%[0-9]+]] = call float @llvm.fabs.f32(float %x)
 ; CHECK:         fcmp oge float [[RX]], f0x00800000
 ; CHECK:         br i1
-; OPS-LABEL: define agx_kernel void @step(
-; OPS:         [[AX:%[0-9]+]] = call float @llvm.fabs.f32(float %x)
-; OPS:         fcmp oge float [[AX]], f0x00800000
-; OPS:         [[AY:%[0-9]+]] = call float @llvm.fabs.f32(float %y)
-; OPS:         fcmp oge float [[AY]], f0x00800000
 ; OFF-LABEL: define agx_kernel void @step(
 ; OFF:         sub i32 2147483647
 

@@ -17,6 +17,16 @@ using namespace llvm;
 namespace llvm {
 namespace metal {
 
+Type *atomicElemFromName(StringRef Name, LLVMContext &Ctx) {
+  if (Name.ends_with(".i32"))
+    return Type::getInt32Ty(Ctx);
+  if (Name.ends_with(".i64"))
+    return Type::getInt64Ty(Ctx);
+  if (Name.ends_with(".f32"))
+    return Type::getFloatTy(Ctx);
+  return nullptr;
+}
+
 Type *atomicPointeeFromUsers(Value *Ptr) {
   for (auto *U : Ptr->users()) {
     auto *CI = dyn_cast<CallInst>(U);
@@ -27,12 +37,8 @@ Type *atomicPointeeFromUsers(Value *Ptr) {
       continue;
     if (CI->arg_size() == 0 || CI->getArgOperand(0) != Ptr)
       continue;
-    if (Name.ends_with(".i32"))
-      return Type::getInt32Ty(Ptr->getContext());
-    if (Name.ends_with(".i64"))
-      return Type::getInt64Ty(Ptr->getContext());
-    if (Name.ends_with(".f32"))
-      return Type::getFloatTy(Ptr->getContext());
+    if (Type *Elem = atomicElemFromName(Name, Ptr->getContext()))
+      return Elem;
   }
   return nullptr;
 }

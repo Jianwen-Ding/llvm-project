@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-max-pending-loads=8 < %s | FileCheck %s --check-prefix=EIGHT
 
 ; Twelve independent loads stay in flight together (at most sixteen, L15-E437):
 ; the first wait comes before their first use, not after the eighth load.
@@ -8,10 +7,6 @@
 ; CHECK-COUNT-12: device_load
 ; CHECK-NOT: device_load
 ; CHECK: wait
-; EIGHT-LABEL: twelve:
-; EIGHT-COUNT-8: device_load
-; EIGHT: wait
-; EIGHT: device_load
 define agx_kernel void @twelve(ptr addrspace(1) %p, ptr addrspace(1) %o) {
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
   %i0 = add i32 %t, 0

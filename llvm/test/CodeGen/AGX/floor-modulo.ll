@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-floor-modulos=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; The floor modulo r < 0 ? r + c : r of r = srem x, c (MLIR's affine mod) is
 ; x - c * floor(x / c), the floor quotient through the unsigned division of
@@ -10,9 +9,6 @@
 ; CHECK-NOT: .sx
 ; CHECK-NOT: icmpsel
 ; CHECK: stop
-; OFF-LABEL: fmod7:
-; OFF: imadd {{r[0-9]+}}_{{r[0-9]+}}, {{r[0-9]+}}.sx
-; OFF: icmpsel slt
 define agx_kernel void @fmod7(ptr addrspace(1) %p) {
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
   %q = getelementptr i32, ptr addrspace(1) %p, i32 %t

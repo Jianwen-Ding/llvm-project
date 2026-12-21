@@ -69,25 +69,14 @@ static cl::opt<unsigned> AGXTGLoadReaderOperandsFirst(
              "readers that do not depend on the loads (1 before, 2 after "
              "register allocation)"));
 
-static cl::opt<bool> AGXLoadsAfterStores(
-    "agx-sched-loads-after-stores", cl::Hidden, cl::init(true),
-    cl::desc("Keep device loads after the device stores before them in "
-             "program order in a thread's row loop of light work"));
-
-static cl::opt<bool> AGXLightRowStoresApart(
-    "agx-sched-light-row-stores-apart", cl::Hidden, cl::init(true),
-    cl::desc("No clusters of device stores in -agx-sched-loads-after-stores' "
-             "regions"));
-
 static cl::opt<unsigned> AGXLoadsAfterStoresWork(
     "agx-sched-loads-after-stores-work", cl::Hidden, cl::init(125),
-    cl::desc("-agx-sched-loads-after-stores' most instructions for every 4 "
-             "bytes accessed, in hundredths"));
+    cl::desc("loadsAfterStores' most instructions for every 4 bytes "
+             "accessed, in hundredths"));
 
-static cl::opt<unsigned> AGXHeavyStoresApart(
-    "agx-sched-heavy-stores-apart", cl::Hidden, cl::init(64),
-    cl::desc("No clusters of device stores in a region of more than this "
-             "many instructions for every 32-bit word it stores (0: off)"));
+/// No clusters of device stores in a region of more than this many
+/// instructions for every 32-bit word it stores.
+static constexpr unsigned HeavyStoresApart = 64;
 
 namespace {
 
@@ -128,27 +117,21 @@ int memKind(const MachineInstr &MI) {
   }
 }
 
-/// Whether V is (or is computed from) a thread position.
-static bool fromThreadPosition(const Value *V) {
-  SmallPtrSet<const Value *, 32> Seen;
-  SmallVector<std::pair<const Value *, unsigned>, 16> Work{{V, 0}};
-  while (!Work.empty()) {
-    auto [X, Depth] = Work.pop_back_val();
-    if (!Seen.insert(X).second)
-      continue;
-    if (auto *C = dyn_cast<CallBase>(X)) {
-      if (const Function *F = C->getCalledFunction();
-          F && F->getName().starts_with("llvm.agx.thread."))
-        return true;
-      continue;
-    }
-    auto *I = dyn_cast<Instruction>(X);
-    if (!I || Depth >= 12)
-      continue;
-    for (const Value *Op : I->operands())
-      Work.push_back({Op, Depth + 1});
-  }
-  return false;
+/// The bytes of known size that MI's memory operands access.
+static uint64_t accessedBytes(const MachineInstr &MI) {
+  uint64_t Bytes = 0;
+  for (const MachineMemOperand *MMO : MI.memoperands())
+    if (MMO->getSize().hasValue())
+      Bytes += MMO->getSize().getValue().getKnownMinValue();
+  return Bytes;
+}
+
+/// Whether MI, of memory kind K, is work besides the memory accesses (not
+/// the register tuples and halves a vector's pieces make).
+static bool isWork(const MachineInstr &MI, int K) {
+  return K < 0 && !MI.isCopyLike() && !MI.isRegSequence() &&
+         !MI.isInsertSubreg() && !MI.isExtractSubreg() &&
+         !MI.isImplicitDef() && !MI.isTerminator();
 }
 
 /// Whether the address P is in a thread's own row: a thread position times
@@ -168,7 +151,7 @@ static bool threadRowAddress(const Value *P) {
                          ? C->getZExtValue()
                          : (C->getZExtValue() < 32 ? 1ull << C->getZExtValue()
                                                    : 0);
-        if (F >= 16 && fromThreadPosition(I->getOperand(0)))
+        if (F >= 16 && AGX::dependsOnThread(I->getOperand(0)))
           return true;
       }
     }
@@ -196,13 +179,10 @@ static bool loadsAfterStores(ScheduleDAGInstrs *DAG) {
   for (SUnit &SU : DAG->SUnits) {
     const MachineInstr &MI = *SU.getInstr();
     int K = memKind(MI);
-    for (const MachineMemOperand *MMO : MI.memoperands())
-      if (MMO->getSize().hasValue())
-        (K == DeviceStore ? StoreBytes : LoadBytes) +=
-            K == DeviceStore || K == DeviceLoad
-                ? MMO->getSize().getValue().getKnownMinValue()
-                : 0;
+    if (K == DeviceLoad)
+      LoadBytes += accessedBytes(MI);
     if (K == DeviceStore) {
+      StoreBytes += accessedBytes(MI);
       ++Stores;
       for (const MachineMemOperand *MMO : MI.memoperands())
         if (!MMO->getValue() || !threadRowAddress(MMO->getValue()))
@@ -211,10 +191,7 @@ static bool loadsAfterStores(ScheduleDAGInstrs *DAG) {
         return false;
     }
     Loads += K == DeviceLoad;
-    // (not the register tuples and halves a vector's pieces make)
-    Work += K < 0 && !MI.isCopyLike() && !MI.isRegSequence() &&
-            !MI.isInsertSubreg() && !MI.isExtractSubreg() &&
-            !MI.isImplicitDef() && !MI.isTerminator();
+    Work += isWork(MI, K);
   }
   LLVM_DEBUG(dbgs() << "agx-mem-cluster: loads-after-stores " << Loads << " "
                     << Stores << " work " << Work << " bytes " << LoadBytes
@@ -237,12 +214,8 @@ static bool heavyStores(ScheduleDAGInstrs *DAG, unsigned N) {
     const MachineInstr &MI = *SU.getInstr();
     int K = memKind(MI);
     if (K == DeviceStore)
-      for (const MachineMemOperand *MMO : MI.memoperands())
-        if (MMO->getSize().hasValue())
-          StoreBytes += MMO->getSize().getValue().getKnownMinValue();
-    Work += K < 0 && !MI.isCopyLike() && !MI.isRegSequence() &&
-            !MI.isInsertSubreg() && !MI.isExtractSubreg() &&
-            !MI.isImplicitDef() && !MI.isTerminator();
+      StoreBytes += accessedBytes(MI);
+    Work += isWork(MI, K);
   }
   return StoreBytes && 4 * Work > uint64_t(N) * StoreBytes;
 }
@@ -286,7 +259,7 @@ void AGXMemClusterMutation::apply(ScheduleDAGInstrs *DAG) {
   // A device load stays after the device stores before it in a thread's
   // row of light work (loadsAfterStores, L15-E589).
   bool LoadsFollowStores = false;
-  if (AGXLoadsAfterStores && loadsAfterStores(DAG)) {
+  if (loadsAfterStores(DAG)) {
     SmallVector<SUnit *, 16> Stores;
     for (SUnit &SU : DAG->SUnits) {
       int K = memKind(*SU.getInstr());
@@ -301,10 +274,9 @@ void AGXMemClusterMutation::apply(ScheduleDAGInstrs *DAG) {
     // Nor do its stores wait for each other's values: a row of light work
     // stores each value as it is ready (widen_dyn: two 16-byte stores of
     // converted halves, held together, took 4 more GPRs, L15-E619).
-    if (AGXLightRowStoresApart)
-      Kinds &= ~(1u << DeviceStore);
+    Kinds &= ~(1u << DeviceStore);
   }
-  if (AGXHeavyStoresApart && heavyStores(DAG, AGXHeavyStoresApart)) {
+  if (heavyStores(DAG, HeavyStoresApart)) {
     LLVM_DEBUG(dbgs() << "agx-mem-cluster: heavy stores apart in "
                       << printMBBReference(*DAG->begin()->getParent())
                       << "\n");
@@ -496,6 +468,26 @@ class AGXPostRASchedStrategy : public PostGenericScheduler {
     return SU->Latency >= AGXPostRATGLoadLongLatency;
   }
 
+  /// Lets up to Cycles cycles pass at the top while no available instruction
+  /// that TakesNow accepts can issue and a pending one that Awaited accepts
+  /// becomes ready in that time.
+  template <typename NowPred, typename AwaitedPred>
+  void waitAtTop(unsigned Cycles, NowPred TakesNow, AwaitedPred Awaited) {
+    unsigned Limit = Top.getCurrCycle() + Cycles;
+    while (Top.getCurrCycle() < Limit) {
+      Top.releasePending();
+      if (any_of(Top.Available, [&](SUnit *SU) {
+            return TakesNow(SU) && !Top.checkHazard(SU);
+          }))
+        break;
+      if (none_of(Top.Pending, [&](SUnit *SU) {
+            return Awaited(SU) && SU->TopReadyCycle <= Limit;
+          }))
+        break;
+      Top.bumpCycle(Top.getCurrCycle() + 1);
+    }
+  }
+
   bool readsTGLoad(const SUnit *SU) const {
     return TGLoad && any_of(SU->Preds, [&](const SDep &D) {
              return D.getKind() == SDep::Data && D.getSUnit() == TGLoad;
@@ -527,39 +519,17 @@ public:
   }
 
   SUnit *pickNode(bool &IsTopNode) override {
-    if (AGXPostRATGLoadUse && RegionPolicy.OnlyTopDown && TGLoad) {
-      unsigned Limit = Top.getCurrCycle() + AGXPostRATGLoadUse;
-      while (Top.getCurrCycle() < Limit) {
-        Top.releasePending();
-        if (any_of(Top.Available, [&](SUnit *SU) {
-              return (readsTGLoad(SU) || isLong(SU)) && !Top.checkHazard(SU);
-            }))
-          break;
-        if (none_of(Top.Pending, [&](SUnit *SU) {
-              return readsTGLoad(SU) && SU->TopReadyCycle <= Limit;
-            }))
-          break;
-        Top.bumpCycle(Top.getCurrCycle() + 1);
-      }
-    }
+    if (AGXPostRATGLoadUse && RegionPolicy.OnlyTopDown && TGLoad)
+      waitAtTop(
+          AGXPostRATGLoadUse,
+          [&](SUnit *SU) { return readsTGLoad(SU) || isLong(SU); },
+          [&](SUnit *SU) { return readsTGLoad(SU); });
     if (AGXPostRAClusterWait && RegionPolicy.OnlyTopDown &&
         TopClusterID != InvalidClusterId) {
       auto InCluster = [&](SUnit *SU) {
         return isTheSameCluster(TopClusterID, SU->ParentClusterIdx);
       };
-      unsigned Limit = Top.getCurrCycle() + AGXPostRAClusterWait;
-      while (Top.getCurrCycle() < Limit) {
-        Top.releasePending();
-        if (any_of(Top.Available, [&](SUnit *SU) {
-              return InCluster(SU) && !Top.checkHazard(SU);
-            }))
-          break;
-        if (none_of(Top.Pending, [&](SUnit *SU) {
-              return InCluster(SU) && SU->TopReadyCycle <= Limit;
-            }))
-          break;
-        Top.bumpCycle(Top.getCurrCycle() + 1);
-      }
+      waitAtTop(AGXPostRAClusterWait, InCluster, InCluster);
     }
     return PostGenericScheduler::pickNode(IsTopNode);
   }

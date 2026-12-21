@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14g < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14g -agx-sat-convert-selects=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A saturating conversion expanded for Metal (the AIR writer's selects of the
 ; out-of-range and NaN results, and -O3's form of them) is the hardware's
@@ -9,8 +8,6 @@
 ; CHECK: convert f_to_s32
 ; CHECK-NOT: fcmpsel
 ; CHECK: stop
-; OFF-LABEL: air_form:
-; OFF: fcmpsel
 define agx_kernel void @air_form(ptr addrspace(1) %p, float %x) {
   %c = fptosi float %x to i32
   %lo = fcmp ult float %x, 0xC1E0000000000000

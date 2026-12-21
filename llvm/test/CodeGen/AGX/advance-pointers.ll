@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-loop-pointers-advance-first=0 < %s | FileCheck %s --check-prefix=OFF
 ;
 ; A column's 16 loads from one pointer stepped 16 rows an iteration
 ; (L15-E642): the step first, each load at its offset less the step, so that
@@ -11,11 +10,6 @@
 ; CHECK: device_load 0, i32, x, {{r[0-9]+}}, [[P]], -16384, signed
 ; CHECK: device_load 1, i32, x, {{r[0-9]+}}, [[P]], -1024, signed
 ; CHECK: jmp_exec_any
-; OFF-LABEL: {{^}}col:
-; OFF: Loop Header
-; OFF-NEXT: device_load 0, i32, x, {{r[0-9]+}}, [[P:r[0-9]+_r[0-9]+]], 0, signed
-; OFF: device_load 1, i32, x, {{r[0-9]+}}, [[P]], 15360, signed
-; OFF: iadd [[P]], [[P]], {{[ru][0-9]+}}
 
 define agx_kernel void @col(ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %n) {
 entry:

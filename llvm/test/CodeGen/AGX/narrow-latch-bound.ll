@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-latch-bound-narrowing=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; MLIR's grid-stride loop over a 2^20-element memref (the bench's
 ; grid_stride): its trip count is an i64 counter {0, +, umin(grid * 256,
@@ -14,9 +13,6 @@
 ; CHECK-NOT:   iadd r{{[0-9]+}}_r{{[0-9]+}}
 ; CHECK-NOT:   icmpsel
 ; CHECK:       while_icmp r0l, ult, r{{[0-9]+}}, r{{[0-9]+}}, 1
-; OFF-LABEL:   grid_stride:
-; OFF:         // %.lr.ph{{$}}
-; OFF:         iadd r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}
 
 target datalayout = "e-m:e-p:64:64-p1:64:64-p3:32:32-p4:64:64-p5:32:32-i1:8-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-v16:16-v32:32-v64:64-v96:32-v128:128-n16:32:64-S32-A5-G1"
 target triple = "agx"

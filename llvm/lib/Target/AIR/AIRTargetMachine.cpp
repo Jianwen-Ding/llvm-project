@@ -422,13 +422,5 @@ bool AIRTargetLowering::isLegalAddressingMode(const DataLayout &DL,
   if (AM.BaseGV)
     return !AM.BaseOffs && !AM.HasBaseReg && !AM.Scale;
 
-  switch (AM.Scale) {
-  case 0:
-    break;
-  case 1:
-    break;
-  default:
-    return false;
-  }
-  return true;
+  return AM.Scale == 0 || AM.Scale == 1;
 }

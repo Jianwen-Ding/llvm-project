@@ -51,11 +51,6 @@ using namespace llvm;
 
 #define DEBUG_TYPE "agx-batch-guarded-loads"
 
-static cl::opt<bool> EnableBatchGuardedLoads(
-    "agx-guarded-loads-ahead", cl::init(true), cl::Hidden,
-    cl::desc("Chains of guarded blocks of loads and work: the work after the "
-             "last guard, as selects, so that the loads issue together"));
-
 static cl::opt<unsigned> BatchGuardedLoadsMaxWork(
     "agx-batch-guarded-loads-max-work", cl::init(16), cl::Hidden,
     cl::desc("Most instructions of work a guarded block may move"));
@@ -78,14 +73,8 @@ struct Tap {
 
 } // namespace
 
-char AGXBatchGuardedLoads::ID = 0;
-
-INITIALIZE_PASS(AGXBatchGuardedLoads, DEBUG_TYPE, "AGX Batch Guarded Loads",
-                false, false)
-
-FunctionPass *llvm::createAGXBatchGuardedLoadsPass() {
-  return new AGXBatchGuardedLoads();
-}
+AGX_DEFINE_PASS(AGXBatchGuardedLoads, DEBUG_TYPE, "AGX Batch Guarded Loads",
+                FunctionPass, createAGXBatchGuardedLoadsPass)
 
 /// Work that may move and run unguarded: no memory access, no side effect,
 /// nothing that may trap or is convergent.
@@ -272,7 +261,7 @@ static bool batchChain(ArrayRef<Tap> Chain) {
 }
 
 bool AGXBatchGuardedLoads::runOnFunction(Function &F) {
-  if (!EnableBatchGuardedLoads || skipFunction(F))
+  if (skipFunction(F))
     return false;
   bool Changed = false;
   SmallPtrSet<BasicBlock *, 32> Used;

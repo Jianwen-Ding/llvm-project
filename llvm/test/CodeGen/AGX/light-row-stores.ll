@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-half-index-splits=0 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-half-index-splits=0 -agx-sched-light-row-stores-apart=0 < %s | FileCheck %s --check-prefix=CLUSTER
 
 ; A thread's row of light work (halves widened and scaled, L15-E589's
 ; region): each 16-byte store issues once its value is ready, the first
@@ -12,12 +11,6 @@
 ; CHECK-NOT: wait
 ; CHECK: device_store
 ; CHECK: wait 1
-; CLUSTER-LABEL: widen:
-; CLUSTER: wait 0
-; CLUSTER-NOT: device_store
-; CLUSTER: wait 1
-; CLUSTER: device_store
-; CLUSTER-NEXT: device_store
 define agx_kernel void @widen(ptr addrspace(1) %x, ptr addrspace(1) %y, float %s, i32 %n) {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.grid.x()

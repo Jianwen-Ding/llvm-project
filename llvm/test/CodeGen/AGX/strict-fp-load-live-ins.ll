@@ -1,10 +1,9 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -agx-ieee-group-device-load-live-ins=8 -stop-after=agx-strict-fp < %s | FileCheck %s --check-prefix=WIDE
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -verify-machineinstrs < %s -o /dev/null
 
 ; A run of IEEE operations checked together starts only once all its live-ins
 ; are available. Device loads take long to arrive, so a run takes at most
-; three of them (-agx-ieee-group-device-load-live-ins): the sum of five loads
+; three of them: the sum of five loads
 ; is two runs, the first starting after three loads, not five.
 
 ; CHECK-LABEL: @sum5(
@@ -17,10 +16,6 @@
 ; CHECK-NOT:     br i1
 ; CHECK:         %a4 = fadd float %a3, %l4
 
-; WIDE-LABEL:    @sum5(
-; WIDE:          %a0 = fadd float %s, %l0
-; WIDE-NOT:      br i1
-; WIDE:          %a4 = fadd float %a3, %l4
 
 define agx_kernel void @sum5(ptr addrspace(1) %x0, ptr addrspace(1) %x1, ptr addrspace(1) %x2, ptr addrspace(1) %x3, ptr addrspace(1) %x4, ptr addrspace(1) %out, float %s) {
   %l0 = load float, ptr addrspace(1) %x0, align 4

@@ -58,10 +58,9 @@ using namespace llvm;
 
 #define DEBUG_TYPE "agx-pipeline-loop-loads"
 
-static cl::opt<unsigned> PipelineLoopLoadsMax(
-    "agx-loads-trip-ahead", cl::init(8), cl::Hidden,
-    cl::desc("Most device loads of a one-block loop of double arithmetic "
-             "issued a trip ahead (0: off)"));
+/// Most device loads of a one-block loop of double arithmetic issued a trip
+/// ahead.
+static constexpr unsigned PipelineLoopLoadsMax = 8;
 
 static cl::opt<unsigned> PipelineLoopLoadsMinSize(
     "agx-loads-trip-ahead-min-size", cl::init(0), cl::Hidden,
@@ -109,19 +108,22 @@ FunctionPass *llvm::createAGXPipelineLoopLoadsPass() {
   return new AGXPipelineLoopLoads();
 }
 
-/// Collects into Slice the instructions of BB that V is computed from (V
-/// included), in no order, and into Phis the phis of BB among them. False if
-/// one of them is not pure arithmetic (a load, a call, anything that may
-/// trap or have side effects).
-static bool sliceOf(Value *V, BasicBlock *BB,
-                    SmallPtrSetImpl<Instruction *> &Slice,
-                    SmallSetVector<PHINode *, 4> &Phis) {
+/// Collects into Slice the instructions of L that V is computed from (V
+/// included), in no order, and into Phis the phis of L's header among them
+/// (the leaves; any other phi of the loop fails). Instructions outside L are
+/// invariant. False if one of them is not pure arithmetic (a load, a call,
+/// anything that may trap or have side effects).
+static bool loopSliceOf(Value *V, Loop *L,
+                        SmallPtrSetImpl<Instruction *> &Slice,
+                        SmallSetVector<PHINode *, 4> &Phis) {
   SmallVector<Value *, 8> Work{V};
   while (!Work.empty()) {
     auto *I = dyn_cast<Instruction>(Work.pop_back_val());
-    if (!I || I->getParent() != BB)
+    if (!I || !L->contains(I))
       continue;
     if (auto *P = dyn_cast<PHINode>(I)) {
+      if (P->getParent() != L->getHeader())
+        return false;
       Phis.insert(P);
       continue;
     }
@@ -154,6 +156,93 @@ static Value *cloneSlice(Value *V, const SmallPtrSetImpl<Instruction *> &Slice,
   return C;
 }
 
+/// Whether I, not a load, may write memory or synchronize.
+static bool writesOrSynchronizes(const Instruction &I) {
+  // (a call that writes no memory, the arithmetic's intrinsics, whatever
+  // their declarations say of unwinding)
+  if (auto *CB = dyn_cast<CallBase>(&I))
+    return !CB->onlyReadsMemory() || CB->isConvergent();
+  return I.mayWriteToMemory() || I.isFenceLike() || I.mayHaveSideEffects();
+}
+
+/// Picks into Ahead the first Max of Loads whose addresses are pure
+/// arithmetic of L's header phis, and collects into Slice and Phis those
+/// addresses' slices, the continue test Cond's and the phis' next values'.
+/// False if there is no such load or one of the slices is not pure.
+static bool collectAhead(Loop *L, Value *Cond, ArrayRef<LoadInst *> Loads,
+                         unsigned Max, SmallPtrSetImpl<Instruction *> &Slice,
+                         SmallSetVector<PHINode *, 4> &Phis,
+                         SmallVectorImpl<LoadInst *> &Ahead) {
+  if (!loopSliceOf(Cond, L, Slice, Phis))
+    return false;
+  for (LoadInst *LdI : Loads) {
+    SmallPtrSet<Instruction *, 16> S;
+    SmallSetVector<PHINode *, 4> P;
+    // (a gather, or an address of no phi, stays)
+    if (!loopSliceOf(LdI->getPointerOperand(), L, S, P) || P.empty())
+      continue;
+    if (Ahead.size() == Max)
+      break;
+    Ahead.push_back(LdI);
+    Slice.insert(S.begin(), S.end());
+    Phis.insert(P.begin(), P.end());
+  }
+  if (Ahead.empty())
+    return false;
+  // each phi's next value, pure arithmetic too (its phis' next values are
+  // not needed: only the phi's own)
+  BasicBlock *Latch = L->getLoopLatch();
+  for (unsigned K = 0; K < Phis.size(); ++K) {
+    PHINode *P = Phis[K];
+    if (P->getType()->isFloatingPointTy() || P->getType()->isVectorTy())
+      return false;
+    if (!loopSliceOf(P->getIncomingValueForBlock(Latch), L, Slice, Phis))
+      return false;
+  }
+  return true;
+}
+
+/// The value of phi P that the next trip's loads use: Next where the loop
+/// continues, P itself where it exits.
+static Value *createAheadSelect(IRBuilder<> &B, Value *Cont,
+                                bool ContinueOnTrue, Value *Next, PHINode *P) {
+  return B.CreateSelect(Cont, ContinueOnTrue ? Next : P,
+                        ContinueOnTrue ? P : Next, P->getName() + ".ahead");
+}
+
+/// Replaces each load of Ahead by a phi in H of the first trip's load, made
+/// at the end of PH (its address the slice under FirstMap), and the next
+/// trip's, made before InsertPt (under NextMap).
+static void issueAhead(ArrayRef<LoadInst *> Ahead,
+                       const SmallPtrSetImpl<Instruction *> &Slice,
+                       DenseMap<Value *, Value *> &FirstMap,
+                       DenseMap<Value *, Value *> &NextMap, BasicBlock *PH,
+                       BasicBlock *H, BasicBlock *Latch,
+                       Instruction *InsertPt) {
+  for (LoadInst *LdI : Ahead) {
+    Value *Ptr = LdI->getPointerOperand();
+    auto *First = cast<LoadInst>(LdI->clone());
+    First->setOperand(0, cloneSlice(Ptr, Slice, FirstMap, PH->getTerminator()));
+    First->insertBefore(PH->getTerminator()->getIterator());
+    First->setName(LdI->getName() + ".first");
+    auto *Next = cast<LoadInst>(LdI->clone());
+    Next->setOperand(0, cloneSlice(Ptr, Slice, NextMap, InsertPt));
+    Next->insertBefore(InsertPt->getIterator());
+    Next->setName(LdI->getName() + ".next");
+    Next->setMetadata("agx.load.ahead", MDNode::get(Next->getContext(), {}));
+    PHINode *V = PHINode::Create(LdI->getType(), 2, LdI->getName() + ".ahead",
+                                 H->begin());
+    V->addIncoming(First, PH);
+    V->addIncoming(Next, Latch);
+    LdI->replaceAllUsesWith(V);
+  }
+  for (LoadInst *LdI : Ahead) {
+    Value *Ptr = LdI->getPointerOperand();
+    LdI->eraseFromParent();
+    RecursivelyDeleteTriviallyDeadInstructions(Ptr);
+  }
+}
+
 static bool pipelineLoop(Loop *L) {
   BasicBlock *BB = L->getHeader();
   BasicBlock *PH = L->getLoopPreheader();
@@ -176,13 +265,7 @@ static bool pipelineLoop(Loop *L) {
         Loads.push_back(LdI);
       continue;
     }
-    // (a call that writes no memory, the arithmetic's intrinsics, whatever
-    // their declarations say of unwinding)
-    if (auto *CB = dyn_cast<CallBase>(&I)) {
-      if (!CB->onlyReadsMemory() || CB->isConvergent())
-        return false;
-    } else if (I.mayWriteToMemory() || I.isFenceLike() ||
-               I.mayHaveSideEffects())
+    if (writesOrSynchronizes(I))
       return false;
     if (isa<FPMathOperator>(I) && I.getType()->isDoubleTy())
       Heavy = true;
@@ -195,32 +278,10 @@ static bool pipelineLoop(Loop *L) {
   // The continue test and the address slices, pure arithmetic of the phis.
   SmallPtrSet<Instruction *, 16> Slice;
   SmallSetVector<PHINode *, 4> Phis;
-  if (!sliceOf(Br->getCondition(), BB, Slice, Phis))
-    return false;
   SmallVector<LoadInst *, 8> Ahead;
-  for (LoadInst *LdI : Loads) {
-    SmallPtrSet<Instruction *, 16> S;
-    SmallSetVector<PHINode *, 4> P;
-    // (a gather, or an address of no phi, stays)
-    if (!sliceOf(LdI->getPointerOperand(), BB, S, P) || P.empty())
-      continue;
-    if (Ahead.size() == PipelineLoopLoadsMax)
-      break;
-    Ahead.push_back(LdI);
-    Slice.insert(S.begin(), S.end());
-    Phis.insert(P.begin(), P.end());
-  }
-  if (Ahead.empty())
+  if (!collectAhead(L, Br->getCondition(), Loads, PipelineLoopLoadsMax, Slice,
+                    Phis, Ahead))
     return false;
-  // each phi's next value, pure arithmetic too (its phis' next values are
-  // not needed: only the phi's own)
-  for (unsigned K = 0; K < Phis.size(); ++K) {
-    PHINode *P = Phis[K];
-    if (P->getType()->isFloatingPointTy() || P->getType()->isVectorTy())
-      return false;
-    if (!sliceOf(P->getIncomingValueForBlock(BB), BB, Slice, Phis))
-      return false;
-  }
 
   // The slice moves ahead of the first load (in order: it is pure, and its
   // operands are phis, values from outside, or the slice itself).
@@ -240,58 +301,10 @@ static bool pipelineLoop(Loop *L) {
   DenseMap<Value *, Value *> NextMap, FirstMap;
   for (PHINode *P : Phis) {
     Value *Next = P->getIncomingValueForBlock(BB);
-    NextMap[P] = ContinueOnTrue ? B.CreateSelect(Cont, Next, P, P->getName() + ".ahead")
-                                : B.CreateSelect(Cont, P, Next, P->getName() + ".ahead");
+    NextMap[P] = createAheadSelect(B, Cont, ContinueOnTrue, Next, P);
     FirstMap[P] = P->getIncomingValueForBlock(PH);
   }
-  for (LoadInst *LdI : Ahead) {
-    Value *Ptr = LdI->getPointerOperand();
-    auto *First = cast<LoadInst>(LdI->clone());
-    First->setOperand(0, cloneSlice(Ptr, Slice, FirstMap, PH->getTerminator()));
-    First->insertBefore(PH->getTerminator()->getIterator());
-    First->setName(LdI->getName() + ".first");
-    auto *Next = cast<LoadInst>(LdI->clone());
-    Next->setOperand(0, cloneSlice(Ptr, Slice, NextMap, InsertPt));
-    Next->insertBefore(InsertPt->getIterator());
-    Next->setName(LdI->getName() + ".next");
-    Next->setMetadata("agx.load.ahead", MDNode::get(Next->getContext(), {}));
-    PHINode *V = PHINode::Create(LdI->getType(), 2, LdI->getName() + ".ahead",
-                                 BB->begin());
-    V->addIncoming(First, PH);
-    V->addIncoming(Next, BB);
-    LdI->replaceAllUsesWith(V);
-  }
-  for (LoadInst *LdI : Ahead) {
-    Value *Ptr = LdI->getPointerOperand();
-    LdI->eraseFromParent();
-    RecursivelyDeleteTriviallyDeadInstructions(Ptr);
-  }
-  return true;
-}
-
-/// As sliceOf, over the blocks of L: the header's phis are the leaves (any
-/// other phi of the loop fails), instructions outside L are invariant.
-static bool loopSliceOf(Value *V, Loop *L,
-                        SmallPtrSetImpl<Instruction *> &Slice,
-                        SmallSetVector<PHINode *, 4> &Phis) {
-  SmallVector<Value *, 8> Work{V};
-  while (!Work.empty()) {
-    auto *I = dyn_cast<Instruction>(Work.pop_back_val());
-    if (!I || !L->contains(I))
-      continue;
-    if (auto *P = dyn_cast<PHINode>(I)) {
-      if (P->getParent() != L->getHeader())
-        return false;
-      Phis.insert(P);
-      continue;
-    }
-    if (!Slice.insert(I).second)
-      continue;
-    if (isa<LoadInst>(I) || isa<CallBase>(I) || I->mayHaveSideEffects() ||
-        I->mayReadOrWriteMemory() || !isSafeToSpeculativelyExecute(I))
-      return false;
-    append_range(Work, I->operands());
-  }
+  issueAhead(Ahead, Slice, FirstMap, NextMap, PH, BB, BB, InsertPt);
   return true;
 }
 
@@ -331,11 +344,7 @@ static bool pipelineMultiBlockLoop(Loop *L, DominatorTree &DT, LoopInfo &LI) {
           Loads.push_back(LdI);
         continue;
       }
-      if (auto *CB = dyn_cast<CallBase>(&I)) {
-        if (!CB->onlyReadsMemory() || CB->isConvergent())
-          return false;
-      } else if (I.mayWriteToMemory() || I.isFenceLike() ||
-                 I.mayHaveSideEffects())
+      if (writesOrSynchronizes(I))
         return false;
     }
   if (Size < PipelineLoopLoadsMultiMinSize || Loads.empty())
@@ -343,29 +352,10 @@ static bool pipelineMultiBlockLoop(Loop *L, DominatorTree &DT, LoopInfo &LI) {
 
   SmallPtrSet<Instruction *, 16> Slice;
   SmallSetVector<PHINode *, 4> Phis;
-  if (!loopSliceOf(Br->getCondition(), L, Slice, Phis))
-    return false;
   SmallVector<LoadInst *, 8> Ahead;
-  for (LoadInst *LdI : Loads) {
-    SmallPtrSet<Instruction *, 16> S;
-    SmallSetVector<PHINode *, 4> P;
-    if (!loopSliceOf(LdI->getPointerOperand(), L, S, P) || P.empty())
-      continue;
-    if (Ahead.size() == PipelineLoopLoadsMultiMax)
-      break;
-    Ahead.push_back(LdI);
-    Slice.insert(S.begin(), S.end());
-    Phis.insert(P.begin(), P.end());
-  }
-  if (Ahead.empty())
+  if (!collectAhead(L, Br->getCondition(), Loads, PipelineLoopLoadsMultiMax,
+                    Slice, Phis, Ahead))
     return false;
-  for (unsigned K = 0; K < Phis.size(); ++K) {
-    PHINode *P = Phis[K];
-    if (P->getType()->isFloatingPointTy() || P->getType()->isVectorTy())
-      return false;
-    if (!loopSliceOf(P->getIncomingValueForBlock(Latch), L, Slice, Phis))
-      return false;
-  }
   if (!L->getLoopPreheader()) {
     PH = InsertPreheaderForLoop(L, &DT, &LI, nullptr, false);
     if (!PH)
@@ -383,38 +373,15 @@ static bool pipelineMultiBlockLoop(Loop *L, DominatorTree &DT, LoopInfo &LI) {
   for (PHINode *P : Phis) {
     Value *Next = cloneSlice(P->getIncomingValueForBlock(Latch), Slice, CurMap,
                              InsertPt);
-    NextMap[P] = ContinueOnTrue
-                     ? B.CreateSelect(Cont, Next, P, P->getName() + ".ahead")
-                     : B.CreateSelect(Cont, P, Next, P->getName() + ".ahead");
+    NextMap[P] = createAheadSelect(B, Cont, ContinueOnTrue, Next, P);
     FirstMap[P] = P->getIncomingValueForBlock(PH);
   }
-  for (LoadInst *LdI : Ahead) {
-    Value *Ptr = LdI->getPointerOperand();
-    auto *First = cast<LoadInst>(LdI->clone());
-    First->setOperand(0, cloneSlice(Ptr, Slice, FirstMap, PH->getTerminator()));
-    First->insertBefore(PH->getTerminator()->getIterator());
-    First->setName(LdI->getName() + ".first");
-    auto *Next = cast<LoadInst>(LdI->clone());
-    Next->setOperand(0, cloneSlice(Ptr, Slice, NextMap, InsertPt));
-    Next->insertBefore(InsertPt->getIterator());
-    Next->setName(LdI->getName() + ".next");
-    Next->setMetadata("agx.load.ahead", MDNode::get(Next->getContext(), {}));
-    PHINode *V = PHINode::Create(LdI->getType(), 2, LdI->getName() + ".ahead",
-                                 H->begin());
-    V->addIncoming(First, PH);
-    V->addIncoming(Next, Latch);
-    LdI->replaceAllUsesWith(V);
-  }
-  for (LoadInst *LdI : Ahead) {
-    Value *Ptr = LdI->getPointerOperand();
-    LdI->eraseFromParent();
-    RecursivelyDeleteTriviallyDeadInstructions(Ptr);
-  }
+  issueAhead(Ahead, Slice, FirstMap, NextMap, PH, H, Latch, InsertPt);
   return true;
 }
 
 bool AGXPipelineLoopLoads::runOnFunction(Function &F) {
-  if (!PipelineLoopLoadsMax || F.getCallingConv() != CallingConv::AGX_KERNEL)
+  if (F.getCallingConv() != CallingConv::AGX_KERNEL)
     return false;
   LoopInfo &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
   DominatorTree &DT = getAnalysis<DominatorTreeWrapperPass>().getDomTree();

@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-forward-own-slots=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A tree reduction's first step: sh[t] = v; barrier; if (t < 128)
 ; sh[t] = sh[t] + sh[t + 128]. Every write to sh is at the thread's own slot
@@ -22,8 +21,6 @@ declare void @llvm.agx.threadgroup.barrier()
 ; CHECK-NOT: threadgroup_load i32, x, {{r[0-9]+}}, {{r[0-9]+l}}, 0
 ; CHECK: threadgroup_load i32, x, {{r[0-9]+}}, 0, 0
 ; CHECK: stop
-; OFF-LABEL: own:
-; OFF: threadgroup_load i32, x, {{r[0-9]+}}, {{r[0-9]+l}}, 0
 define agx_kernel void @own(ptr addrspace(1) %in, ptr addrspace(1) %out) #0 {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.threadgroup.x()

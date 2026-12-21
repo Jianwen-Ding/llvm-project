@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "AIRArgumentBuffer.h"
+#include "AIR.h"
 
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -14,6 +15,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
+#include "llvm/Transforms/Utils/MoveFunctionBody.h"
 
 using namespace llvm;
 
@@ -55,13 +57,7 @@ static Function *packKernel(Module &M, Function &F) {
       NewParams.push_back(F.getArg(I)->getType());
 
   auto *NewFTy = FunctionType::get(F.getReturnType(), NewParams, F.isVarArg());
-  auto *NewF =
-      Function::Create(NewFTy, F.getLinkage(), F.getAddressSpace(), "", &M);
-  NewF->copyAttributesFrom(&F);
-  NewF->setCallingConv(F.getCallingConv());
-  NewF->takeName(&F);
-
-  NewF->splice(NewF->begin(), &F);
+  Function *NewF = moveBodyToNewSignature(F, NewFTy);
 
   Argument *ArgBuf = NewF->getArg(0);
   ArgBuf->setName("argbuf");
@@ -122,18 +118,5 @@ static bool runImpl(Module &M) {
 
 } // namespace
 
-PreservedAnalyses AIRArgumentBufferPass::run(Module &M,
-                                             ModuleAnalysisManager &) {
-  return runImpl(M) ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
-
-bool AIRArgumentBufferLegacy::runOnModule(Module &M) { return runImpl(M); }
-
-char AIRArgumentBufferLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRArgumentBufferLegacy, DEBUG_TYPE,
-                "Pack kernel buffers into a Metal argument buffer", false, false)
-
-ModulePass *llvm::createAIRArgumentBufferLegacyPass() {
-  return new AIRArgumentBufferLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRArgumentBuffer, runImpl,
+                       "Pack kernel buffers into a Metal argument buffer")

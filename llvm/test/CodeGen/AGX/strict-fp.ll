@@ -1,4 +1,4 @@
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -mattr=+ieee-fp32,+canonical-nan -agx-canonical-nan-at-uses=false -stop-after=agx-strict-fp -agx-ieee-compare-ge-keys=0 < %s | FileCheck %s
+; RUN: llc -mtriple=agx -mcpu=agx-g13g -mattr=+ieee-fp32,+canonical-nan -stop-after=agx-strict-fp -agx-ieee-compare-ge-keys=0 < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -mattr=+ieee-fp32,+canonical-nan -verify-machineinstrs < %s -o /dev/null
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-compare-ge-keys=0 < %s | FileCheck %s --check-prefix=DEFAULT
 
@@ -11,7 +11,7 @@
 ; CHECK:         %add = fadd float %a, %b
 ; CHECK:         icmp ugt i32 {{.*}}, -536870911
 ; CHECK:         br i1 {{.*}}, label %[[SLOW:[0-9]+]], label %[[JOIN:[0-9]+]]
-; The slow path (-agx-ieee-add-scaled-slow): operands below 2^-62 scaled by
+; The slow path: operands below 2^-62 scaled by
 ; 2^64 (a denormal through its fraction's conversion), added in hardware and
 ; scaled back (a denormal sum through an integer conversion); others keep the
 ; hardware's sum.
@@ -24,9 +24,9 @@
 ; CHECK:         [[R:%[0-9]+]] = select i1 {{.*}}, float {{.*}}, float %add
 ; CHECK:       [[JOIN]]:
 ; CHECK-NEXT:    %[[SUM:[0-9]+]] = phi float [ %add, %0 ], [ [[R]], %[[SLOW]] ]
-; CHECK-NEXT:    %[[NAN:[0-9]+]] = fcmp uno float %[[SUM]], %[[SUM]]
-; CHECK-NEXT:    select i1 %[[NAN]], float +nan(0x3FFFFF), float %[[SUM]]
-; CHECK:         fdiv float %{{[0-9]+}}, %c, !agx.exact
+; No canonical NaN for the sum, whose uses (the division, the comparison)
+; canonicalize or test their own NaNs.
+; CHECK-NEXT:    fdiv float %[[SUM]], %c, !agx.exact
 ; CHECK:         call float @llvm.agx.rcp.f32(
 ; CHECK:         select i1 {{.*}}, float +nan(0x3FFFFF), float %div
 ; CHECK:         %cmp = fcmp olt float

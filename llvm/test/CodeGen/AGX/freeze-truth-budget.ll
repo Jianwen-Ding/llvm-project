@@ -3,9 +3,9 @@
 ; Fast mode's bf16 mma m16n8k16 (ZLUDA's compensated binary32 sum, from the
 ; PTX-formalization mma test): the AGX FREEZE truth-logic combine and the
 ; generic freeze push-through rewrote each other without end here. The combine
-; is bounded per function (-agx-freeze-truth-budget, default 1 x (IR
-; instructions + 64)); llc must finish. (With -agx-freeze-truth-budget=64 this
-; takes over a minute, unbounded it never finishes.)
+; is bounded per function (FreezeTruthBudget, 1 x (IR instructions + 64));
+; llc must finish. (With a budget of 64 this takes over a minute, unbounded it
+; never finishes.)
 
 target datalayout = "e-m:e-p:64:64-p1:64:64-p3:32:32-p4:64:64-p5:32:32-i1:8-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-v16:16-v32:32-v64:64-v96:32-v128:128-n16:32:64-S32-A5-G1"
 target triple = "agx"

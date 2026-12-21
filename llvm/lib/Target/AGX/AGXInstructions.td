@@ -516,8 +516,7 @@ def : Pat<(i32 (or (i32 (zext i16:$lo)), (and i32:$hi, (i32 -65536)))),
 // shared unit's (a bfloat's widening: L15-E559; outside loops, two moves for
 // the bfi, axpy_bf16 lost).
 def agx_shift16 : PatLeaf<(i32 imm), [{
-  return N->getZExtValue() == 16 && llvm::AGX::shl16Halves() && inLoop() &&
-         fewShl16();
+  return N->getZExtValue() == 16 && inLoop() && fewShl16();
 }]>;
 def : Pat<(i32 (shl i32:$a, agx_shift16)),
           (REG_SEQUENCE GPR32, (MOV_IMM16 0), lo16,
@@ -794,8 +793,7 @@ def : Pat<(i32 (sra AGXIntSrc32:$a, AGXIntSrc32:$s)),
 def agx_low_mask32 : PatLeaf<(imm), [{
   uint32_t V = N->getZExtValue();
   return N->hasOneUse() && V > 0xff && isMask_32(V) && V != ~0u &&
-         !(llvm::AGX::uniformConstantsEnabled() &&
-           llvm::AGX::lowMaskAndInUniforms());
+         !llvm::AGX::uniformConstantsEnabled();
 }]>;
 def AGXMaskWidth : SDNodeXForm<imm, [{
   return CurDAG->getTargetConstant(llvm::popcount(uint32_t(N->getZExtValue())),
@@ -1257,7 +1255,7 @@ def agx_select_bool16 : PatFrag<(ops node:$c, node:$x, node:$y),
   auto IsConst = [](SDValue V) {
     return isa<ConstantSDNode>(V) || isa<ConstantFPSDNode>(V);
   };
-  return AGXSelectBool16 && C.getValueType() == MVT::i32 &&
+  return C.getValueType() == MVT::i32 &&
          C.getOpcode() != ISD::ZERO_EXTEND && !IsConst(X) && !IsConst(Y) &&
          X != Y && X.getValueSizeInBits() == 32 &&
          CurDAG->computeKnownBits(C).countMinLeadingZeros() >= 16;
@@ -1285,8 +1283,6 @@ def : Pat<(VT (agx_select_bool16 i32:$c, VT:$x, VT:$y)),
 // agx_select_bool16, only where the arms are two different registers.
 class AGXHalfTest<CondCode CC, string Half> : PatFrag<(ops node:$c, node:$x, node:$y),
     (select (i32 (setcc node:$c, (i32 0), CC)), node:$x, node:$y), [{
-  if (!AGXSelectHalfTests)
-    return false;
   SDValue C = N->getOperand(0).getOperand(0), X = N->getOperand(1),
           Y = N->getOperand(2);
   auto IsConst = [](SDValue V) {
@@ -2220,7 +2216,7 @@ let isReMaterializable = 1 in
 def FRAME_ADDR_OFF : AGXALUPseudo<MOV_IMM32_g13, (outs GPR32:$dst),
                                   (ins i32imm:$imm, i32imm:$off), [],
                                   [WriteMovImm]>;
-def agx_frame_off : ImmLeaf<i32, [{ return FoldFrameOffsets && Imm > 0 && Imm < 4096; }]>;
+def agx_frame_off : ImmLeaf<i32, [{ return Imm > 0 && Imm < 4096; }]>;
 def : Pat<(i32 (add_like frameindex:$fi, agx_frame_off:$off)),
           (FRAME_ADDR_OFF (agx_to_tframeindex $fi), imm:$off)>;
 
@@ -2819,8 +2815,7 @@ def : Pat<(i32 (srl i32:$x, agx_sign_shift)),
 // uniform (with the constants in uniforms; in a register otherwise: a mov_imm
 // held for it), not an asr on the shared unit (L15-E562)
 def agx_sign_splat : PatLeaf<(i32 imm), [{
-  return N->getZExtValue() == 31 && llvm::AGX::uniformConstantsEnabled() &&
-         llvm::AGX::signSplatCompares();
+  return N->getZExtValue() == 31 && llvm::AGX::uniformConstantsEnabled();
 }]>;
 def : Pat<(i32 (sra i32:$x, agx_sign_splat)),
           (ICMPSEL_I32 IC_SLT, 0, $x, 0, (i32 0), 0, (MOV_IMM32 -1), 0,

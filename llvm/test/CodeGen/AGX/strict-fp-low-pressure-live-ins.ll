@@ -1,12 +1,9 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -agx-ieee-group-live-ins-low-pressure=16 -stop-after=agx-strict-fp < %s | FileCheck %s --check-prefix=FLAT
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -verify-machineinstrs < %s -o /dev/null
 
-; A run of IEEE operations is closed once it has more than
-; -agx-ieee-group-live-ins (16) live-ins, since they all stay live across the
-; run's check. In a loop that carries few float values
-; (-agx-ieee-group-low-pressure-phis) registers are plentiful, so the run may
-; take -agx-ieee-group-live-ins-low-pressure (24): the sum of twenty values
+; A run of IEEE operations is closed once it has more than 16 live-ins, since
+; they all stay live across the run's check. In a loop that carries few float
+; values (at most 8) registers are plentiful, so the run may take 24: the sum of twenty values
 ; computed in the block is two runs in straight-line code but one run in such a
 ; loop.
 
@@ -22,11 +19,6 @@
 ; CHECK-NOT:     br i1 {{.*}}, !prof
 ; CHECK:         %t19 = fadd float %t18, %v19
 
-; FLAT-LABEL:    @loop(
-; FLAT:          %t14 = fadd float %t13, %v14
-; FLAT-NOT:      %t15 =
-; FLAT:          br i1 {{.*}}, !prof
-; FLAT:          %t15 = fadd float
 
 define agx_kernel void @straight(ptr addrspace(1) %out, float %s, i32 %b0, i32 %b1, i32 %b2, i32 %b3, i32 %b4, i32 %b5, i32 %b6, i32 %b7, i32 %b8, i32 %b9, i32 %b10, i32 %b11, i32 %b12, i32 %b13, i32 %b14, i32 %b15, i32 %b16, i32 %b17, i32 %b18, i32 %b19) {
   %v0 = bitcast i32 %b0 to float

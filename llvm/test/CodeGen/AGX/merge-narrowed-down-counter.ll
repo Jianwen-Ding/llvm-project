@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-dead-after-narrowing=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; MLIR's naive matmul after LSR: a 64-bit down counter (at most 2^20, the
 ; memref's size) beside two 32-bit indices. Narrowed to 32 bits, it left its
@@ -16,9 +15,6 @@ declare i64 @llvm.umin.i64(i64, i64)
 ; CHECK: Loop Header
 ; CHECK-NOT: isub
 ; CHECK: while_icmp r0l, nueq, r{{[0-9]+}}, r{{[0-9]+}}, 1
-; OFF-LABEL: matmul:
-; OFF: Loop Header
-; OFF: isub
 define agx_kernel void @matmul(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %c, i64 %n) {
 entry:
   %n32 = trunc i64 %n to i32

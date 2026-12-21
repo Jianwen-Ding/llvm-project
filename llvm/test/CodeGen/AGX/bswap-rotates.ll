@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-bswap-rotates=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A 32-bit byte swap (L15-E556): [b3 b2 b1 b0] rotated by 8 either way has
 ; two of its bytes in place, masked and or'ed: two rotates, the shared
@@ -11,15 +10,11 @@
 ; CHECK-NOT: bfeil
 ; CHECK: or
 ; CHECK: device_store
-; OFF-LABEL: b32:
-; OFF: bfeil
 ; CHECK-LABEL: b64:
 ; CHECK-COUNT-4: extr
 ; CHECK-NOT: bfi
 ; CHECK-NOT: bfeil
 ; CHECK: device_store
-; OFF-LABEL: b64:
-; OFF: bfi
 define agx_kernel void @b32(ptr addrspace(1) %p) {
   %i = call i32 @llvm.agx.thread.position.in.grid.x()
   %a = getelementptr i32, ptr addrspace(1) %p, i32 %i

@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-narrow-offset-compares=0 < %s | FileCheck %s --check-prefix=OFF
 ;
 ; MLIR's int8-weight GEMV (vector<4xi8> weights, unrolled by 4): loop
 ; strength reduction writes the exit test i | 12 < 1020 as
@@ -13,9 +12,6 @@
 ; CHECK-NOT: isub {{r[0-9]+}}_{{r[0-9]+}}
 ; CHECK: while_icmp r0l, ulte,
 ; CHECK: stop
-; OFF-LABEL: gemv_q8f:
-; OFF: isub {{r[0-9]+}}_{{r[0-9]+}}, {{r[0-9]+}}_{{r[0-9]+}}, {{4|8}}
-; OFF: while_icmp r0l, ueq,
 
 target datalayout = "e-m:e-p:64:64-p1:64:64-p3:32:32-p4:64:64-p5:32:32-i1:8-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-v16:16-v32:32-v64:64-v96:32-v128:128-n16:32:64-S32-A5-G1"
 target triple = "agx"

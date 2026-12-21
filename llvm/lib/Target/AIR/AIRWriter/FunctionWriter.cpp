@@ -205,6 +205,11 @@ void emitFunctionBlock(BitstreamWriter &W, const Function &F,
   };
 
   DenseMap<const Constant *, unsigned> PoisonPtrTypeIdx;
+  // An undef pointer that is accessed is written with the accessed type.
+  auto NotePoisonPtr = [&](const Value *Ptr, Type *Pointee) {
+    if (auto *PC = dyn_cast<UndefValue>(Ptr))
+      PoisonPtrTypeIdx.try_emplace(PC, E.ptrTypeIdx(PC->getType(), Pointee));
+  };
   for (const BasicBlock *BB : BBOrder)
     for (auto &I : *BB) {
       for (auto &Op : I.operands())
@@ -221,25 +226,13 @@ void emitFunctionBlock(BitstreamWriter &W, const Function &F,
                 PoisonPtrTypeIdx.try_emplace(AC, It->second[J]);
       }
 
-      if (auto *SI = dyn_cast<StoreInst>(&I)) {
-        if (auto *PC = dyn_cast<Constant>(SI->getPointerOperand()))
-          if (isa<UndefValue>(PC))
-            PoisonPtrTypeIdx.try_emplace(
-                PC,
-                E.ptrTypeIdx(PC->getType(), SI->getValueOperand()->getType()));
-      }
-      if (auto *LI = dyn_cast<LoadInst>(&I)) {
-        if (auto *PC = dyn_cast<Constant>(LI->getPointerOperand()))
-          if (isa<UndefValue>(PC))
-            PoisonPtrTypeIdx.try_emplace(
-                PC, E.ptrTypeIdx(PC->getType(), LI->getType()));
-      }
-      if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
-        if (auto *PC = dyn_cast<Constant>(GEP->getPointerOperand()))
-          if (isa<UndefValue>(PC))
-            PoisonPtrTypeIdx.try_emplace(
-                PC, E.ptrTypeIdx(PC->getType(), GEP->getSourceElementType()));
-      }
+      if (auto *SI = dyn_cast<StoreInst>(&I))
+        NotePoisonPtr(SI->getPointerOperand(),
+                      SI->getValueOperand()->getType());
+      if (auto *LI = dyn_cast<LoadInst>(&I))
+        NotePoisonPtr(LI->getPointerOperand(), LI->getType());
+      if (auto *GEP = dyn_cast<GetElementPtrInst>(&I))
+        NotePoisonPtr(GEP->getPointerOperand(), GEP->getSourceElementType());
     }
 
   for (const BasicBlock *BB : BBOrder)
@@ -270,12 +263,14 @@ void emitFunctionBlock(BitstreamWriter &W, const Function &F,
 
   emitConstantsBlock(W, E, FuncConsts, 5, &PoisonPtrTypeIdx);
 
-  SmallVector<const BasicBlock *, 8> BBList(BBOrder.begin(), BBOrder.end());
   auto BBIdx = [&](const BasicBlock *BB) -> unsigned {
-    for (unsigned I = 0; I < BBList.size(); I++)
-      if (BBList[I] == BB)
-        return I;
-    return 0;
+    auto It = find(BBOrder, BB);
+    return It != BBOrder.end() ? It - BBOrder.begin() : 0;
+  };
+  // The type a load, cast or phi is written with.
+  auto ResultTypeIdx = [&](const Instruction &I) -> unsigned {
+    return I.getType()->isPointerTy() ? E.ptrTypeIdxForValue(&I)
+                                      : E.typeIdx(I.getType());
   };
 
   SmallVector<std::pair<unsigned, const Instruction *>, 8> Attached;
@@ -295,21 +290,12 @@ void emitFunctionBlock(BitstreamWriter &W, const Function &F,
         W.EmitRecord(bitc::FUNC_CODE_INST_BINOP, V);
       } else if (auto *CI = dyn_cast<CastInst>(&I)) {
         V.push_back(GetID(CI->getOperand(0)));
-
-        if (CI->getType()->isPointerTy()) {
-          V.push_back(E.ptrTypeIdxForValue(CI));
-        } else {
-          V.push_back(E.typeIdx(CI->getDestTy()));
-        }
+        V.push_back(ResultTypeIdx(*CI));
         V.push_back(encodeCast(CI->getOpcode()));
         W.EmitRecord(bitc::FUNC_CODE_INST_CAST, V);
       } else if (auto *LI = dyn_cast<LoadInst>(&I)) {
         V.push_back(GetID(LI->getPointerOperand()));
-
-        if (LI->getType()->isPointerTy())
-          V.push_back(E.ptrTypeIdxForValue(LI));
-        else
-          V.push_back(E.typeIdx(LI->getType()));
+        V.push_back(ResultTypeIdx(*LI));
         V.push_back(Log2_32(LI->getAlign().value()) + 1);
         V.push_back(LI->isVolatile() ? 1 : 0);
         W.EmitRecord(bitc::FUNC_CODE_INST_LOAD, V);
@@ -356,10 +342,10 @@ void emitFunctionBlock(BitstreamWriter &W, const Function &F,
         V.push_back(GetID(Sel->getTrueValue()));
         V.push_back(GetID(Sel->getFalseValue()));
         V.push_back(GetID(Sel->getCondition()));
-        if (Sel->getCondition()->getType()->isVectorTy())
-          W.EmitRecord(bitc::FUNC_CODE_INST_VSELECT, V);
-        else
-          W.EmitRecord(bitc::FUNC_CODE_INST_SELECT, V);
+        W.EmitRecord(Sel->getCondition()->getType()->isVectorTy()
+                         ? bitc::FUNC_CODE_INST_VSELECT
+                         : bitc::FUNC_CODE_INST_SELECT,
+                     V);
       } else if (auto *Cmp = dyn_cast<CmpInst>(&I)) {
         V.push_back(GetID(Cmp->getOperand(0)));
         V.push_back(GetID(Cmp->getOperand(1)));
@@ -369,11 +355,7 @@ void emitFunctionBlock(BitstreamWriter &W, const Function &F,
             V.push_back(Flags);
         W.EmitRecord(bitc::FUNC_CODE_INST_CMP2, V);
       } else if (auto *PN = dyn_cast<PHINode>(&I)) {
-
-        if (PN->getType()->isPointerTy())
-          V.push_back(E.ptrTypeIdxForValue(PN));
-        else
-          V.push_back(E.typeIdx(PN->getType()));
+        V.push_back(ResultTypeIdx(*PN));
         for (unsigned J = 0; J < PN->getNumIncomingValues(); J++) {
 
           int64_t RelID =
@@ -400,20 +382,14 @@ void emitFunctionBlock(BitstreamWriter &W, const Function &F,
       } else if (isa<UnreachableInst>(&I)) {
         W.EmitRecord(bitc::FUNC_CODE_INST_UNREACHABLE, V);
       } else if (auto *CI = dyn_cast<CallInst>(&I)) {
-
-        bool IsMMALoadCall = false;
-        if (auto *Callee = CI->getCalledFunction())
-          IsMMALoadCall =
-              Callee->getName().starts_with("air.simdgroup_matrix_8x8_load");
+        const Function *Callee = CI->getCalledFunction();
+        StringRef Name = Callee ? Callee->getName() : StringRef();
+        bool IsMMALoadCall = Name.starts_with("air.simdgroup_matrix_8x8_load");
         V.push_back(IsMMALoadCall ? 1 : 0);
 
-        bool IsMMAWithBundles = false;
-        if (auto *Callee = CI->getCalledFunction()) {
-          StringRef Name = Callee->getName();
-          IsMMAWithBundles =
-              Name.starts_with("air.simdgroup_matrix_8x8_load") ||
-              Name.starts_with("air.simdgroup_matrix_8x8_multiply_accumulate");
-        }
+        bool IsMMAWithBundles =
+            IsMMALoadCall ||
+            Name.starts_with("air.simdgroup_matrix_8x8_multiply_accumulate");
 
         uint64_t Flags = 0;
         if (CI->isTailCall())
@@ -425,13 +401,9 @@ void emitFunctionBlock(BitstreamWriter &W, const Function &F,
           Flags |= (1 << 17);
         V.push_back(Flags);
 
-        if (IsMMAWithBundles) {
-
+        if (IsMMAWithBundles)
           V.push_back(254);
-          V.push_back(E.typeIdx(CI->getFunctionType()));
-        } else {
-          V.push_back(E.typeIdx(CI->getFunctionType()));
-        }
+        V.push_back(E.typeIdx(CI->getFunctionType()));
 
         V.push_back(GetID(CI->getCalledOperand()));
         for (unsigned J = 0; J < CI->arg_size(); J++) {
@@ -448,16 +420,11 @@ void emitFunctionBlock(BitstreamWriter &W, const Function &F,
       } else if (auto *AI = dyn_cast<AllocaInst>(&I)) {
 
         Type *AllocTy = AI->getAllocatedType();
-        if (AllocTy->isPointerTy() && AllocTy->getPointerAddressSpace() == 3) {
-          if (auto *EvTy =
-                  StructType::getTypeByName(AI->getContext(), kEventTypeName))
-            V.push_back(
-                E.ptrTypeIdx(PointerType::get(AI->getContext(), 3), EvTy));
-          else
-            V.push_back(E.typeIdx(AllocTy));
-        } else {
-          V.push_back(E.typeIdx(AllocTy));
-        }
+        StructType *EvTy =
+            AllocTy->isPointerTy() && AllocTy->getPointerAddressSpace() == 3
+                ? StructType::getTypeByName(AI->getContext(), kEventTypeName)
+                : nullptr;
+        V.push_back(EvTy ? E.ptrTypeIdx(AllocTy, EvTy) : E.typeIdx(AllocTy));
         V.push_back(E.typeIdx(AI->getArraySize()->getType()));
         V.push_back(GetAbsID(AI->getArraySize()));
         V.push_back((1 << 6) | (Log2_32(AI->getAlign().value()) + 1));

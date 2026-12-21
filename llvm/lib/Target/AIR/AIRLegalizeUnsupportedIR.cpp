@@ -43,6 +43,26 @@ using namespace llvm;
 
 namespace {
 
+// MI as a loop of loads and stores; false for a kind with no such expansion.
+bool expandMemIntrinsicAsLoop(MemIntrinsic *MI,
+                              const TargetTransformInfo &TTI) {
+  if (auto *MC = dyn_cast<MemCpyInst>(MI))
+    expandMemCpyAsLoop(MC, TTI);
+  else if (auto *MS = dyn_cast<MemSetInst>(MI))
+    expandMemSetAsLoop(MS);
+  else if (auto *MM = dyn_cast<MemMoveInst>(MI))
+    expandMemMoveAsLoop(MM, TTI);
+  else
+    return false;
+  MI->eraseFromParent();
+  return true;
+}
+
+// Whether a denormal mode asks for denormals to be flushed.
+bool flushesDenormals(DenormalMode::DenormalModeKind Kind) {
+  return Kind != DenormalMode::IEEE && Kind != DenormalMode::Dynamic;
+}
+
 void lowerCmpIntrinsics(Module &M) {
   for (auto &F : M) {
     if (F.isDeclaration())
@@ -110,10 +130,7 @@ void wideAIRFunctionsToIntrinsics(Module &M) {
       // llvm.abs takes the INT_MIN-is-poison flag AIR's abs has not.
       if (Fn->second == Intrinsic::abs)
         Args.push_back(B.getFalse());
-      Value *R = B.CreateIntrinsic(Fn->second, {T}, Args);
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+      replaceAndErase(CI, B.CreateIntrinsic(Fn->second, {T}, Args));
     }
     if (F.use_empty())
       F.eraseFromParent();
@@ -124,14 +141,17 @@ void wideAIRFunctionsToIntrinsics(Module &M) {
 // a type hint, llvm/IR/AIR.h) as two i64 limbs. The high limb of an N-bit
 // value holds its bits 64 to N - 1, zero above.
 void expandWideIntegers(Module &M) {
+  auto isWide = [](Type *T) {
+    return T->isIntegerTy() && T->getIntegerBitWidth() > 64 &&
+           T->getIntegerBitWidth() <= 128;
+  };
   // Wide division and remainder first, as loops of the operations below (Metal has no i128).
   {
     SmallVector<BinaryOperator *, 4> Divs;
     for (Function &F : M)
       for (Instruction &I : instructions(F))
         if (auto *BO = dyn_cast<BinaryOperator>(&I);
-            BO && BO->getType()->isIntegerTy() && BO->getType()->getIntegerBitWidth() > 64 &&
-            BO->getType()->getIntegerBitWidth() <= 128 &&
+            BO && isWide(BO->getType()) &&
             (BO->getOpcode() == Instruction::UDiv || BO->getOpcode() == Instruction::SDiv ||
              BO->getOpcode() == Instruction::URem || BO->getOpcode() == Instruction::SRem))
           Divs.push_back(BO);
@@ -142,10 +162,6 @@ void expandWideIntegers(Module &M) {
         expandRemainder(BO);
     }
   }
-  auto isWide = [](Type *T) {
-    return T->isIntegerTy() && T->getIntegerBitWidth() > 64 &&
-           T->getIntegerBitWidth() <= 128;
-  };
   LLVMContext &Ctx = M.getContext();
   Type *I64 = Type::getInt64Ty(Ctx);
   using Limbs2 = std::pair<Value *, Value *>;
@@ -466,13 +482,11 @@ void stripLifetimeIntrinsics(Module &M) {
   for (auto &F : M)
     for (auto &BB : F)
       for (auto &I : BB)
-        if (auto *CI = dyn_cast<CallInst>(&I))
-          if (auto *Callee = CI->getCalledFunction()) {
-            Intrinsic::ID ID = Callee->getIntrinsicID();
-            if (ID == Intrinsic::lifetime_start ||
-                ID == Intrinsic::lifetime_end)
-              Dead.push_back(CI);
-          }
+        if (auto *CI = dyn_cast<CallInst>(&I)) {
+          Intrinsic::ID ID = CI->getIntrinsicID();
+          if (ID == Intrinsic::lifetime_start || ID == Intrinsic::lifetime_end)
+            Dead.push_back(CI);
+        }
   for (auto *I : Dead)
     I->eraseFromParent();
 
@@ -647,6 +661,16 @@ void emulate(Module &M) {
 
   // The accesses, classified while the casts still show the origins.
   SmallVector<std::pair<Instruction *, Space>, 16> Accesses;
+  auto NoteAccess = [&](Instruction &I) {
+    Value *P = pointerOperand(&I);
+    if (!P || P->getType()->getPointerAddressSpace() != air::GenericHintAS)
+      return;
+    SmallPtrSet<Value *, 8> Seen;
+    Space S = spaceOf(P, Seen);
+    if (S == Unknown && !AnyShared && !AnyPrivate)
+      S = Device;
+    Accesses.push_back({&I, S});
+  };
   SmallVector<MemIntrinsic *, 4> MemOps;
   for (Function &F : M)
     for (Instruction &I : instructions(F)) {
@@ -658,45 +682,19 @@ void emulate(Module &M) {
           MemOps.push_back(MI);
         continue;
       }
-      Value *P = pointerOperand(&I);
-      if (!P || P->getType()->getPointerAddressSpace() != air::GenericHintAS)
-        continue;
-      SmallPtrSet<Value *, 8> Seen;
-      Space S = spaceOf(P, Seen);
-      if (S == Unknown && !AnyShared && !AnyPrivate)
-        S = Device;
-      Accesses.push_back({&I, S});
+      NoteAccess(I);
     }
   // Generic memcpy / memset / memmove: as loops of loads and stores, which
   // are then dispatched like the others.
   if (!MemOps.empty()) {
     TargetTransformInfo TTI(M.getDataLayout());
-    for (MemIntrinsic *MI : MemOps) {
-      if (auto *MC = dyn_cast<MemCpyInst>(MI))
-        expandMemCpyAsLoop(MC, TTI);
-      else if (auto *MS = dyn_cast<MemSetInst>(MI))
-        expandMemSetAsLoop(MS);
-      else if (auto *MM = dyn_cast<MemMoveInst>(MI))
-        expandMemMoveAsLoop(MM, TTI);
-      else
-        continue;
-      MI->eraseFromParent();
-    }
+    for (MemIntrinsic *MI : MemOps)
+      expandMemIntrinsicAsLoop(MI, TTI);
     // the loops' accesses, through the same pointers
-    if (!MemOps.empty()) {
-      Accesses.clear();
-      for (Function &F : M)
-        for (Instruction &I : instructions(F)) {
-          Value *P = pointerOperand(&I);
-          if (!P || P->getType()->getPointerAddressSpace() != air::GenericHintAS)
-            continue;
-          SmallPtrSet<Value *, 8> Seen;
-          Space S = spaceOf(P, Seen);
-          if (S == Unknown && !AnyShared && !AnyPrivate)
-            S = Device;
-          Accesses.push_back({&I, S});
-        }
-    }
+    Accesses.clear();
+    for (Function &F : M)
+      for (Instruction &I : instructions(F))
+        NoteAccess(I);
   }
 
   for (auto [I, S] : Accesses) {
@@ -793,11 +791,8 @@ void emulate(Module &M) {
     } else if (From == air::GenericHintAS && (To == 3 || To == 0)) {
       R = untag(B, ASC->getOperand(0), To);
     }
-    if (R) {
-      R->takeName(ASC);
-      ASC->replaceAllUsesWith(R);
-      ASC->eraseFromParent();
-    }
+    if (R)
+      replaceAndErase(ASC, R);
   }
 }
 } // namespace generic
@@ -1031,19 +1026,18 @@ void expandIntrinsicsMetalMishandles(Module &M) {
       auto *II = dyn_cast<IntrinsicInst>(&I);
       if (!II || !is_contained(Expanded, II->getIntrinsicID()))
         continue;
+      Intrinsic::ID ID = II->getIntrinsicID();
       // AIR's ldexp and frexp exist for half and float, up to 4 lanes.
-      if ((II->getIntrinsicID() == Intrinsic::ldexp ||
-           II->getIntrinsicID() == Intrinsic::frexp) &&
+      if ((ID == Intrinsic::ldexp || ID == Intrinsic::frexp) &&
           airFloatSuffix(II->getArgOperand(0)->getType()).empty())
         continue;
       // Metal multiplies 32-bit (and narrower) operands with overflow right.
-      if ((II->getIntrinsicID() == Intrinsic::smul_with_overflow ||
-           II->getIntrinsicID() == Intrinsic::umul_with_overflow) &&
+      if ((ID == Intrinsic::smul_with_overflow ||
+           ID == Intrinsic::umul_with_overflow) &&
           II->getArgOperand(0)->getType()->getScalarSizeInBits() <= 32)
         continue;
       // Only half and bfloat lose NaN payloads in air.fabs.
-      if (II->getIntrinsicID() == Intrinsic::fabs &&
-          II->getType()->getScalarSizeInBits() != 16)
+      if (ID == Intrinsic::fabs && II->getType()->getScalarSizeInBits() != 16)
         continue;
       Work.push_back(II);
     }
@@ -1059,9 +1053,7 @@ void expandIntrinsicsMetalMishandles(Module &M) {
       Value *Y = B.CreateFPExt(I->getOperand(1), FTy);
       Value *R = B.CreateFPTrunc(
           callAIRMath(B, "air.fmod." + airFloatSuffix(FTy), FTy, {X, Y}), Ty);
-      R->takeName(I);
-      I->replaceAllUsesWith(R);
-      I->eraseFromParent();
+      replaceAndErase(I, R);
       continue;
     }
     auto *CI = cast<IntrinsicInst>(I);
@@ -1075,13 +1067,9 @@ void expandIntrinsicsMetalMishandles(Module &M) {
       break;
     }
     case Intrinsic::roundeven:
-    case Intrinsic::nearbyint: {
-      Value *R = B.CreateUnaryIntrinsic(Intrinsic::rint, X, CI);
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+    case Intrinsic::nearbyint:
+      replaceAndErase(CI, B.CreateUnaryIntrinsic(Intrinsic::rint, X, CI));
       break;
-    }
     case Intrinsic::sadd_with_overflow:
     case Intrinsic::ssub_with_overflow: {
       Value *Y = CI->getArgOperand(1);
@@ -1148,9 +1136,7 @@ void expandIntrinsicsMetalMishandles(Module &M) {
       E = B.CreateSExtOrTrunc(E, I32Ty);
       CallInst *R = callAIRMath(B, "air.ldexp." + airFloatSuffix(X->getType()),
                                 X->getType(), {X, E});
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+      replaceAndErase(CI, R);
       break;
     }
     case Intrinsic::fabs: {
@@ -1158,9 +1144,7 @@ void expandIntrinsicsMetalMishandles(Module &M) {
       Value *R = B.CreateBitCast(
           B.CreateAnd(B.CreateBitCast(X, ITy), ConstantInt::get(ITy, 0x7fff)),
           X->getType());
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+      replaceAndErase(CI, R);
       break;
     }
     case Intrinsic::canonicalize: {
@@ -1184,9 +1168,7 @@ void expandIntrinsicsMetalMishandles(Module &M) {
       // (fsub, not fneg: AIRLowerFNeg has run)
       Value *R = B.CreateSelect(
           Neg, B.CreateFSub(ConstantFP::getNegativeZero(FTy), P), P);
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+      replaceAndErase(CI, R);
       break;
     }
     case Intrinsic::lround:
@@ -1198,10 +1180,7 @@ void expandIntrinsicsMetalMishandles(Module &M) {
       // The integer of the rounded value; out of range it is unspecified.
       Value *Rounded = B.CreateUnaryIntrinsic(
           Round ? Intrinsic::round : Intrinsic::rint, X);
-      Value *R = B.CreateFPToSI(Rounded, CI->getType());
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+      replaceAndErase(CI, B.CreateFPToSI(Rounded, CI->getType()));
       break;
     }
     case Intrinsic::minimumnum:
@@ -1221,8 +1200,7 @@ void expandIntrinsicsMetalMishandles(Module &M) {
       DenormalMode HalfMode =
           CI->getFunction()->getDenormalMode(APFloat::IEEEhalf());
       if (FTy->getScalarType()->isHalfTy() &&
-          HalfMode.Input != DenormalMode::IEEE &&
-          HalfMode.Input != DenormalMode::Dynamic) {
+          flushesDenormals(HalfMode.Input)) {
         auto FlushBits = [&](Value *Bits) -> Value * {
           Value *Small = B.CreateICmpULT(B.CreateAnd(Bits, ConstantInt::get(ITy, 0x7fff)),
                                          ConstantInt::get(ITy, 0x0400));
@@ -1233,10 +1211,7 @@ void expandIntrinsicsMetalMishandles(Module &M) {
       }
       Value *Eq =
           B.CreateBitCast(Min ? B.CreateOr(XB, YB) : B.CreateAnd(XB, YB), FTy);
-      Value *R = B.CreateSelect(B.CreateFCmpOEQ(X, Y), Eq, MM);
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+      replaceAndErase(CI, B.CreateSelect(B.CreateFCmpOEQ(X, Y), Eq, MM));
       break;
     }
     case Intrinsic::smulh:
@@ -1251,10 +1226,7 @@ void expandIntrinsicsMetalMishandles(Module &M) {
         return Signed ? B.CreateSExt(V, WTy) : B.CreateZExt(V, WTy);
       };
       Value *P = B.CreateMul(Ext(X), Ext(CI->getArgOperand(1)));
-      Value *R = B.CreateTrunc(B.CreateLShr(P, W), ITy);
-      R->takeName(CI);
-      CI->replaceAllUsesWith(R);
-      CI->eraseFromParent();
+      replaceAndErase(CI, B.CreateTrunc(B.CreateLShr(P, W), ITy));
       break;
     }
     case Intrinsic::sincos: {
@@ -1510,17 +1482,8 @@ void expandVariableMemIntrinsics(Module &M) {
   if (Ops.empty())
     return;
   TargetTransformInfo TTI(M.getDataLayout());
-  for (MemIntrinsic *MI : Ops) {
-    if (auto *MC = dyn_cast<MemCpyInst>(MI))
-      expandMemCpyAsLoop(MC, TTI);
-    else if (auto *MS = dyn_cast<MemSetInst>(MI))
-      expandMemSetAsLoop(MS);
-    else if (auto *MM = dyn_cast<MemMoveInst>(MI))
-      expandMemMoveAsLoop(MM, TTI);
-    else
-      continue;
-    MI->eraseFromParent();
-  }
+  for (MemIntrinsic *MI : Ops)
+    expandMemIntrinsicAsLoop(MI, TTI);
 }
 
 // A GEP of an address made by inttoptr as integer arithmetic and an inttoptr
@@ -1577,9 +1540,7 @@ void gepsOfIntToPtrAsIntegers(Module &M) {
         Value *Off = emitGEPOffset(&B, DL, GEP, /*NoAssumptions=*/true);
         Value *R = B.CreateIntToPtr(
             B.CreateAdd(Addr, B.CreateSExtOrTrunc(Off, IntTy)), GEP->getType());
-        R->takeName(GEP);
-        GEP->replaceAllUsesWith(R);
-        GEP->eraseFromParent();
+        replaceAndErase(GEP, R);
         if (!is_contained(Bases, Base))
           Bases.push_back(Base);
         Changed = true;
@@ -1689,10 +1650,8 @@ void flushHalfDenormals(Module &M) {
     if (F.isDeclaration())
       continue;
     DenormalMode Mode = F.getDenormalMode(APFloat::IEEEhalf());
-    bool FlushInputs = Mode.Input != DenormalMode::IEEE &&
-                       Mode.Input != DenormalMode::Dynamic;
-    bool FlushOutputs = Mode.Output != DenormalMode::IEEE &&
-                        Mode.Output != DenormalMode::Dynamic;
+    bool FlushInputs = flushesDenormals(Mode.Input);
+    bool FlushOutputs = flushesDenormals(Mode.Output);
     if (!FlushInputs && !FlushOutputs)
       continue;
     bool PositiveZero = Mode.Output == DenormalMode::PositiveZero;
@@ -1754,14 +1713,13 @@ void flushHalfDenormals(Module &M) {
         unsigned NumOps = isa<CallBase>(I) ? cast<CallBase>(I)->arg_size()
                                            : I->getNumOperands();
         for (unsigned Op = 0; Op < NumOps; ++Op)
-          if (I->getOperand(Op)->getType()->isFPOrFPVectorTy() &&
-              isHalfTy(I->getOperand(Op)->getType()))
+          if (isHalfTy(I->getOperand(Op)->getType()))
             I->setOperand(Op, Flush(B, I->getOperand(Op), false));
       }
       if (auto *II = dyn_cast<IntrinsicInst>(I);
           II && II->getIntrinsicID() == Intrinsic::canonicalize) {
         Value *Op = II->getArgOperand(0);
-        if (FlushOutputs && !Flushed.contains(Op))
+        if (FlushOutputs)
           Op = Flush(B, Op, PositiveZero);
         II->replaceAllUsesWith(Op);
         II->eraseFromParent();

@@ -18,13 +18,19 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/IntrinsicsAGX.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/ValueHandle.h"
 #include "llvm/Pass.h"
 
 namespace llvm {
 class BasicBlock;
+class DominatorTree;
+class Loop;
+class LoopInfo;
 class Function;
 class MachineInstr;
 class SCEV;
@@ -90,23 +96,12 @@ namespace AGX {
 /// Whether wide constants go to preloaded uniforms (-agx-uniform-constants):
 /// then they hold no general purpose registers.
 bool uniformConstantsEnabled();
-/// Whether x & (2^k - 1) is an and with the mask in a uniform where the
-/// constants are (-agx-low-mask-and-uniform), not a bfeil.
-bool lowMaskAndInUniforms();
 /// Whether a 16-bit field under the clear bits of a constant is one bfeil
 /// with that base (-agx-field-base-16).
 bool fieldBase16();
-/// Whether x & m under the clear bits of a constant is one bfeil as well.
-bool fieldBaseAnd();
 /// Whether x >> 31 (logical) is a compare-select of x < 0, not a bfeil
 /// (-agx-sign-bit-compares).
 bool signBitCompares();
-/// Whether x << 16 is x's low half under a zero half, not a bfi
-/// (-agx-shl16-halves).
-bool shl16Halves();
-/// Whether x >> 31 (arithmetic) is a compare-select of x < 0 with a uniform
-/// -1, with -agx-uniform-constants (-agx-sign-splat-compares).
-bool signSplatCompares();
 /// Gives the special register reads of F their range return attributes (see
 /// AGXSpecialRegisterRanges.cpp), and lists the calls it gave one in Added.
 /// With ForAnalysis (ranges the caller takes off again), also the kernel's
@@ -131,10 +126,90 @@ std::optional<uint64_t> knownUpperBound(const Function &F, unsigned IntrinsicID)
 /// (L15-E405), which AGXNarrowInductions runs again once the counters are
 /// narrowed (L15-E426).
 bool narrowBoundedI64(Function &F);
-/// nuw / nsw on shifts and multiplies of bounded positions (-agx-bounded-position-flags).
+/// nuw / nsw on shifts and multiplies of bounded positions.
 bool boundedPositionFlags(Function &F);
 std::optional<APInt> scevUpperBound(const SCEV *S, ScalarEvolution &SE,
                                     const Function &F);
+
+/// Whether ID reads another lane's value of its first operand: a SIMD-group
+/// or quad-group shuffle.
+inline bool isLaneShuffle(Intrinsic::ID ID) {
+  switch (ID) {
+  case Intrinsic::agx_simd_shuffle:
+  case Intrinsic::agx_simd_shuffle_xor:
+  case Intrinsic::agx_simd_shuffle_up:
+  case Intrinsic::agx_simd_shuffle_down:
+  case Intrinsic::agx_simd_shuffle_rotate_up:
+  case Intrinsic::agx_quad_shuffle:
+  case Intrinsic::agx_quad_shuffle_xor:
+  case Intrinsic::agx_quad_shuffle_up:
+  case Intrinsic::agx_quad_shuffle_down:
+  case Intrinsic::agx_quad_shuffle_rotate_up:
+    return true;
+  default:
+    return false;
+  }
+}
+/// Whether I is a simple (not volatile, not atomic) load of device memory.
+bool isSimpleDeviceLoad(const Instruction &I);
+/// A float fused or unfused multiply-add.
+inline bool isFMA(Intrinsic::ID ID) {
+  return ID == Intrinsic::fma || ID == Intrinsic::fmuladd;
+}
+/// A float minimum or maximum of any kind.
+inline bool isFloatMinMax(Intrinsic::ID ID) {
+  switch (ID) {
+  case Intrinsic::minnum:
+  case Intrinsic::maxnum:
+  case Intrinsic::minimum:
+  case Intrinsic::maximum:
+  case Intrinsic::minimumnum:
+  case Intrinsic::maximumnum:
+    return true;
+  default:
+    return false;
+  }
+}
+/// A rounding of a float to an integral value.
+inline bool isRoundingIntrinsic(Intrinsic::ID ID) {
+  switch (ID) {
+  case Intrinsic::floor:
+  case Intrinsic::ceil:
+  case Intrinsic::trunc:
+  case Intrinsic::rint:
+  case Intrinsic::nearbyint:
+  case Intrinsic::roundeven:
+  case Intrinsic::round:
+    return true;
+  default:
+    return false;
+  }
+}
+/// Replaces I by R, which takes its name.
+inline void replaceAndErase(Instruction *I, Value *R) {
+  R->takeName(I);
+  I->replaceAllUsesWith(R);
+  I->eraseFromParent();
+}
+inline void replaceAndErase(Instruction &I, Value *R) { replaceAndErase(&I, R); }
+/// Whether P's value is computed (within 12 operands) from a read of the
+/// thread's position (llvm.agx.thread.*).
+bool dependsOnThread(const Value *P);
+/// An integer min or max of A and B: the intrinsic, or a select of the
+/// operands of its compare.
+std::optional<AtomicRMWInst::BinOp> matchIntMinMax(Value *N, Value *&A,
+                                                   Value *&B);
+/// Versions L on Unsafe: a copy of L (its blocks named with Tag) runs where
+/// it is true, L itself where it is false. L is in simplify form, with one
+/// exiting block, in LCSSA form.
+void versionLoopOn(Loop *L, Value *Unsafe, StringRef Tag, LoopInfo &LI,
+                   DominatorTree &DT);
+/// Takes off the range attributes addSpecialRegisterRanges listed in Added.
+inline void removeSpecialRegisterRanges(ArrayRef<WeakVH> Added) {
+  for (const WeakVH &V : Added)
+    if (auto *CI = dyn_cast_or_null<CallBase>(V))
+      CI->removeRetAttr(Attribute::Range);
+}
 } // namespace AGX
 FunctionPass *createAGXVectorAccessesPass(bool BeforeVectorizer);
 FunctionPass *createAGXLowerGenericAddressesPass();
@@ -155,7 +230,6 @@ FunctionPass *createAGXAdvancePointersPass();
 FunctionPass *createAGXHoistReloadsPass();
 FunctionPass *createAGXUniformConstantsPass();
 FunctionPass *createAGXHoistFromElseFlowPass();
-FunctionPass *createAGXSinkRematPass();
 FunctionPass *createAGXLowerControlFlowPass();
 FunctionPass *createAGXInsertWaitsPass();
 FunctionPass *createAGXColdRegionsPass();
@@ -212,7 +286,6 @@ void initializeAGXAdvancePointersPassPass(PassRegistry &);
 void initializeAGXHoistReloadsPassPass(PassRegistry &);
 void initializeAGXUniformConstantsPassPass(PassRegistry &);
 void initializeAGXHoistFromElseFlowPass(PassRegistry &);
-void initializeAGXSinkRematPass(PassRegistry &);
 void initializeAGXLowerControlFlowPass(PassRegistry &);
 void initializeAGXInsertWaitsPass(PassRegistry &);
 void initializeAGXColdRegionsPass(PassRegistry &);
@@ -322,5 +395,13 @@ bool isHostCoherentAccess(const MachineInstr &MI);
 } // namespace AGX
 
 } // namespace llvm
+
+/// The ID, registration and create function of the AGX pass Class, which
+/// needs no analysis registered before it and is made with no arguments.
+/// Arg is its command-line name (usually DEBUG_TYPE).
+#define AGX_DEFINE_PASS(Class, Arg, Description, Base, Create)                \
+  char Class::ID = 0;                                                          \
+  INITIALIZE_PASS(Class, Arg, Description, false, false)                       \
+  llvm::Base *llvm::Create() { return new Class(); }
 
 #endif // LLVM_LIB_TARGET_AGX_AGX_H

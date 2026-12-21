@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-masked-tail-unmasked-body=0 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-masked-tail-unmasked-body=0 -agx-upper-bound-unknown-ranges=0 < %s | FileCheck %s --check-prefix=OFF
 ;
 ; A sliding window's loop after L15-E480 / E481 (its bound lowered, its
 ; start raised past the masked head): the start's and the bound's
@@ -13,10 +12,6 @@
 ; CHECK: Loop Header
 ; CHECK-NOT: iadd {{r[0-9]+}}_{{r[0-9]+}}
 ; CHECK: jmp_exec_any
-; OFF-LABEL: window:
-; OFF: Loop Header
-; OFF: iadd {{r[0-9]+}}_{{r[0-9]+}}
-; OFF: jmp_exec_any
 
 define agx_kernel void @window(ptr addrspace(1) %p, ptr addrspace(1) %o, i32 range(i32 0, 1024) %row32, i32 range(i32 0, 32) %lane32, i32 range(i32 0, 1025) %n32) {
 entry:

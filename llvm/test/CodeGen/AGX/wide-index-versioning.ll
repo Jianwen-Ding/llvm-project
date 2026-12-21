@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -o /dev/null -print-after=agx-wide-index-versioning < %s 2>&1 | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -o /dev/null -print-after=agx-wide-index-versioning -agx-loop-wide-products=0 < %s 2>&1 | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s | FileCheck %s --check-prefix=ASM
 
 ; A loop's 64-bit products of a sign-extended value and a loop-invariant
@@ -26,9 +25,6 @@
 ; CHECK-NEXT: [[S12:%.*]] = sext i32 [[Y12]] to i64
 ; CHECK: mul i64 %sx, [[S4]]
 ; CHECK: mul i64 [[S12]], %sx
-; OFF-LABEL: @k(
-; OFF-NOT: shl nsw i32 %y, 2
-; OFF: ret void
 
 ; The fast copy's products and their sum: two signed 32 x 32 -> 64-bit
 ; multiply-adds, the second with the first as its addend.

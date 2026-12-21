@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-batch-guarded-loads < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-batch-guarded-loads -agx-guarded-loads-ahead=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s | FileCheck %s --check-prefix=ASM
 
 ; A convolution's taps inside the image only: each guarded block loads a
@@ -29,9 +28,6 @@
 ; CHECK-NEXT:    %f1 = call float @llvm.fma.f32(float %a1.g, float %w1.g, float [[S0]])
 ; CHECK-NEXT:    [[S1:%.*]] = select i1 %g1, float %f1, float [[S0]]
 ; CHECK-NEXT:    store float [[S1]]
-; OFF-LABEL: @taps(
-; OFF:       t0:
-; OFF:         %f0 = call float @llvm.fma.f32
 ; ASM-LABEL: taps:
 ; ASM:         device_load
 ; ASM-NOT:     wait

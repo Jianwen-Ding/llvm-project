@@ -54,18 +54,9 @@ using namespace llvm;
 
 #define DEBUG_TYPE "agx-atomic-load-versioning"
 
-static cl::opt<bool> EnableAtomicLoadVersioning(
-    "agx-loads-past-atomics", cl::init(true), cl::Hidden,
-    cl::desc("Issue a loop block's device loads ahead of its relaxed atomics, "
-             "behind a check that no atomic before a load overlaps it"));
-
 static cl::opt<unsigned> AtomicLoadVersioningMaxChecks(
     "agx-atomic-load-versioning-max-checks", cl::init(16), cl::Hidden,
     cl::desc("Most (atomic, load) overlap checks a block gets"));
-
-static cl::opt<bool> AtomicLoadVersioningRanges(
-    "agx-atomic-load-versioning-ranges", cl::init(true), cl::Hidden,
-    cl::desc("Check the loads at constant offsets of one base as one range"));
 
 namespace {
 
@@ -96,21 +87,10 @@ FunctionPass *llvm::createAGXAtomicLoadVersioningPass() {
   return new AGXAtomicLoadVersioning();
 }
 
-static cl::opt<bool> AtomicLoadVersioningChecks32(
-    "agx-atomic-load-versioning-checks-32", cl::Hidden, cl::init(true),
-    cl::desc("Make the overlap checks on the low 32 bits of the addresses "
-             "(an overlap is one there too; a distance of a multiple of 4 GiB "
-             "only takes the original path)"));
 static cl::opt<unsigned> AtomicLoadVersioningSlowWeight(
     "agx-atomic-load-versioning-slow-weight", cl::Hidden, cl::init(1),
     cl::desc("Branch weight of the original path against 1000 for the "
              "checked one (0: no weights)"));
-static bool isDeviceLoad(const Instruction &I) {
-  auto *LI = dyn_cast<LoadInst>(&I);
-  return LI && LI->isSimple() &&
-         LI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS;
-}
-
 /// Arithmetic that may run earlier or twice: no memory, no side effects, no
 /// convergence, no undefined behavior beyond poison.
 static bool isPure(const Instruction &I) {
@@ -171,7 +151,7 @@ static bool planBlock(BasicBlock &BB, Plan &P) {
       Atomics.push_back(RMW);
       continue;
     }
-    if (isDeviceLoad(*I)) {
+    if (AGX::isSimpleDeviceLoad(*I)) {
       auto *LI = cast<LoadInst>(I);
       // (an invariant load, ld.global.nc, needs no check: AGXClusterLoopLoads
       // moves it past the atomics; nothing writes its memory)
@@ -244,16 +224,18 @@ static bool versionBlock(BasicBlock &BB) {
   for (LoadInst *L : P.Loads)
     materialize(L, IP, *Slow, P.First, Memo);
   IRBuilder<> B(IP);
-  Type *I64 = AtomicLoadVersioningChecks32 ? Type::getInt32Ty(Ctx)
-                                           : Type::getInt64Ty(Ctx);
+  // The overlap checks are on the low 32 bits of the addresses (an overlap
+  // is one there too; a distance of a multiple of 4 GiB only takes the
+  // original path).
+  Type *I32 = Type::getInt32Ty(Ctx);
   auto AsInt = [&](Value *Ptr) -> Value * {
     Value *V = B.CreatePtrToInt(Ptr, B.getInt64Ty());
-    return I64->isIntegerTy(64) ? V : B.CreateTrunc(V, I64);
+    return B.CreateTrunc(V, I32);
   };
   Value *Ok = nullptr;
   // Per atomic, the loads after it as ranges: loads at constant offsets from
   // one base (a row's consecutive indices) checked as the one range that
-  // covers them (-agx-atomic-load-versioning-ranges), each other load alone.
+  // covers them, each other load alone.
   SmallVector<AtomicRMWInst *, 8> Atomics;
   for (auto &As : P.Before)
     for (AtomicRMWInst *A : As)
@@ -271,9 +253,7 @@ static bool versionBlock(BasicBlock &BB) {
       int64_t SL = DL.getTypeStoreSize(L->getType());
       Value *Ptr = materialize(L->getPointerOperand(), IP, *Slow, P.First, Memo);
       APInt Off(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
-      Value *Base = Ptr;
-      if (AtomicLoadVersioningRanges)
-        Base = Ptr->stripAndAccumulateConstantOffsets(DL, Off, true);
+      Value *Base = Ptr->stripAndAccumulateConstantOffsets(DL, Off, true);
       int64_t O = Off.getSExtValue();
       auto *It = find_if(Ranges, [&](auto &R) { return R.first == Base; });
       // (a range at most 256 bytes: offsets of one row)
@@ -295,10 +275,10 @@ static bool versionBlock(BasicBlock &BB) {
       // against
       Value *D = B.CreateSub(
           B.CreateAdd(AsInt(Base),
-                      ConstantInt::getSigned(I64, R.first + SL - 1)),
+                      ConstantInt::getSigned(I32, R.first + SL - 1)),
           PA);
-      Value *Disjoint =
-          B.CreateICmpUGE(D, ConstantInt::get(I64, SA + SL - 1), "alv.disjoint");
+      Value *Disjoint = B.CreateICmpUGE(D, ConstantInt::get(I32, SA + SL - 1),
+                                        "alv.disjoint");
       Ok = Ok ? B.CreateAnd(Ok, Disjoint) : Disjoint;
     }
   }
@@ -344,12 +324,11 @@ static bool versionBlock(BasicBlock &BB) {
     for (Use *U : Outside)
       U->set(Phi);
   }
-  (void)Join;
   return true;
 }
 
 bool AGXAtomicLoadVersioning::runOnFunction(Function &F) {
-  if (!EnableAtomicLoadVersioning || skipFunction(F))
+  if (skipFunction(F))
     return false;
   auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
   SmallVector<BasicBlock *, 8> Blocks;

@@ -1,10 +1,9 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-phi-denormal-flags=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
 
 ; A loop's accumulator (an addend only), a phi of 0 and the loop's run's
 ; result, is denormal only where that run's exact path made it so the
-; iteration before (-agx-ieee-phi-denormal-flags): its denormal test in the
+; iteration before: its denormal test in the
 ; run is an i1 phi of false and the run's join's flag, which is false from
 ; the hardware value and the exact value's test at the end of the exact
 ; path. Not the run's condition, which includes the flag: one exact path
@@ -18,10 +17,6 @@
 ; CHECK:         or i1 {{.*}}[[FLAG]]
 ; CHECK:       [[JOIN]]:
 ; CHECK-NEXT:    [[JF]] = phi i1 [ false, %loop ], [ %{{[0-9]+}}, %{{[0-9]+}} ]
-; OFF-LABEL: define agx_kernel void @dot(
-; OFF-NOT:     denflag
-; OFF:         %s = call float @llvm.fma.f32(float %p, float %b, float %acc)
-; OFF:         bitcast float %acc to i32
 
 define agx_kernel void @dot(ptr addrspace(1) %out, ptr addrspace(1) %x, float %y, float %b, i32 %n) #0 {
 entry:

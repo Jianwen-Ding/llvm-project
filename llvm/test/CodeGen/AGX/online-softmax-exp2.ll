@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare -agx-deferred-minmax-reductions=0 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare -agx-deferred-minmax-reductions=0 -agx-other-base-exps=0 -agx-exp2-below-max=0 -agx-exp2-bounds-by-arg=0 < %s | FileCheck %s --check-prefix=OFF
 ;
 ; 2^x and 10^x as exp in the online softmax rewrite (one exponential of the
 ; pair) and below a maximum: x <= 0 (or a NaN), so no clamp at 128 / 38.6,
@@ -22,12 +21,6 @@ declare float @llvm.maximum.f32(float, float)
 ; CHECK:       [[Z:%.*]] = fcmp ole float [[X:%.*]], f0xC2FC0001
 ; CHECK:       %exp.one = select i1 [[Z]], float 0.000000e+00
 ; CHECK:       ret void
-; OFF-LABEL:   @pair_exp2(
-; OFF:         fcmp ogt float {{.*}}, 1.280000e+02
-; OFF:         fadd float {{.*}}, f0x4B400000
-; OFF:         float +inf
-; OFF:         fadd float {{.*}}, f0x4B400000
-; OFF:         ret void
 define agx_kernel void @pair_exp2(ptr addrspace(1) %p, float %a, float %b) {
   %u = call float @llvm.maximum.f32(float %a, float %b)
   %da = fsub float %a, %u
@@ -62,10 +55,6 @@ define agx_kernel void @mixed(ptr addrspace(1) %p, float %a, float %b) {
 ; CHECK-NOT:   +inf
 ; CHECK-NOT:   fcmp uno
 ; CHECK:       ret void
-; OFF-LABEL:   @below_exp10(
-; OFF:         3.860000e+01
-; OFF:         float +inf
-; OFF:         ret void
 define agx_kernel void @below_exp10(ptr addrspace(1) %p, float %a, float %b) {
   %u = call float @llvm.maximum.f32(float %a, float %b)
   %da = fsub float %a, %u

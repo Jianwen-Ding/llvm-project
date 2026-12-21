@@ -1,6 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes=agx-stride-loop-versioning -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes=agx-stride-loop-versioning -agx-stride-loop-vote-unroll=0 -S < %s | FileCheck %s --check-prefix=OFF
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes=agx-stride-loop-versioning -agx-stride-loop-vote-unroll-hoist=0 -S < %s | FileCheck %s --check-prefix=NOHOIST
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s -o /dev/null
 
 ; A block-stride loop with a SIMD-group shuffle (attn_decode's dot product
@@ -48,8 +46,6 @@
 ; CHECK-NEXT:    %i = phi i32 [ %i.next, %loop ], [ [[I]], %loop.vu.exit ]
 ; CHECK-NEXT:    %acc = phi float [ %acc.next, %loop ], [ [[ACC]], %loop.vu.exit ]
 ; CHECK:         br i1 %c, label %loop, label %exit.loopexit, !llvm.loop [[LMD:![0-9]+]]
-; OFF-LABEL: @dotsum(
-; OFF-NOT:     ballot
 define agx_kernel void @dotsum(ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %start, i32 %s, i32 %n) {
 entry:
   %g = icmp slt i32 %start, %n
@@ -87,9 +83,6 @@ exit:
 ; CHECK:         br i1 %neg.vu0, label %flip.vu0, label %latch.vu0
 ; CHECK:       loop.vu1:
 ; CHECK-NEXT:    br i1 %neg.vu1, label %flip.vu1, label %latch.vu1
-; NOHOIST-LABEL: @twoblocks(
-; NOHOIST-NOT:   ballot
-; NOHOIST:       ret void
 define agx_kernel void @twoblocks(ptr addrspace(1) %x, ptr addrspace(1) %out, i32 %start, i32 %s, i32 %n) {
 entry:
   %g = icmp slt i32 %start, %n

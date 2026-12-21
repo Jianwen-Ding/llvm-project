@@ -1,8 +1,7 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-strict-fp < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-strict-fp -agx-ieee-add-scaled-slow=false < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
 
-; A keep-denormals addition's slow path (-agx-ieee-add-scaled-slow): both
+; A keep-denormals addition's slow path: both
 ; operands below 2^-62 are scaled by 2^64 (a denormal from its fraction
 ; converted exactly, times 2^-85), added in hardware (exact where the result
 ; is denormal) and scaled back by 2^-64 (a denormal sum as the integer
@@ -24,8 +23,6 @@
 ; CHECK-NOT: fsub float %x, %y
 ; CHECK: phi float [ %s, {{.*}} ], [ [[R]],
 
-; OFF-LABEL: @k(
-; OFF: ctlz
 define agx_kernel void @k(ptr addrspace(1) %p, float %x, float %y) {
   %s = fsub float %x, %y, !agx.keep-denormals !0
   store float %s, ptr addrspace(1) %p

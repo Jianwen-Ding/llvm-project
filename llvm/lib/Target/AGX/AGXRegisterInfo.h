@@ -27,7 +27,7 @@ public:
                                        CallingConv::ID CC) const override;
   BitVector getReservedRegs(const MachineFunction &MF) const override;
   /// Not a 16-bit destination in the other half of a register one of its
-  /// instruction's sources is read from (-agx-cross-half-hints).
+  /// instruction's sources is read from.
   bool getRegAllocationHints(Register VirtReg, ArrayRef<MCPhysReg> Order,
                              SmallSetVector<MCPhysReg, 16> &Hints,
                              const MachineFunction &MF,

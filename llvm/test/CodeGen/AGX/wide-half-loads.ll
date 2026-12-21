@@ -1,7 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-wide-half-loads=0 -agx-half-index-splits=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-wide-half-loads-divergent=0 < %s | FileCheck %s --check-prefix=ALL
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-wide-byte-vectors=0 < %s | FileCheck %s --check-prefix=NOBYTES
 
 ; A 4-byte aligned <8 x half> of a thread's own row, in a block that stores
 ; nothing to device memory (a row sum), is one 16-byte load (L15-E585), not
@@ -10,19 +7,12 @@
 ; CHECK: device_load 0, i32, xyzw
 ; CHECK-NOT: device_load
 ; CHECK: device_store
-; OFF-LABEL: rowsum:
-; OFF: device_load 0, i16, xyzw
-; OFF: device_load 1, i32, xy,
-; OFF: device_store
 
 ; A vector every lane reads alike (a matrix-vector product's x) in the
-; block: both loads as two 8-byte halves, unless all are asked for.
+; block: both loads as two 8-byte halves.
 ; CHECK-LABEL: rowdot:
 ; CHECK-NOT: i32, xyzw
 ; CHECK: device_store
-; ALL-LABEL: rowdot:
-; ALL: i32, xyzw
-; ALL: i32, xyzw
 
 ; A row of halves stored as halves (L15-E590): one 16-byte load, and one
 ; 16-byte store of words (L15-E591).
@@ -32,8 +22,6 @@
 ; CHECK: device_store 0, i32, xyzw
 ; CHECK-NOT: device_store
 ; CHECK: stop
-; OFF-LABEL: hcopy:
-; OFF: device_store 0, i32, xyzw
 
 ; A thread's row of 16 bytes likewise (L15-E596): one 16-byte access of
 ; words, not four of the byte format.
@@ -41,8 +29,6 @@
 ; CHECK: device_load 0, i32, xyzw
 ; CHECK-NOT: device_load
 ; CHECK: device_store
-; NOBYTES-LABEL: bytesum:
-; NOBYTES: i8, xyzw
 
 ; A block that stores floats: two 8-byte halves.
 ; CHECK-LABEL: widen:

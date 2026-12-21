@@ -192,21 +192,5 @@ static bool normalizeAllocas(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses AIRNormalizeAllocasPass::run(Module &M,
-                                                 ModuleAnalysisManager &AM) {
-  return normalizeAllocas(M) ? PreservedAnalyses::none()
-                             : PreservedAnalyses::all();
-}
-
-bool AIRNormalizeAllocasLegacy::runOnModule(Module &M) {
-  return normalizeAllocas(M);
-}
-
-char AIRNormalizeAllocasLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRNormalizeAllocasLegacy, DEBUG_TYPE,
-                "AIR Normalize Allocas", false, false)
-
-ModulePass *llvm::createAIRNormalizeAllocasLegacyPass() {
-  return new AIRNormalizeAllocasLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRNormalizeAllocas, normalizeAllocas,
+                       "AIR Normalize Allocas")

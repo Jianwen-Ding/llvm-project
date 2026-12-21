@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-signed-wide-muls=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A sign-extended i32 times a zero-extended non-negative one (zext nneg, the
 ; PTX front end's int dimension) is one signed 32 x 32 -> 64 imadd, also when
@@ -8,16 +7,10 @@
 ; CHECK-LABEL: same_block:
 ; CHECK: imadd {{r[0-9]+_r[0-9]+}}, {{r[0-9]+}}.sx, u3.sx, 0
 ; CHECK-NOT: asr
-; OFF-LABEL: same_block:
-; OFF: imadd
-; OFF: asr
-; OFF: imadd
 ; CHECK-LABEL: other_block:
 ; CHECK: imadd {{r[0-9]+_r[0-9]+}}, {{r[0-9]+}}.sx, u3.sx, 0
 ; CHECK-NOT: asr
 ; CHECK: jmp_exec_any
-; OFF-LABEL: other_block:
-; OFF: asr
 
 declare i32 @llvm.agx.thread.position.in.grid.x()
 define agx_kernel void @same_block(ptr addrspace(1) %p, i32 %a, i32 %b) {

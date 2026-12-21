@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs -agx-double-word-counters=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; LSR walks the 64-bit elements with a pointer next to the 32-bit counter;
 ; the access takes the counter as its index register (two words an element,
@@ -11,9 +10,6 @@
 ; CHECK-NEXT: iadd r[[J]], r[[J]], 1
 ; CHECK-NOT: iadd r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}, 8
 ; CHECK: jmp_exec_any .LBB0_1
-; OFF-LABEL: sum_i64:
-; OFF: .LBB0_1:
-; OFF: iadd r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}, 8
 define agx_kernel void @sum_i64(ptr addrspace(1) %x, ptr addrspace(1) %out) {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.grid.x()

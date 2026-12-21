@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-codegenprepare -agx-launch-divisors < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-codegenprepare -agx-launch-divisors -agx-pow2-cheap-divisions=0 < %s | FileCheck %s --check-prefix=CHEAPOFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs -agx-launch-divisors < %s -o /dev/null
 
 ; ZLUDA packs two i32 parameters in one i64 argument: the words of an integer
@@ -21,10 +20,6 @@
 ; CHECK-NOT:     sdiv
 ; CHECK:         %q64.pow2 = ashr i64
 
-; CHEAPOFF-LABEL: define agx_kernel void @packed(
-; CHEAPOFF:       small.pow2:
-; CHEAPOFF:         call i32 @llvm.agx.launch.value(
-; CHEAPOFF:       wide.pow2:
 define agx_kernel void @packed(ptr addrspace(1) %p, i64 %x, i64 %pk) {
 entry:
   %sh = lshr i64 %pk, 32

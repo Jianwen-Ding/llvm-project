@@ -33,7 +33,8 @@
 //
 //   loop:
 //     body(i)
-//     i1 = i + s; v1 = i1 < n; body(v1 ? i1 : i), its phis' values v1 ? new : old
+//     i1 = i + s; v1 = i1 < n; body(v1 ? i1 : i), its phis' values v1 ? new :
+//     old
 //     ...
 //     i += k s; continue while i < n
 //
@@ -44,7 +45,7 @@
 // thread may take either copy).
 //
 // A stride loop with SIMD-group operations (shuffles, ballots: convergent) is
-// instead unrolled by 2 behind a ballot (-agx-stride-loop-vote-unroll):
+// instead unrolled by 2 behind a ballot:
 //
 //   for (i = start; ; i += 2 s) {     // while no active lane's i + 2 s >= n
 //     if (ballot(!(i + 2 s < n && ok)) != 0) break;
@@ -59,8 +60,8 @@
 // In a loop of several blocks (strict mode's exact helpers: branches) that
 // writes no memory, the work of a later copy that its first and last blocks
 // can do from values already computed moves to the end of the first copy's
-// first block (-agx-stride-loop-vote-unroll-hoist): without it the copies
-// ran one after the other and were slower than the loop.
+// first block: without it the copies ran one after the other and were
+// slower than the loop.
 //
 //===----------------------------------------------------------------------===//
 
@@ -100,16 +101,17 @@ static cl::opt<unsigned> StrideLoopMaxSize(
     "agx-stride-loop-max-size", cl::init(32), cl::Hidden,
     cl::desc("Largest loop (instructions) agx-stride-loop-versioning copies"));
 
-/// Versions L on Unsafe: a copy of L runs where it is true, L itself where it
-/// is false. L is in simplify form, with one exiting block, in LCSSA form.
-static void versionOn(Loop *L, Value *Unsafe, LoopInfo &LI,
-                      DominatorTree &DT) {
+/// Versions L on Unsafe: a copy of L (named with Tag) runs where it is true,
+/// L itself where it is false. L is in simplify form, with one exiting block,
+/// in LCSSA form.
+void AGX::versionLoopOn(Loop *L, Value *Unsafe, StringRef Tag, LoopInfo &LI,
+                        DominatorTree &DT) {
   BasicBlock *CheckBB = L->getLoopPreheader();
   BasicBlock *PH = SplitBlock(CheckBB, CheckBB->getTerminator(), &DT, &LI,
-                              nullptr, L->getHeader()->getName() + ".cnt.ph");
+                              nullptr, L->getHeader()->getName() + Tag + ".ph");
   ValueToValueMapTy VMap;
   SmallVector<BasicBlock *, 8> Blocks;
-  Loop *Orig = cloneLoopWithPreheader(PH, CheckBB, L, VMap, ".cnt.orig", &LI,
+  Loop *Orig = cloneLoopWithPreheader(PH, CheckBB, L, VMap, Tag + ".orig", &LI,
                                       &DT, Blocks);
   remapInstructionsInBlocks(Blocks, VMap);
   Instruction *Term = CheckBB->getTerminator();
@@ -131,11 +133,19 @@ static void versionOn(Loop *L, Value *Unsafe, LoopInfo &LI,
 }
 
 namespace {
-/// A loop's latch test of its index: Inc = Phi + S compared with N.
+/// A loop's latch test of its index: Inc = IV + S compared with N.
 struct StrideExit {
   BinaryOperator *Inc;
+  PHINode *IV;
   Value *Start, *S, *N;
   bool Signed;
+
+  ICmpInst::Predicate lessThan() const {
+    return Signed ? ICmpInst::ICMP_SLT : ICmpInst::ICMP_ULT;
+  }
+  Intrinsic::ID maxID() const {
+    return Signed ? Intrinsic::smax : Intrinsic::umax;
+  }
 };
 } // namespace
 
@@ -174,10 +184,58 @@ static std::optional<StrideExit> matchStrideExit(Loop *L) {
         Phi->getIncomingValueForBlock(Latch) != Inc ||
         !L->isLoopInvariant(S) || !L->isLoopInvariant(Bv))
       continue;
-    return StrideExit{Inc, Phi->getIncomingValueForBlock(L->getLoopPreheader()),
-                      S, Bv, Signed};
+    return StrideExit{Inc, Phi,
+                      Phi->getIncomingValueForBlock(L->getLoopPreheader()), S,
+                      Bv, Signed};
   }
   return std::nullopt;
+}
+
+/// Whether the index's start, stride and bound are available in PH.
+static bool availableIn(const StrideExit &E, BasicBlock *PH,
+                        DominatorTree &DT) {
+  return all_of(std::initializer_list<Value *>{E.Start, E.S, E.N},
+                [&](Value *V) {
+                  auto *VI = dyn_cast<Instruction>(V);
+                  return !VI || DT.dominates(VI, PH->getTerminator());
+                });
+}
+
+/// The test that no index of Copies strides past a value below n wraps:
+/// s > 0, Copies s within the type, and max(start, n) at most the type's
+/// maximum less Span, which is Copies s (computed here if not given).
+static Value *noWrapCheck(IRBuilder<> &B, const StrideExit &E, unsigned Copies,
+                          Value *Span = nullptr) {
+  uint32_t Max = E.Signed ? INT32_MAX : UINT32_MAX;
+  ICmpInst::Predicate LE = E.Signed ? ICmpInst::ICMP_SLE : ICmpInst::ICMP_ULE;
+  Value *Pos = B.CreateICmp(E.Signed ? ICmpInst::ICMP_SGT : ICmpInst::ICMP_NE,
+                            E.S, B.getInt32(0));
+  if (Copies > 1)
+    Pos = B.CreateAnd(Pos, B.CreateICmp(LE, E.S, B.getInt32(Max / Copies)));
+  Value *Hi = B.CreateBinaryIntrinsic(E.maxID(), E.Start, E.N);
+  if (!Span)
+    Span = Copies > 1 ? B.CreateMul(E.S, B.getInt32(Copies)) : E.S;
+  // (INT_MAX - s wraps for a negative s, which Pos excludes)
+  Value *Room = B.CreateSub(B.getInt32(Max), Span);
+  return B.CreateAnd(Pos, B.CreateICmp(LE, Hi, Room));
+}
+
+/// Whether I writes memory or orders it (a fence, a volatile or atomic load).
+static bool writesOrOrders(const Instruction &I) {
+  return I.mayWriteToMemory() || isa<FenceInst>(I) ||
+         (isa<LoadInst>(I) && !cast<LoadInst>(I).isSimple());
+}
+
+/// The target's unrolling preferences for L.
+static TargetTransformInfo::UnrollingPreferences
+unrollingPreferences(Loop *L, Function &F, ScalarEvolution &SE,
+                     const TargetTransformInfo &TTI) {
+  TargetTransformInfo::UnrollingPreferences UP;
+  UP.Runtime = UP.Partial = false;
+  UP.DefaultUnrollRuntimeCount = UP.MaxCount = 0;
+  OptimizationRemarkEmitter ORE(&F);
+  TTI.getUnrollingPreferences(L, SE, UP, &ORE);
+  return UP;
 }
 
 static cl::opt<unsigned> StrideLoopMaskedMax(
@@ -200,8 +258,7 @@ static bool maskable(Loop *L, const StrideExit &E) {
   BasicBlock *H = L->getHeader();
   auto *Br = cast<CondBrInst>(H->getTerminator());
   auto *Cmp = cast<Instruction>(Br->getCondition());
-  auto *IV = cast<PHINode>(E.Inc->getOperand(0) == E.S ? E.Inc->getOperand(1)
-                                                         : E.Inc->getOperand(0));
+  PHINode *IV = E.IV;
   if (!Cmp->hasOneUse() || Cmp->getParent() != H)
     return false;
   for (User *U : E.Inc->users())
@@ -256,8 +313,7 @@ static void maskedUnroll(Loop *L, const StrideExit &E, Value *Step,
   BasicBlock *H = L->getHeader();
   auto *Br = cast<CondBrInst>(H->getTerminator());
   auto *Cmp = cast<Instruction>(Br->getCondition());
-  auto *IV = cast<PHINode>(E.Inc->getOperand(0) == Step ? E.Inc->getOperand(1)
-                                                         : E.Inc->getOperand(0));
+  PHINode *IV = E.IV;
   SmallVector<Instruction *, 32> Body;
   for (Instruction &I : *H)
     if (!isa<PHINode>(I) && &I != E.Inc && &I != Cmp && &I != Br)
@@ -277,8 +333,7 @@ static void maskedUnroll(Loop *L, const StrideExit &E, Value *Step,
   Value *Prev = IV;
   for (unsigned K = 1; K < Factor; ++K) {
     Value *IK = E.Signed ? B.CreateNSWAdd(Prev, Step) : B.CreateNUWAdd(Prev, Step);
-    Value *Valid =
-        E.Signed ? B.CreateICmpSLT(IK, E.N) : B.CreateICmpULT(IK, E.N);
+    Value *Valid = B.CreateICmp(E.lessThan(), IK, E.N);
     Value *Idx = B.CreateSelect(Valid, IK, IV);
     ValueToValueMapTy VM;
     VM[IV] = Idx;
@@ -319,30 +374,19 @@ static void maskedUnroll(Loop *L, const StrideExit &E, Value *Step,
   }
 }
 
-static cl::opt<bool> StrideLoopVoteUnrollHoist(
-    "agx-stride-loop-vote-unroll-hoist", cl::init(true), cl::Hidden,
-    cl::desc("In a loop of several blocks that writes no memory, the start "
-             "of each later copy's first block (pure work, loads, SIMD-group "
-             "operations with no memory effects, from values already there) "
-             "moved to the end of the first copy's first block"));
-
-static cl::opt<bool> StrideLoopVoteUnroll(
-    "agx-stride-loop-vote-unroll", cl::init(true), cl::Hidden,
-    cl::desc("Stride loops with SIMD-group operations unrolled by 2 while a "
-             "ballot finds every active lane at least three iterations from "
-             "its end (the copies run with the lanes of the iterations)"));
-
 static cl::opt<unsigned> StrideLoopVoteUnrollCount(
     "agx-stride-loop-vote-unroll-count", cl::init(2), cl::Hidden,
-    cl::desc("Copies of the body agx-stride-loop-vote-unroll runs together"));
+    cl::desc("Copies of the body the ballot-guarded unrolling runs "
+             "together"));
 
 static cl::opt<unsigned> StrideLoopVoteUnrollMaxBlocks(
     "agx-stride-loop-vote-unroll-max-blocks", cl::init(64), cl::Hidden,
-    cl::desc("Most blocks of a loop agx-stride-loop-vote-unroll copies"));
+    cl::desc("Most blocks of a loop the ballot-guarded unrolling copies"));
 
 static cl::opt<unsigned> StrideLoopVoteUnrollMaxSize(
     "agx-stride-loop-vote-unroll-max-size", cl::init(400), cl::Hidden,
-    cl::desc("Largest loop (instructions) agx-stride-loop-vote-unroll copies"));
+    cl::desc("Largest loop (instructions) the ballot-guarded unrolling "
+             "copies"));
 
 /// Whether L is a stride loop the ballot-guarded unrolling takes: innermost,
 /// in simplify form with its latch the only exit, a convergent call in it, a
@@ -358,8 +402,7 @@ static std::optional<StrideExit> voteUnrollable(Loop *L, DominatorTree &DT) {
   for (BasicBlock *BB : L->blocks())
     for (Instruction &I : *BB) {
       ++Size;
-      Writes |= I.mayWriteToMemory() || isa<FenceInst>(I) ||
-                (isa<LoadInst>(I) && !cast<LoadInst>(I).isSimple());
+      Writes |= writesOrOrders(I);
       if (I.getType()->isTokenLikeTy())
         return std::nullopt;
       if (auto *CB = dyn_cast<CallBase>(&I); CB && CB->isConvergent())
@@ -371,16 +414,11 @@ static std::optional<StrideExit> voteUnrollable(Loop *L, DominatorTree &DT) {
   // needs a loop that writes no memory; copies one after the other were
   // slower)
   if (!Convergent || Size > StrideLoopVoteUnrollMaxSize ||
-      (L->getNumBlocks() > 1 && (Writes || !StrideLoopVoteUnrollHoist)))
+      (L->getNumBlocks() > 1 && Writes))
     return std::nullopt;
   std::optional<StrideExit> E = matchStrideExit(L);
-  if (!E || isa<Constant>(E->S))
+  if (!E || isa<Constant>(E->S) || !availableIn(*E, L->getLoopPreheader(), DT))
     return std::nullopt;
-  BasicBlock *PHB = L->getLoopPreheader();
-  for (Value *V : {E->Start, E->S, E->N})
-    if (auto *VI = dyn_cast<Instruction>(V);
-        VI && !DT.dominates(VI, PHB->getTerminator()))
-      return std::nullopt;
   return E;
 }
 
@@ -392,11 +430,6 @@ static void voteUnroll(Loop *L, const StrideExit &E) {
   BasicBlock *Latch = L->getLoopLatch();
   Function &F = *H->getParent();
   LLVMContext &Ctx = F.getContext();
-  auto *IV = cast<PHINode>(isa<PHINode>(E.Inc->getOperand(0)) &&
-                                   cast<Instruction>(E.Inc->getOperand(0))
-                                           ->getParent() == H
-                               ? E.Inc->getOperand(0)
-                               : E.Inc->getOperand(1));
   SmallVector<PHINode *, 8> Phis;
   for (PHINode &P : H->phis())
     Phis.push_back(&P);
@@ -405,18 +438,7 @@ static void voteUnroll(Loop *L, const StrideExit &E) {
   IRBuilder<> B(PH->getTerminator());
   unsigned Count = std::max(2u, std::min(8u, (unsigned)StrideLoopVoteUnrollCount));
   Value *S2 = B.CreateMul(E.S, B.getInt32(Count));
-  Value *Ok;
-  if (E.Signed) {
-    Value *Pos = B.CreateAnd(B.CreateICmpSGT(E.S, B.getInt32(0)),
-                             B.CreateICmpSLE(E.S, B.getInt32(INT32_MAX / Count)));
-    Value *Max = B.CreateBinaryIntrinsic(Intrinsic::smax, E.Start, E.N);
-    Ok = B.CreateAnd(Pos, B.CreateICmpSLE(Max, B.CreateSub(B.getInt32(INT32_MAX), S2)));
-  } else {
-    Value *Pos = B.CreateAnd(B.CreateICmpNE(E.S, B.getInt32(0)),
-                             B.CreateICmpULE(E.S, B.getInt32(UINT32_MAX / Count)));
-    Value *Max = B.CreateBinaryIntrinsic(Intrinsic::umax, E.Start, E.N);
-    Ok = B.CreateAnd(Pos, B.CreateICmpULE(Max, B.CreateSub(B.getInt32(UINT32_MAX), S2)));
-  }
+  Value *Ok = noWrapCheck(B, E, Count, S2);
 
   // the unrolled loop's header and its exit to the loop
   BasicBlock *UH = BasicBlock::Create(Ctx, H->getName() + ".vu", &F, H);
@@ -498,17 +520,13 @@ static void voteUnroll(Loop *L, const StrideExit &E) {
   // moved there. Every lane of the unrolled loop runs both blocks, so a
   // SIMD-group operation meets the same lanes and a load runs as before; no
   // block of the loop writes memory, so no load passes a store.)
-  if (StrideLoopVoteUnrollHoist && Blocks.size() > 1)
+  if (Blocks.size() > 1)
     for (Instruction *CI : CopyIncs)
       // (i + s of the previous copy's index: an add of an index and the
       // invariant stride; in order, each index before the next)
       CI->moveBefore(FirstHeader->getTerminator()->getIterator());
-  if (StrideLoopVoteUnrollHoist && Blocks.size() > 1 &&
-      none_of(Blocks, [](BasicBlock *BB) {
-        return any_of(*BB, [](Instruction &I) {
-          return I.mayWriteToMemory() || isa<FenceInst>(I) ||
-                 (isa<LoadInst>(I) && !cast<LoadInst>(I).isSimple());
-        });
+  if (Blocks.size() > 1 && none_of(Blocks, [](BasicBlock *BB) {
+        return any_of(*BB, writesOrOrders);
       })) {
     Instruction *At = FirstHeader->getTerminator();
     SmallPtrSet<Instruction *, 32> Moved;
@@ -545,9 +563,9 @@ static void voteUnroll(Loop *L, const StrideExit &E) {
 
   // enter the copies while no active lane is within two strides of n
   B.SetInsertPoint(UH);
-  PHINode *I = UPhi[IV];
+  PHINode *I = UPhi[E.IV];
   Value *I2 = B.CreateAdd(I, S2);
-  Value *Room = E.Signed ? B.CreateICmpSLT(I2, E.N) : B.CreateICmpULT(I2, E.N);
+  Value *Room = B.CreateICmp(E.lessThan(), I2, E.N);
   Value *NotAll = B.CreateNot(B.CreateAnd(Room, Ok));
   Value *Ballot = B.CreateIntrinsic(Intrinsic::agx_simd_ballot, {}, {NotAll});
   B.CreateCondBr(B.CreateICmpEQ(Ballot, B.getInt32(0)), FirstHeader, UX);
@@ -566,13 +584,6 @@ static void voteUnroll(Loop *L, const StrideExit &E) {
   PrevLatch->getTerminator()->setMetadata(LLVMContext::MD_loop, Id);
 }
 
-static cl::opt<bool> StrideLoopTripCounter(
-    "agx-stride-loop-trip-counter", cl::init(true), cl::Hidden,
-    cl::desc("Exit the counted copy on a unit-step counter against its trip "
-             "count where scalar evolution cannot count the index (a loop "
-             "with a volatile atomic: no proof that the index's nsw step is "
-             "reached), so that the unroller can unroll it"));
-
 /// The counted copy L (entered where the index cannot wrap: i + s <= MAX for
 /// every index value) exits on c + 1 < T, c counting its iterations from 0
 /// and T = (max(n, start + 1) - start - 1) /u s + 1 its trip count (one
@@ -587,8 +598,7 @@ static void addTripCounter(Loop *L, const StrideExit &E, Value *Step) {
   bool Continue = Br->getSuccessor(0) == H;
   IRBuilder<> B(PH->getTerminator());
   Value *Next = B.CreateAdd(E.Start, B.getInt32(1));
-  Value *Hi = E.Signed ? B.CreateBinaryIntrinsic(Intrinsic::smax, E.N, Next)
-                       : B.CreateBinaryIntrinsic(Intrinsic::umax, E.N, Next);
+  Value *Hi = B.CreateBinaryIntrinsic(E.maxID(), E.N, Next);
   Value *Span = B.CreateSub(B.CreateSub(Hi, E.Start), B.getInt32(1));
   Value *T = B.CreateAdd(B.CreateUDiv(Span, Step), B.getInt32(1), "trips");
   PHINode *C = PHINode::Create(B.getInt32Ty(), 2, "trip");
@@ -642,19 +652,12 @@ static bool versionStrideLoops(Function &F, LoopInfo &LI, DominatorTree &DT,
       continue;
     // (only a loop the unroller would unroll with a remainder: copies of
     // others only cost their checks and code)
-    unsigned Factor = 0;
-    {
-      TargetTransformInfo::UnrollingPreferences UP;
-      UP.Runtime = UP.Partial = false;
-      UP.DefaultUnrollRuntimeCount = UP.MaxCount = 0;
-      OptimizationRemarkEmitter ORE(&F);
-      TTI.getUnrollingPreferences(L, SE, UP, &ORE);
-      if (!UP.Runtime)
-        continue;
-      Factor = std::min<unsigned>(
-          16, UP.DefaultUnrollRuntimeCount ? UP.DefaultUnrollRuntimeCount
-                                           : UP.MaxCount);
-    }
+    auto UP = unrollingPreferences(L, F, SE, TTI);
+    if (!UP.Runtime)
+      continue;
+    unsigned Factor = std::min<unsigned>(
+        16, UP.DefaultUnrollRuntimeCount ? UP.DefaultUnrollRuntimeCount
+                                         : UP.MaxCount);
     if (!isa<SCEVCouldNotCompute>(SE.getBackedgeTakenCount(L)))
       continue;
     if (!L->isLoopSimplifyForm()) {
@@ -669,14 +672,10 @@ static bool versionStrideLoops(Function &F, LoopInfo &LI, DominatorTree &DT,
     if (!E || isa<Constant>(E->S))
       continue;
     // (the start and n available in the preheader)
-    BasicBlock *PHB = L->getLoopPreheader();
-    for (Value *V : {E->Start, E->S, E->N})
-      if (auto *VI = dyn_cast<Instruction>(V);
-          VI && !DT.dominates(VI, PHB->getTerminator()))
-        Unfit = true;
-    if (Unfit)
+    if (!availableIn(*E, L->getLoopPreheader(), DT))
       continue;
-    if (!L->getUniqueExitBlock() || !L->getExitingBlock() || !L->getExitBlock())
+    // (one exit edge: getExitBlock, so one exit block too)
+    if (!L->getExitingBlock() || !L->getExitBlock())
       continue;
     Changed |= formLCSSARecursively(*L, DT, &LI, &SE);
     // (the factor is the preferences' for the counted copy, asked once it
@@ -688,32 +687,11 @@ static bool versionStrideLoops(Function &F, LoopInfo &LI, DominatorTree &DT,
     // copies' indices) does not wrap where that is at most the type's
     // maximum minus s (Copies s; s > 0 and small enough for the product)
     IRBuilder<> B(L->getLoopPreheader()->getTerminator());
-    Value *Ok;
-    if (E->Signed) {
-      Value *Pos = B.CreateICmpSGT(E->S, B.getInt32(0));
-      if (Copies > 1)
-        Pos = B.CreateAnd(Pos, B.CreateICmpSLE(E->S, B.getInt32(INT32_MAX / Copies)));
-      Value *Max = B.CreateBinaryIntrinsic(Intrinsic::smax, E->Start, E->N);
-      Value *Span = Copies > 1 ? B.CreateMul(E->S, B.getInt32(Copies)) : E->S;
-      Value *Room = B.CreateSub(B.getInt32(INT32_MAX), Span);
-      // (INT_MAX - s wraps for a negative s, which Pos excludes)
-      Ok = B.CreateAnd(Pos, B.CreateICmpSLE(Max, Room));
-    } else {
-      Value *Pos = B.CreateICmpNE(E->S, B.getInt32(0));
-      if (Copies > 1)
-        Pos = B.CreateAnd(Pos, B.CreateICmpULE(E->S, B.getInt32(UINT32_MAX / Copies)));
-      Value *Max = B.CreateBinaryIntrinsic(Intrinsic::umax, E->Start, E->N);
-      Value *Span = Copies > 1 ? B.CreateMul(E->S, B.getInt32(Copies)) : E->S;
-      Value *Room = B.CreateSub(B.getInt32(UINT32_MAX), Span);
-      Ok = B.CreateAnd(Pos, B.CreateICmpULE(Max, Room));
-    }
-    Value *Unsafe = B.CreateNot(Ok);
+    Value *Unsafe = B.CreateNot(noWrapCheck(B, *E, Copies));
     // (the stride as one scalar evolution knows positive, which it is in
     // the counted copy: the trip count divides by it)
-    Value *Step = E->Signed
-                      ? B.CreateBinaryIntrinsic(Intrinsic::smax, E->S, B.getInt32(1))
-                      : B.CreateBinaryIntrinsic(Intrinsic::umax, E->S, B.getInt32(1));
-    versionOn(L, Unsafe, LI, DT);
+    Value *Step = B.CreateBinaryIntrinsic(E->maxID(), E->S, B.getInt32(1));
+    AGX::versionLoopOn(L, Unsafe, ".cnt", LI, DT);
     E->Inc->replaceUsesOfWith(E->S, Step);
     if (E->Signed)
       E->Inc->setHasNoSignedWrap(true);
@@ -722,11 +700,7 @@ static bool versionStrideLoops(Function &F, LoopInfo &LI, DominatorTree &DT,
     addStringMetadataToLoop(L, "llvm.loop.agx.stride.counted");
     if (Masked) {
       SE.forgetLoop(L);
-      TargetTransformInfo::UnrollingPreferences UP;
-      UP.Runtime = UP.Partial = false;
-      UP.DefaultUnrollRuntimeCount = UP.MaxCount = 0;
-      OptimizationRemarkEmitter ORE(&F);
-      TTI.getUnrollingPreferences(L, SE, UP, &ORE);
+      UP = unrollingPreferences(L, F, SE, TTI);
       unsigned Counted = std::min<unsigned>(
           std::min<unsigned>(16, StrideLoopMaskedMax),
           UP.DefaultUnrollRuntimeCount ? UP.DefaultUnrollRuntimeCount
@@ -738,7 +712,7 @@ static bool versionStrideLoops(Function &F, LoopInfo &LI, DominatorTree &DT,
         addStringMetadataToLoop(L, "llvm.loop.unroll.disable");
       }
     }
-    if (!Masked && StrideLoopTripCounter) {
+    if (!Masked) {
       SE.forgetLoop(L);
       if (isa<SCEVCouldNotCompute>(SE.getBackedgeTakenCount(L)))
         addTripCounter(L, *E, Step);
@@ -749,28 +723,26 @@ static bool versionStrideLoops(Function &F, LoopInfo &LI, DominatorTree &DT,
   }
   // the stride loops with SIMD-group operations (each changes the CFG: the
   // dominator tree and loops computed again after it)
-  if (StrideLoopVoteUnroll) {
-    SmallVector<BasicBlock *, 4> Headers;
-    for (Loop *L : LI.getLoopsInPreorder())
-      if (L->isInnermost())
-        Headers.push_back(L->getHeader());
-    for (BasicBlock *HB : Headers) {
-      Loop *L = LI.getLoopFor(HB);
-      if (!L || L->getHeader() != HB)
-        continue;
-      if (!L->isLoopSimplifyForm())
-        Changed |= simplifyLoop(L, &DT, &LI, &SE, &AC, nullptr, false);
-      std::optional<StrideExit> E = voteUnrollable(L, DT);
-      if (!E)
-        continue;
-      voteUnroll(L, *E);
-      LLVM_DEBUG(dbgs() << "agx-stride-loop-versioning: " << F.getName() << " "
-                        << HB->getName() << " unrolled behind a ballot\n");
-      Changed = Restructured = true;
-      DT.recalculate(F);
-      LI.releaseMemory();
-      LI.analyze(DT);
-    }
+  SmallVector<BasicBlock *, 4> Headers;
+  for (Loop *L : LI.getLoopsInPreorder())
+    if (L->isInnermost())
+      Headers.push_back(L->getHeader());
+  for (BasicBlock *HB : Headers) {
+    Loop *L = LI.getLoopFor(HB);
+    if (!L || L->getHeader() != HB)
+      continue;
+    if (!L->isLoopSimplifyForm())
+      Changed |= simplifyLoop(L, &DT, &LI, &SE, &AC, nullptr, false);
+    std::optional<StrideExit> E = voteUnrollable(L, DT);
+    if (!E)
+      continue;
+    voteUnroll(L, *E);
+    LLVM_DEBUG(dbgs() << "agx-stride-loop-versioning: " << F.getName() << " "
+                      << HB->getName() << " unrolled behind a ballot\n");
+    Changed = Restructured = true;
+    DT.recalculate(F);
+    LI.releaseMemory();
+    LI.analyze(DT);
   }
   if (Changed)
     SE.forgetAllLoops();

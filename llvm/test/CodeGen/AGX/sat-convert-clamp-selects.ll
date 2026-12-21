@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14g < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14g -agx-sat-convert-clamp-selects=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A float clamped to i16's range by compare-selects (ZLUDA's cvt.rni.s16.f32
 ; helper), its zero / subnormal and NaN results selected, converted to i32
@@ -9,8 +8,6 @@
 ; CHECK: convert f_to_s16
 ; CHECK-NOT: fcmpsel
 ; CHECK: stop
-; OFF-LABEL: clamp_s16:
-; OFF: fcmpsel
 define agx_kernel void @clamp_s16(ptr addrspace(1) %p, float %v) {
   %z = call i1 @llvm.is.fpclass.f32(float %v, i32 208)
   %x = select i1 %z, float 0.0, float %v

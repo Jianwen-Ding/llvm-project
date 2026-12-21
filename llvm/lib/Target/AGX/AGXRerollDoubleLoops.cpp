@@ -55,11 +55,6 @@ using namespace llvm;
 
 #define DEBUG_TYPE "agx-reroll-double-loops"
 
-static cl::opt<bool> RerollDoubleLoops(
-    "agx-reroll-copies", cl::init(true), cl::Hidden,
-    cl::desc("Turn the unrolled copies of a one-block loop of double "
-             "reductions back into an inner loop"));
-
 static cl::opt<unsigned> RerollMaxCopies(
     "agx-reroll-max-copies", cl::init(64), cl::Hidden,
     cl::desc("Most copies of a reduction rerolled"));
@@ -128,6 +123,10 @@ private:
   /// copy: computed once before the inner loop.
   bool markShared(Value *V);
   bool leafMatch(Leaf &L, int64_t OffB, unsigned K);
+  /// Notes I as an instruction of copy K; false if it is another copy's.
+  bool noteCopy(Instruction *I, unsigned K) {
+    return CopyOf.try_emplace(I, K).first->second == K;
+  }
 };
 
 } // namespace
@@ -218,23 +217,21 @@ bool CopyMatcher::match(Value *A, Value *B, unsigned K, Instruction *UserA,
   if (BaseA == BaseB && A->getType() == B->getType()) {
     if (!markShared(BaseA))
       return false;
-    if (auto *IB = dyn_cast<Instruction>(B); IB && B != BaseB) {
-      auto [CIt, New] = CopyOf.try_emplace(IB, K);
-      if (!New && CIt->second != K)
-        return false;
-    }
+    if (auto *IB = dyn_cast<Instruction>(B);
+        IB && B != BaseB && !noteCopy(IB, K))
+      return false;
+    Leaf *Lf;
     if (auto *IA = dyn_cast<Instruction>(A); IA && A != BaseA) {
       if (Shared.count(IA) || Copy0.count(IA))
         return false;
-      auto [LIt, New] = InstLeaves.try_emplace(IA, Leaf{BaseA, OffA, 0, false});
-      if (!leafMatch(LIt->second, OffB, K))
-        return false;
+      Lf = &InstLeaves.try_emplace(IA, Leaf{BaseA, OffA, 0, false})
+                .first->second;
     } else {
-      auto Key = std::make_pair(UserA, Idx);
-      auto [LIt, New] = UseLeaves.try_emplace(Key, Leaf{BaseA, 0, 0, false});
-      if (!leafMatch(LIt->second, OffB, K))
-        return false;
+      Lf = &UseLeaves.try_emplace({UserA, Idx}, Leaf{BaseA, 0, 0, false})
+                .first->second;
     }
+    if (!leafMatch(*Lf, OffB, K))
+      return false;
     if (A != BaseA)
       M[A] = B;
     return true;
@@ -256,10 +253,7 @@ bool CopyMatcher::match(Value *A, Value *B, unsigned K, Instruction *UserA,
   } else if (IA->mayWriteToMemory() || IA->mayHaveSideEffects()) {
     return false;
   }
-  if (Shared.count(IA) || InstLeaves.count(IA))
-    return false;
-  auto [CIt, New] = CopyOf.try_emplace(IB, K);
-  if (!New && CIt->second != K)
+  if (Shared.count(IA) || InstLeaves.count(IA) || !noteCopy(IB, K))
     return false;
   Copy0.insert(IA);
   M[A] = B;
@@ -313,9 +307,8 @@ static bool isDoubleArith(const Instruction &I) {
 static bool rerollLoop(Loop *L) {
   BasicBlock *BB = L->getHeader();
   // (no preheader needed: the inner loop starts from the block itself)
-  if (L->getLoopLatch() != BB || L->getNumBlocks() != 1)
-    return false;
-  if (!isa<CondBrInst>(BB->getTerminator()))
+  if (L->getLoopLatch() != BB || L->getNumBlocks() != 1 ||
+      !isa<CondBrInst>(BB->getTerminator()))
     return false;
   for (Instruction &I : *BB) {
     if (auto *CI = dyn_cast<CallInst>(&I)) {
@@ -392,11 +385,7 @@ static bool rerollLoop(Loop *L) {
       if (UI->getParent() != BB)
         return false;
       if (ChainOps.count(UI)) {
-        bool Ok = false;
-        for (Chain &C : Chains)
-          if (C.Ops[K] == UI)
-            Ok = true;
-        if (!Ok)
+        if (none_of(Chains, [&](Chain &C) { return C.Ops[K] == UI; }))
           return false;
         continue;
       }
@@ -417,14 +406,11 @@ static bool rerollLoop(Loop *L) {
         continue;
       if (CopyIndex(OI) >= 0)
         return false;
-      if (ChainOps.count(OI)) {
-        // only a phi's latch value: the chain's last op
-        bool Last = false;
-        for (Chain &C : Chains)
-          Last |= (&I == C.Phi && OI == C.Ops.back());
-        if (!Last)
-          return false;
-      }
+      // only a phi's latch value: the chain's last op
+      if (ChainOps.count(OI) && none_of(Chains, [&](Chain &C) {
+            return &I == C.Phi && OI == C.Ops.back();
+          }))
+        return false;
     }
   }
   // (an instruction of the block that no copy reaches reads no copy, so it
@@ -519,15 +505,12 @@ static bool rerollLoop(Loop *L) {
 }
 
 bool AGXRerollDoubleLoops::runOnFunction(Function &F) {
-  if (!RerollDoubleLoops || skipFunction(F))
+  if (skipFunction(F))
     return false;
   LoopInfo &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
-  SmallVector<Loop *, 8> Loops;
+  bool Changed = false;
   for (Loop *L : LI.getLoopsInPreorder())
     if (L->isInnermost())
-      Loops.push_back(L);
-  bool Changed = false;
-  for (Loop *L : Loops)
-    Changed |= rerollLoop(L);
+      Changed |= rerollLoop(L);
   return Changed;
 }

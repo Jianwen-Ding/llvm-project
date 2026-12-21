@@ -1,6 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-alias-version < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-alias-version -agx-alias-versioning-loop-ranges=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-alias-version -agx-alias-versioning-loop-ranges-runtime=0 < %s | FileCheck %s --check-prefix=NORT
 
 ; A stencil over a thread's row (L15-E553): its loads' i32 indices,
 ; zext(258 * r + j + k), are no add recurrences LAA can bound without the
@@ -14,18 +12,12 @@
 ; CHECK: call i32 @llvm.agx.thread.position.in.grid.x(){{$}}
 ; CHECK: load float, {{.*}} !alias.scope
 ; CHECK: store float {{.*}} !alias.scope
-; OFF-LABEL: define agx_kernel void @stencil(
-; OFF-NOT: lver
-; OFF: ret void
 
 ; A row of a runtime length, unrolled with a remainder (L15-E565): its
 ; accesses step 16 bytes a step; analyzed again with the bounds too.
 ; CHECK-LABEL: define agx_kernel void @rowdyn(
 ; CHECK: .lver.check:
 ; CHECK: store float {{.*}} !alias.scope
-; NORT-LABEL: define agx_kernel void @rowdyn(
-; NORT-NOT: lver
-; NORT: ret void
 
 declare i32 @llvm.agx.thread.position.in.grid.x()
 declare float @llvm.fma.f32(float, float, float)

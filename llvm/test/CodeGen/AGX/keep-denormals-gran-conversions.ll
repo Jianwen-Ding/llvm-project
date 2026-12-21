@@ -1,14 +1,12 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-gran-conversions=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -stop-after=agx-strict-fp -agx-ieee-gran-shuffles=0 < %s | FileCheck %s --check-prefix=NOSHUF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
 
 ; Dequantized dot products: loaded floats (a load group, its values tested
 ; for tiny ones into the thread's taint) times halves extended to float
-; (multiples of 2^-24, -agx-ieee-gran-conversions) and integers converted to
+; (multiples of 2^-24) and integers converted to
 ; float (multiples of 1). Products and sums are multiples of 2^-87 while the
-; taint is clear, so the fmul, the fma and the fadd test the taint
-; (-agx-ieee-gran-safe-mul), not their results or operands.
+; taint is clear, so the fmul, the fma and the fadd test the taint, not their
+; results or operands.
 
 ; CHECK-LABEL: define agx_kernel void @dequant(
 ; CHECK:         call i32 @llvm.umax.i32
@@ -16,8 +14,6 @@
 ; CHECK-NOT:     f0x0D000000
 ; CHECK-NOT:     -536870911
 ; CHECK:         br i1 {{.*}}, !prof
-; OFF-LABEL: define agx_kernel void @dequant(
-; OFF:         f0x01000000
 
 define agx_kernel void @dequant(ptr addrspace(1) %px, ptr addrspace(1) %out, half %h, i32 %k) #0 {
   %x = load <4 x float>, ptr addrspace(1) %px, align 16
@@ -36,19 +32,15 @@ define agx_kernel void @dequant(ptr addrspace(1) %px, ptr addrspace(1) %out, hal
   ret void
 }
 
-; A sum of halves extended to float (multiples of 2^-24 whatever the inputs,
-; -agx-ieee-gran-unconditional) reduced across the SIMD-group: the shuffled
+; A sum of halves extended to float (multiples of 2^-24 whatever the inputs)
+; reduced across the SIMD-group: the shuffled
 ; value is another lane's of the same float, so the additions need no test
-; (-agx-ieee-gran-shuffles, L16-E245, E246).
+; (L16-E245, E246).
 ; CHECK-LABEL: define agx_kernel void @reduce_halves(
 ; CHECK-NOT:     f0x0D000000
 ; CHECK-NOT:     -536870911
 ; CHECK-NOT:     br i1
 ; CHECK:         ret void
-; NOSHUF-LABEL: define agx_kernel void @reduce_halves(
-; NOSHUF:         %r = fadd float %s, %t, !agx.keep-denormals
-; OFF-LABEL: define agx_kernel void @reduce_halves(
-; OFF:         -536870911
 
 define agx_kernel void @reduce_halves(ptr addrspace(1) %out, half %a, half %b) #0 {
   %x = fpext half %a to float

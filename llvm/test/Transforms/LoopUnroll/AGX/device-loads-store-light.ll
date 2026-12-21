@@ -1,6 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-store-light=0 -agx-device-unroll-store-light-one-block=0 -S < %s | FileCheck %s --check-prefix=SIXTEEN
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-store-light-one-block=0 -S < %s | FileCheck %s --check-prefix=EIGHT
 
 ; A row loop of at most two word loads, word stores and light arithmetic
 ; (L15-E564): 8 iterations, not the store factor's 16, whose loads held 32
@@ -11,12 +9,6 @@
 ; CHECK-COUNT-16: store float
 ; CHECK-NOT: store float
 ; CHECK: br i1
-; EIGHT-LABEL: @scale(
-; EIGHT-COUNT-8: store float
-; EIGHT-NOT: store float
-; EIGHT: br i1
-; SIXTEEN-LABEL: @scale(
-; SIXTEEN-COUNT-16: store float
 ; CHECK-LABEL: @expo(
 ; CHECK-COUNT-16: store float
 ; CHECK-LABEL: @condstore(

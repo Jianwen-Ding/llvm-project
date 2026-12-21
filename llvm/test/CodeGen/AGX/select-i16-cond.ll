@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs -agx-select-bool16=0 -agx-narrow-truth-selects=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; Lane conditions shared by several comparisons of i1 values (a bitonic
 ; network's direction bits): type legalization keeps them as i16, and each
@@ -47,9 +46,6 @@ define agx_kernel void @shared_lane_bits(ptr addrspace(1) %p, ptr addrspace(1) %
 ; CHECK-NEXT: fcmpsel lt, [[F]]l, {{r[0-9]+}}, {{r[0-9]+}}, 1, [[F]]l
 ; CHECK: icmpsel ueq, {{r[0-9]+}}, [[F]]l, 0, {{r[0-9]+}}, {{r[0-9]+}}
 ; CHECK: icmpsel ueq, {{r[0-9]+}}, [[F]]l, 0, {{r[0-9]+}}, {{r[0-9]+}}
-; OFF-LABEL: and_or_flag:
-; OFF: icmpsel ueq, {{r[0-9]+}}, [[F:r[0-9]+]], 0, {{r[0-9]+}}, {{r[0-9]+}}
-; OFF: icmpsel ueq, {{r[0-9]+}}, [[F]], 0, {{r[0-9]+}}, {{r[0-9]+}}
 define agx_kernel void @and_or_flag(ptr addrspace(1) %p, ptr addrspace(1) %q) {
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
   %pa = getelementptr i32, ptr addrspace(1) %p, i32 %t

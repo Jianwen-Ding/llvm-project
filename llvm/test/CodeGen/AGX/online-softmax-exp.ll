@@ -1,7 +1,4 @@
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare -agx-deferred-minmax-reductions=0 -agx-online-softmax-abs-arg=0 < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare -agx-deferred-minmax-reductions=0 < %s | FileCheck %s --check-prefix=ABS
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare -agx-deferred-minmax-reductions=0 -agx-online-softmax-shared-one=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare -agx-deferred-minmax-reductions=0 -agx-online-softmax-diff-compare=0 < %s | FileCheck %s --check-prefix=VAL
 ;
 ; e^(a - u) and e^(b - u), u = maximum(a, b): one of the two arguments is
 ; x - x (+0, or a NaN for an infinite x), whose exponential is 1 + (x - x);
@@ -26,36 +23,7 @@ declare float @llvm.maximum.f32(float, float)
 ; ABS:       [[C:%.*]] = fcmp ogt float [[D]], 0.000000e+00
 ; ABS:       select i1 [[C]]
 ; ABS:       ret void
-; VAL-LABEL: @pair(
-; VAL:       [[C:%.*]] = fcmp ogt float %b, %a
-; VAL:       [[D:%.*]] = fsub float %b, %a
-; VAL:       call float @llvm.fma.f32(float %u, float 0.000000e+00, float 1.000000e+00)
-; VAL:       select i1 [[C]]
-; VAL:       ret void
 
-; CHECK-LABEL: @pair(
-; CHECK:       [[DA:%.*]] = fsub float %a, %u
-; CHECK:       [[DB:%.*]] = fsub float %b, %u
-; CHECK:       [[C:%.*]] = fcmp ogt float %b, %a
-; CHECK:       select i1 [[C]], float [[DA]], float [[DB]]
-; CHECK:       fadd float {{.*}}, f0x4B400000
-; CHECK-NOT:   fadd float {{.*}}, f0x4B400000
-; CHECK:       %exp.one = {{select|bitcast}}
-; CHECK:       [[ONE:%.*]] = call float @llvm.fma.f32(float %u, float 0.000000e+00, float 1.000000e+00)
-; CHECK:       select i1 [[C]], float %exp.one, float [[ONE]]
-; CHECK:       select i1 [[C]], float [[ONE]], float %exp.one
-; CHECK-NOT:   fadd float 1.000000e+00
-; CHECK:       ret void
-; OFF-LABEL: @pair(
-; OFF:       [[DA:%.*]] = fsub float %a, %u
-; OFF:       [[DB:%.*]] = fsub float %b, %u
-; OFF:       [[C:%.*]] = fcmp ogt float %b, %a
-; OFF:       %exp.one = {{select|bitcast}}
-; OFF:       [[OA:%.*]] = fadd float 1.000000e+00, [[DA]]
-; OFF:       select i1 [[C]], float %exp.one, float [[OA]]
-; OFF:       [[OB:%.*]] = fadd float 1.000000e+00, [[DB]]
-; OFF:       select i1 [[C]], float [[OB]], float %exp.one
-; OFF:       ret void
 define agx_kernel void @pair(ptr addrspace(1) %p, float %a, float %b) {
   %u = call float @llvm.maximum.f32(float %a, float %b)
   %da = fsub float %a, %u
@@ -70,14 +38,14 @@ define agx_kernel void @pair(ptr addrspace(1) %p, float %a, float %b) {
 ; maxnum (C's fmaxf) likewise: it returns an operand and drops one NaN
 ; (L15-E466). Its trivial sides stay 1 + (x - u): a NaN a gives u = b, and
 ; u 0 + 1 would be 1.
+; ABS-LABEL: @pair_maxnum(
+; ABS:       fcmp ogt float %b, %a
+; ABS:       fadd float {{.*}}, f0x4B400000
+; ABS-NOT:   fadd float {{.*}}, f0x4B400000
+; ABS-NOT:   @llvm.fma.f32(float %u, float 0.000000e+00
+; ABS:       fadd float 1.000000e+00
+; ABS:       ret void
 declare float @llvm.maxnum.f32(float, float)
-; CHECK-LABEL: @pair_maxnum(
-; CHECK:       fcmp ogt float %b, %a
-; CHECK:       fadd float {{.*}}, f0x4B400000
-; CHECK-NOT:   fadd float {{.*}}, f0x4B400000
-; CHECK-NOT:   @llvm.fma.f32(float %u, float 0.000000e+00
-; CHECK:       fadd float 1.000000e+00
-; CHECK:       ret void
 define agx_kernel void @pair_maxnum(ptr addrspace(1) %p, float %a, float %b) {
   %u = call float @llvm.maxnum.f32(float %a, float %b)
   %da = fsub float %a, %u
@@ -92,10 +60,10 @@ define agx_kernel void @pair_maxnum(ptr addrspace(1) %p, float %a, float %b) {
 ; maxnum of a running value from a number (-inf): never a NaN, so u is b
 ; where b > a and a otherwise, and the trivial sides are u 0 + 1 again
 ; (L15-E514).
-; CHECK-LABEL: @running_maxnum(
-; CHECK:       call float @llvm.fma.f32(float %u, float 0.000000e+00, float 1.000000e+00)
-; CHECK-NOT:   fadd float 1.000000e+00
-; CHECK:       ret void
+; ABS-LABEL: @running_maxnum(
+; ABS:       call float @llvm.fma.f32(float %u, float 0.000000e+00, float 1.000000e+00)
+; ABS-NOT:   fadd float 1.000000e+00
+; ABS:       ret void
 define agx_kernel void @running_maxnum(ptr addrspace(1) %p, ptr addrspace(1) %o) {
 entry:
   br label %loop

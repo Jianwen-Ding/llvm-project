@@ -1,6 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-narrow-ivs=0 -verify-machineinstrs < %s \
-; RUN:   | FileCheck %s --check-prefix=WIDE
 
 ; PTX's 64-bit byte offset over a 256-element threadgroup tile (0 to 4096)
 ; counts in one 32-bit register: one add and the loop test, no 64-bit add
@@ -15,8 +13,6 @@
 ; CHECK-NOT:   icmpsel
 ; CHECK:       while_icmp r0l, nueq, [[OFF]],
 ; CHECK-NEXT:  jmp_exec_any [[LOOP]]
-; WIDE-LABEL:  tile_sum:
-; WIDE:        iadd r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}, 16
 define agx_kernel void @tile_sum(ptr addrspace(1) %out) {
 entry:
   %base = ptrtoint ptr addrspace(3) @tile to i64

@@ -65,19 +65,28 @@ public:
 
 } // namespace
 
-char AGXSinkAddresses::ID = 0;
-
-INITIALIZE_PASS(AGXSinkAddresses, DEBUG_TYPE, "AGX Sink Addresses", false,
-                false)
-
-FunctionPass *llvm::createAGXSinkAddressesPass() {
-  return new AGXSinkAddresses();
-}
+AGX_DEFINE_PASS(AGXSinkAddresses, DEBUG_TYPE, "AGX Sink Addresses",
+                FunctionPass, createAGXSinkAddressesPass)
 
 static bool isIndexExtension(Value *V) {
   return (isa<SExtInst>(V) || isa<ZExtInst>(V)) &&
          cast<CastInst>(V)->getSrcTy()->isIntegerTy(32) &&
          V->getType()->isIntegerTy(64);
+}
+
+/// V = X << Shift, written as a shift by less than 8 or as a multiply by a
+/// power of two.
+static bool matchScaled(Value *V, Value *&X, unsigned &Shift) {
+  const APInt *C;
+  if (match(V, m_Shl(m_Value(X), m_APInt(C))) && C->ult(8)) {
+    Shift = C->getZExtValue();
+    return true;
+  }
+  if (match(V, m_Mul(m_Value(X), m_APInt(C))) && C->isPowerOf2()) {
+    Shift = C->logBase2();
+    return true;
+  }
+  return false;
 }
 
 /// Whether Off, scaled by 2^Extra bytes, is an offset a device access of
@@ -90,20 +99,16 @@ static bool foldableOffset(Value *Off, unsigned ElemLog2, unsigned Extra,
     return Bytes % (int64_t(1) << ElemLog2) == 0 &&
            isInt<16>(Bytes >> ElemLog2);
   }
-  Value *X;
-  const APInt *C;
-  unsigned Scale = Extra;
   auto *I = dyn_cast<Instruction>(Off);
   if (!I)
     return false;
-  if (match(I, m_Shl(m_Value(X), m_APInt(C))) && C->ult(8)) {
-    Scale += C->getZExtValue();
-  } else if (match(I, m_Mul(m_Value(X), m_APInt(C))) && C->isPowerOf2()) {
-    Scale += C->logBase2();
-  } else {
+  Value *X;
+  unsigned Shift = 0;
+  if (!matchScaled(I, X, Shift)) {
     X = I;
     I = nullptr;
   }
+  unsigned Scale = Extra + Shift;
   if (!isIndexExtension(X) || Scale < ElemLog2 || Scale > ElemLog2 + 2)
     return false;
   Chain.push_back(cast<Instruction>(X));
@@ -111,11 +116,6 @@ static bool foldableOffset(Value *Off, unsigned ElemLog2, unsigned Extra,
     Chain.push_back(I);
   return true;
 }
-
-static cl::opt<bool> SplitRowIndex(
-    "agx-split-row-index", cl::init(true), cl::Hidden,
-    cl::desc("Address base + ((X + ext(i32 y)) << s) as the base "
-             "base + (X << s) and the 32-bit index y"));
 
 /// V = X + ext(i32 y), X not a constant (constant offsets fold as they are).
 static bool matchRowColumn(Value *V, Value *&X, Value *&E) {
@@ -136,8 +136,6 @@ static bool matchRowColumn(Value *V, Value *&X, Value *&E) {
 /// Rewrites the row + column device addresses of F's loads and stores (see
 /// the file comment), in place of the address instruction.
 static bool splitRowIndices(Function &F) {
-  if (!SplitRowIndex)
-    return false;
   SmallVector<Instruction *, 16> Ptrs;
   SmallPtrSet<Value *, 16> Seen;
   for (Instruction &I : instructions(F)) {
@@ -177,14 +175,9 @@ static bool splitRowIndices(Function &F) {
       continue;
     for (unsigned K = 0; K < 2; ++K) {
       Value *Off = Add->getOperand(K), *Base = Add->getOperand(1 - K);
-      Value *Idx = Off;
-      const APInt *C;
+      Value *Idx;
       unsigned Shift = 0;
-      if (match(Off, m_Shl(m_Value(Idx), m_APInt(C))) && C->ult(8))
-        Shift = C->getZExtValue();
-      else if (match(Off, m_Mul(m_Value(Idx), m_APInt(C))) && C->isPowerOf2())
-        Shift = C->logBase2();
-      else
+      if (!matchScaled(Off, Idx, Shift))
         Idx = Off;
       if (!matchRowColumn(Idx, X, E))
         continue;
@@ -287,6 +280,7 @@ static bool isNarrowable(const Instruction &I) {
   case Instruction::Or:
   case Instruction::Xor:
   case Instruction::PHI:
+  case Instruction::PtrToInt:
     return true;
   case Instruction::Shl: {
     auto *C = dyn_cast<ConstantInt>(I.getOperand(1));
@@ -295,8 +289,6 @@ static bool isNarrowable(const Instruction &I) {
   case Instruction::SExt:
   case Instruction::ZExt:
     return I.getOperand(0)->getType()->getIntegerBitWidth() <= 32;
-  case Instruction::PtrToInt:
-    return true;
   default:
     return false;
   }
@@ -368,7 +360,7 @@ static bool narrowLocalAddresses(Function &F) {
           N = ConstantExpr::getTrunc(C, I32);
       } else {
         IRBuilder<> B(F.getContext());
-        if (auto *A = dyn_cast<Argument>(V))
+        if (isa<Argument>(V))
           B.SetInsertPoint(F.getEntryBlock().getFirstInsertionPt());
         else
           B.SetInsertPoint(
@@ -481,17 +473,10 @@ bool AGXSinkAddresses::runOnFunction(Function &F) {
     // The copy of each address in this block.
     DenseMap<Value *, Value *> Copies;
     for (Instruction &I : BB) {
-      Value *Ptr;
-      Type *Ty;
-      if (auto *L = dyn_cast<LoadInst>(&I)) {
-        Ptr = L->getPointerOperand();
-        Ty = L->getType();
-      } else if (auto *S = dyn_cast<StoreInst>(&I)) {
-        Ptr = S->getPointerOperand();
-        Ty = S->getValueOperand()->getType();
-      } else {
+      Value *Ptr = getLoadStorePointerOperand(&I);
+      if (!Ptr)
         continue;
-      }
+      Type *Ty = getLoadStoreType(&I);
       if (Ptr->getType()->getPointerAddressSpace() != AGX::DEVICE_ADDRESS ||
           !Ty->isSized())
         continue;
@@ -506,7 +491,7 @@ bool AGXSinkAddresses::runOnFunction(Function &F) {
       auto InBlock = [&](Instruction *C) { return C->getParent() == &BB; };
       // Already selectable: the offset is computed here, the base used as is.
       if (all_of(A.Chain, InBlock) && all_of(A.Rest, InBlock) &&
-          (A.Int ? isa<IntToPtrInst>(Ptr) : true))
+          (!A.Int || isa<IntToPtrInst>(Ptr)))
         continue;
       Value *&Copy = Copies[Ptr];
       if (!Copy) {

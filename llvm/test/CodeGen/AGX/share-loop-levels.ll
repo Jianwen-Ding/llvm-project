@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-share-loop-levels=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A loop whose exit pop is followed at once by the pop of the construct
 ; around it runs at that construct's level: no push on entry (if_fcmp r0l,
@@ -27,13 +26,6 @@
 ; CHECK-NEXT: pop_exec r0l, 1
 ; CHECK-NEXT: device_store
 ; CHECK-NEXT: stop
-; OFF-LABEL: then_else:
-; OFF: else_fcmp r0l, eq, 0.0, 0.0, 1
-; OFF: if_fcmp r0l, eq, 0.0, 0.0, 1
-; OFF: jmp_exec_any
-; OFF: pop_exec r0l, 1
-; OFF: .LBB1_{{[0-9]+}}:
-; OFF-NEXT: pop_exec r0l, 1
 
 ; CHECK-LABEL: top:
 ; CHECK: if_fcmp r0l, eq, 0.0, 0.0, 1

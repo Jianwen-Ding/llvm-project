@@ -1,11 +1,11 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-vector-accesses < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-byte-pair-chains < %s | FileCheck %s --check-prefix=PAIR
+; RUN: llc -mtriple=agx -mcpu=agx-g14c < %s | FileCheck %s --check-prefix=PAIR
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
 
 ; Accesses of one base in a block that run together prove each other's
 ; alignment: the bytes after a 2-byte aligned f16 (llama.cpp's q4_0 block)
-; are 2-byte aligned at even offsets. With -agx-byte-pair-chains such a pair
-; is one access of the byte format.
+; are 2-byte aligned at even offsets. Such a pair is one access of the byte
+; format.
 
 ; CHECK-LABEL: @block(
 ; CHECK: load half, ptr addrspace(1) %p, align 2

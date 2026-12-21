@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14g < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14g -agx-sink-barrier-fences=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A barrier's release fence that -O3 hoisted above a branch whose arms each run
 ; the barrier and its acquire fence moves back into the arms, so that the fence
@@ -19,8 +18,6 @@
 ; CHECK-NEXT: threadgroup_barrier
 ; CHECK-NOT: memory_barrier
 ; CHECK: stop
-; OFF-LABEL: both_arms:
-; OFF-COUNT-3: memory_barrier 1, 2, 9
 define agx_kernel void @both_arms(ptr addrspace(1) %in, ptr addrspace(1) %out) {
 entry:
   %lid = call i32 @llvm.agx.thread.position.in.threadgroup.x()

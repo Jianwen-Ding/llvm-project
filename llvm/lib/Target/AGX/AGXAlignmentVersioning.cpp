@@ -52,33 +52,10 @@ using namespace llvm;
 
 #define DEBUG_TYPE "agx-align-versioning"
 
-static cl::opt<bool> EnableAlignmentVersioning(
-    "agx-alignment-versioning", cl::init(true), cl::Hidden,
-    cl::desc("Version innermost loops on their buffers' 4-byte alignment, "
-             "the aligned copy's device accesses at the raised alignment"));
-
 static cl::opt<unsigned> AlignmentVersioningMin(
     "agx-alignment-versioning-min", cl::init(4), cl::Hidden,
     cl::desc("Device accesses whose alignment the check must raise for a "
              "loop to be versioned"));
-
-static cl::opt<bool> CountVectorElements(
-    "agx-alignment-versioning-elements", cl::init(true), cl::Hidden,
-    cl::desc("Count a vector access as its elements towards "
-             "-agx-alignment-versioning-min"));
-
-static cl::opt<bool> SkipAliasFallback(
-    "agx-align-version-skip-alias-fallback", cl::init(true), cl::Hidden,
-    cl::desc("Leave alias versioning's copy for overlapping ranges"));
-
-static cl::opt<bool> VersionByteLoads(
-    "agx-align-version-byte-loads", cl::init(true), cl::Hidden,
-    cl::desc("Raise scalar byte loads' alignment too"));
-
-static cl::opt<bool> VersionConvertedBytes(
-    "agx-align-version-converted-bytes", cl::init(true), cl::Hidden,
-    cl::desc("Raise scalar byte loads' alignment where their values are only "
-             "converted to floating point (an int8 row's dequantization)"));
 
 /// Whether a byte load's value is only converted to floating point (L15-E607).
 static bool convertedBytes(const Instruction &I) {
@@ -86,11 +63,6 @@ static bool convertedBytes(const Instruction &I) {
     return isa<SIToFPInst>(U) || isa<UIToFPInst>(U);
   });
 }
-
-static cl::opt<bool> VersionMaskBytes(
-    "agx-align-version-mask-bytes", cl::init(true), cl::Hidden,
-    cl::desc("Raise scalar byte loads' alignment where their values are only "
-             "compared (a mask's)"));
 
 /// Whether a byte load's value is only compared, extended or not (a mask's
 /// bytes for a select, L15-E593).
@@ -120,10 +92,6 @@ static bool integerBytes(const Instruction &I) {
            });
   });
 }
-
-static cl::opt<bool> VersionByteStores(
-    "agx-align-version-byte-stores", cl::init(true), cl::Hidden,
-    cl::desc("Raise scalar byte stores' alignment too"));
 
 static cl::opt<bool> VersionByteVectors(
     "agx-alignment-versioning-byte-vectors", cl::init(true), cl::Hidden,
@@ -241,6 +209,43 @@ static void findRaises(Loop &L, ScalarEvolution &SE,
   findRaisesIn(*L.getHeader(), SE, Raises, Bases);
 }
 
+namespace {
+/// The blocks cloneBehindCheck makes: Check -> PH -> the loop, the clone's
+/// preheader NewPH, and the clone's blocks.
+struct CheckedClone {
+  BasicBlock *Check, *PH, *NewPH;
+  SmallVector<BasicBlock *, 16> NewBlocks;
+};
+} // namespace
+
+/// Clones L (in LCSSA form, its values used after it through its exit
+/// block's phis, which take the clone's too) behind its preheader, Check, which
+/// is left to branch to PH (named with PHSuffix) or to the clone (blocks named
+/// with CloneSuffix, mapped in VMap).
+static CheckedClone cloneBehindCheck(Loop &L, StringRef PHSuffix,
+                                     StringRef CloneSuffix,
+                                     ValueToValueMapTy &VMap, LoopInfo &LI,
+                                     DominatorTree &DT, ScalarEvolution &SE) {
+  formLCSSA(L, DT, &LI, &SE);
+  BasicBlock *Exiting = L.getExitingBlock();
+  BasicBlock *Exit = L.getExitBlock();
+  BasicBlock *Check = L.getLoopPreheader();
+  BasicBlock *PH = SplitBlock(Check, Check->getTerminator(), &DT, &LI,
+                              nullptr, Check->getName() + PHSuffix);
+  CheckedClone C{Check, PH, nullptr, {}};
+  cloneLoopWithPreheader(PH, Check, &L, VMap, CloneSuffix, &LI, &DT,
+                         C.NewBlocks);
+  remapInstructionsInBlocks(C.NewBlocks, VMap);
+  auto *NewExiting = cast<BasicBlock>(VMap[Exiting]);
+  for (PHINode &P : Exit->phis()) {
+    Value *V = P.getIncomingValueForBlock(Exiting);
+    Value *NV = VMap.lookup(V);
+    P.addIncoming(NV ? NV : V, NewExiting);
+  }
+  C.NewPH = cast<BasicBlock>(VMap[PH]);
+  return C;
+}
+
 static void findRaisesIn(BasicBlock &BB, ScalarEvolution &SE,
                          SmallVectorImpl<Raise> &Raises,
                          SetVector<Value *> &Bases) {
@@ -280,11 +285,9 @@ static void findRaisesIn(BasicBlock &BB, ScalarEvolution &SE,
     // int8 dot product's, a load each: L15-E560).
     if (getLoadStoreType(&I)->getScalarSizeInBits() < 16 &&
         !(VersionByteVectors && getLoadStoreType(&I)->isVectorTy()) &&
-        !(VersionByteStores && isa<StoreInst>(I)) &&
-        !(VersionByteLoads && isa<LoadInst>(I) && integerBytes(I)) &&
-        !(VersionMaskBytes && isa<LoadInst>(I) && maskBytes(I)) &&
-        !(VersionConvertedBytes && Stores && isa<LoadInst>(I) &&
-          convertedBytes(I)))
+        !isa<StoreInst>(I) && !(isa<LoadInst>(I) && integerBytes(I)) &&
+        !(isa<LoadInst>(I) && maskBytes(I)) &&
+        !(Stores && isa<LoadInst>(I) && convertedBytes(I)))
       continue;
     auto [Base, Off] = baseAndOffset(Ptr, SE);
     if (!Base)
@@ -307,7 +310,7 @@ static bool versionLoop(Loop &L, Function &F, LoopInfo &LI, DominatorTree &DT,
   unsigned Accesses = 0;
   for (const Raise &R : Raises) {
     auto *VT = dyn_cast<FixedVectorType>(getLoadStoreType(R.I));
-    Accesses += VT && CountVectorElements ? VT->getNumElements() : 1;
+    Accesses += VT ? VT->getNumElements() : 1;
   }
   LLVM_DEBUG(dbgs() << "agx-align-versioning: " << F.getName() << " "
                     << L.getHeader()->getName() << " " << Accesses
@@ -319,28 +322,9 @@ static bool versionLoop(Loop &L, Function &F, LoopInfo &LI, DominatorTree &DT,
         BI && !DT.dominates(BI, L.getLoopPreheader()->getTerminator()))
       return false;
 
-  // Values of the loop used after it go through its exit block's phis.
-  formLCSSA(L, DT, &LI, &SE);
-  BasicBlock *Exiting = L.getExitingBlock();
-  BasicBlock *Exit = L.getExitBlock();
-
-  // Check -> PH -> loop: the check branches to PH or to the clone's
-  // preheader.
-  BasicBlock *Check = L.getLoopPreheader();
-  BasicBlock *PH = SplitBlock(Check, Check->getTerminator(), &DT, &LI,
-                              nullptr, Check->getName() + ".unaligned");
   ValueToValueMapTy VMap;
-  SmallVector<BasicBlock *, 4> NewBlocks;
-  cloneLoopWithPreheader(PH, Check, &L, VMap, ".aligned", &LI, &DT, NewBlocks);
-  remapInstructionsInBlocks(NewBlocks, VMap);
-  auto *NewPH = cast<BasicBlock>(VMap[PH]);
-  auto *NewExiting = cast<BasicBlock>(VMap[Exiting]);
-  for (PHINode &P : Exit->phis()) {
-    Value *V = P.getIncomingValueForBlock(Exiting);
-    Value *NV = VMap.lookup(V);
-    P.addIncoming(NV ? NV : V, NewExiting);
-  }
-
+  auto [Check, PH, NewPH, NewBlocks] =
+      cloneBehindCheck(L, ".unaligned", ".aligned", VMap, LI, DT, SE);
   IRBuilder<> B(Check->getTerminator());
   Value *Cond = nullptr;
   for (Value *Base : Bases) {
@@ -371,10 +355,9 @@ static cl::opt<bool> GuardVersioningMerge(
     "agx-guard-versioning-merge", cl::init(true), cl::Hidden,
     cl::desc("Merge the guard-free copy's blocks"));
 
-static cl::opt<unsigned> GuardVersioningMin(
-    "agx-guard-versioning-min", cl::init(4), cl::Hidden,
-    cl::desc("Loop-invariant guards of loads an innermost loop must have to "
-             "get a copy without them where they all hold (0: off)"));
+/// Loop-invariant guards of loads an innermost loop must have to get a copy
+/// without them where they all hold.
+static constexpr unsigned GuardVersioningMin = 4;
 
 /// A loop whose work is guarded by loop-invariant tests (a convolution's
 /// taps inside the image) waits for each guarded load apart under its own
@@ -416,23 +399,9 @@ static bool versionGuards(Loop &L, Function &F, LoopInfo &LI,
   }
   if (Guards.size() < GuardVersioningMin)
     return false;
-  formLCSSA(L, DT, &LI, &SE);
-  Exiting = L.getExitingBlock();
-  Exit = L.getExitBlock();
-  BasicBlock *Check = L.getLoopPreheader();
-  BasicBlock *PH = SplitBlock(Check, Check->getTerminator(), &DT, &LI, nullptr,
-                              Check->getName() + ".guarded");
   ValueToValueMapTy VMap;
-  SmallVector<BasicBlock *, 16> NewBlocks;
-  cloneLoopWithPreheader(PH, Check, &L, VMap, ".inside", &LI, &DT, NewBlocks);
-  remapInstructionsInBlocks(NewBlocks, VMap);
-  auto *NewPH = cast<BasicBlock>(VMap[PH]);
-  auto *NewExiting = cast<BasicBlock>(VMap[Exiting]);
-  for (PHINode &P : Exit->phis()) {
-    Value *V = P.getIncomingValueForBlock(Exiting);
-    Value *NV = VMap.lookup(V);
-    P.addIncoming(NV ? NV : V, NewExiting);
-  }
+  auto [Check, PH, NewPH, NewBlocks] =
+      cloneBehindCheck(L, ".guarded", ".inside", VMap, LI, DT, SE);
   IRBuilder<> B(Check->getTerminator());
   Value *All = nullptr;
   for (const Guard &G : Guards) {
@@ -503,12 +472,10 @@ static cl::opt<bool> AGXTapBasesInGuards(
     cl::desc("For a guard-free copy, fold the tap bases' fit tests into its "
              "own test instead of a third copy"));
 
-static cl::opt<unsigned> TapBasesMin(
-    "agx-tap-bases-min", cl::init(3), cl::Hidden,
-    cl::desc("Distinct invariant k_j of device accesses at inttoptr(k_j + "
-             "p), p stepped by an innermost loop and not an extended 32-bit "
-             "index, a loop must have to get a copy addressing them from one "
-             "base (0: off)"));
+/// Distinct invariant k_j of device accesses at inttoptr(k_j + p), p stepped
+/// by an innermost loop and not an extended 32-bit index, a loop must have to
+/// get a copy addressing them from one base.
+static constexpr unsigned TapBasesMin = 3;
 
 /// The PTX front end's accesses at integer addresses inttoptr(k_j + p): a
 /// convolution's taps, p the channel's offset stepped each iteration and
@@ -524,8 +491,6 @@ static cl::opt<unsigned> TapBasesMin(
 static bool versionTapBases(Loop &L, Function &F, LoopInfo &LI,
                             DominatorTree &DT, ScalarEvolution &SE,
                             CallInst *GuardBallot = nullptr) {
-  if (!TapBasesMin)
-    return false;
   // (versionGuards' copy shares its exit block with the loop it copies)
   if (L.getLoopPreheader() && L.getExitBlock() && !L.hasDedicatedExits())
     formDedicatedExitBlocks(&L, &DT, &LI, nullptr, /*PreserveLCSSA=*/false);
@@ -702,23 +667,8 @@ static bool versionTapBases(Loop &L, Function &F, LoopInfo &LI,
       VMap[T.Ptr] = T.Ptr;
     NewHeader = L.getHeader();
   } else {
-    formLCSSA(L, DT, &LI, &SE);
-    Exiting = L.getExitingBlock();
-    Exit = L.getExitBlock();
-    BasicBlock *Check = L.getLoopPreheader();
-    BasicBlock *PH = SplitBlock(Check, Check->getTerminator(), &DT, &LI,
-                                nullptr, Check->getName() + ".taps");
-    SmallVector<BasicBlock *, 16> NewBlocks;
-    cloneLoopWithPreheader(PH, Check, &L, VMap, ".onebase", &LI, &DT,
-                           NewBlocks);
-    remapInstructionsInBlocks(NewBlocks, VMap);
-    auto *NewPH = cast<BasicBlock>(VMap[PH]);
-    auto *NewExiting = cast<BasicBlock>(VMap[Exiting]);
-    for (PHINode &Phi : Exit->phis()) {
-      Value *V = Phi.getIncomingValueForBlock(Exiting);
-      Value *NV = VMap.lookup(V);
-      Phi.addIncoming(NV ? NV : V, NewExiting);
-    }
+    auto [Check, PH, NewPH, NewBlocks] =
+        cloneBehindCheck(L, ".taps", ".onebase", VMap, LI, DT, SE);
     IRBuilder<> B(Check->getTerminator());
     Value *All = Checks(B);
     All = B.CreateICmpEQ(
@@ -763,11 +713,9 @@ static bool versionTapBases(Loop &L, Function &F, LoopInfo &LI,
   return true;
 }
 
-static cl::opt<unsigned> StraightLineVersioningMin(
-    "agx-straight-line-versioning-min", cl::init(16), cl::Hidden,
-    cl::desc("Fewest elements of a one-block kernel's device accesses whose "
-             "alignment a 4-byte aligned base raises for its body to be "
-             "versioned on it (0: none)"));
+/// Fewest elements of a one-block kernel's device accesses whose alignment a
+/// 4-byte aligned base raises for its body to be versioned on it.
+static constexpr unsigned StraightLineVersioningMin = 16;
 
 /// A kernel of one block (no loops: opt unrolled them whole, as E511's
 /// constant trip counts let it) with many device accesses whose alignment a
@@ -776,8 +724,7 @@ static cl::opt<unsigned> StraightLineVersioningMin(
 /// itself at the raised alignment where every such base is aligned
 /// (L15-E522; E495 for fewer accesses lost on registers).
 static bool versionBody(Function &F, ScalarEvolution &SE) {
-  if (!StraightLineVersioningMin || F.size() != 1 ||
-      !isa<ReturnInst>(F.getEntryBlock().getTerminator()))
+  if (F.size() != 1 || !isa<ReturnInst>(F.getEntryBlock().getTerminator()))
     return false;
   BasicBlock *BB = &F.getEntryBlock();
   if (any_of(*BB, [](Instruction &I) { return isa<AllocaInst>(I); }))
@@ -822,7 +769,7 @@ static bool versionBody(Function &F, ScalarEvolution &SE) {
 }
 
 bool AGXAlignmentVersioning::runOnFunction(Function &F) {
-  if (!EnableAlignmentVersioning || skipFunction(F))
+  if (skipFunction(F))
     return false;
   auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
   auto &DT = getAnalysis<DominatorTreeWrapperPass>().getDomTree();
@@ -848,27 +795,22 @@ bool AGXAlignmentVersioning::runOnFunction(Function &F) {
   // (not alias versioning's copy for overlapping ranges, which runs only
   // when they overlap: three copies instead of four, L15-E547)
   for (Loop *L : Loops)
-    if (!SkipAliasFallback ||
-        !findStringMetadataForLoop(L, "llvm.loop.agx.alias.fallback"))
+    if (!findStringMetadataForLoop(L, "llvm.loop.agx.alias.fallback"))
       Changed |= versionLoop(*L, F, LI, DT, SE);
   DenseMap<BasicBlock *, CallInst *> Ballots;
-  if (GuardVersioningMin) {
-    SmallVector<Loop *, 4> Inner;
-    for (Loop *L : LI.getLoopsInPreorder())
-      if (L->isInnermost() && L->getNumBlocks() > 1)
-        Inner.push_back(L);
-    for (Loop *L : Inner)
-      Changed |= versionGuards(*L, F, LI, DT, SE, Ballots);
-  }
-  if (TapBasesMin) {
-    SmallVector<Loop *, 4> Inner;
-    // (single blocks: versionGuards' copies, not the loops they guard)
-    for (Loop *L : LI.getLoopsInPreorder())
-      if (L->isInnermost() && L->getNumBlocks() == 1)
-        Inner.push_back(L);
-    for (Loop *L : Inner)
-      Changed |= versionTapBases(*L, F, LI, DT, SE,
-                                 Ballots.lookup(L->getHeader()));
-  }
+  SmallVector<Loop *, 4> Inner;
+  for (Loop *L : LI.getLoopsInPreorder())
+    if (L->isInnermost() && L->getNumBlocks() > 1)
+      Inner.push_back(L);
+  for (Loop *L : Inner)
+    Changed |= versionGuards(*L, F, LI, DT, SE, Ballots);
+  Inner.clear();
+  // (single blocks: versionGuards' copies, not the loops they guard)
+  for (Loop *L : LI.getLoopsInPreorder())
+    if (L->isInnermost() && L->getNumBlocks() == 1)
+      Inner.push_back(L);
+  for (Loop *L : Inner)
+    Changed |=
+        versionTapBases(*L, F, LI, DT, SE, Ballots.lookup(L->getHeader()));
   return Changed;
 }

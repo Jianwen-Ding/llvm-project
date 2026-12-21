@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-branch-condition-selects=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A 2D bounds check, x >= w || y >= h: (x >= w ? h : y) >= h, one select
 ; whose compare is x >= w and the branch's compare, not a select of each
@@ -7,10 +6,6 @@
 ; CHECK-LABEL: bounds:
 ; CHECK: icmpsel {{.*}}
 ; CHECK-NEXT: if_icmp
-; OFF-LABEL: bounds:
-; OFF: icmpsel
-; OFF: icmpsel
-; OFF: if_icmp
 define agx_kernel void @bounds(ptr addrspace(1) %o, i32 %w, i32 %h) {
 entry:
   %x = call i32 @llvm.agx.thread.position.in.grid.x()

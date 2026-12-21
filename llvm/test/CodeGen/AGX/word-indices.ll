@@ -1,9 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -start-before=agx-word-indices -stop-after=agx-word-indices < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -start-before=agx-word-indices -stop-after=agx-word-indices -agx-loop-word-indices=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -start-before=agx-word-indices -stop-after=agx-word-indices -agx-loop-word-indices-exit=0 -agx-loop-word-indices-exit-count=0 < %s | FileCheck %s --check-prefix=EXIT
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -start-before=agx-word-indices -stop-after=agx-word-indices -agx-loop-word-indices-exit-count=0 < %s | FileCheck %s --check-prefix=COUNT
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -start-before=agx-word-indices -stop-after=agx-word-indices -agx-loop-exit-on-step-counter=0 < %s | FileCheck %s --check-prefix=STEP
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -start-before=agx-word-indices -stop-after=agx-word-indices -agx-loop-exit-count-uses-after=0 < %s | FileCheck %s --check-prefix=AFTER
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -start-before=agx-word-indices -stop-after=agx-word-indices -agx-loop-word-indices-light-offsets=1 < %s | FileCheck %s --check-prefix=ONE
 
 ; A loop's 16-byte loads of halves at a 32-bit counter of halves (LSR's,
@@ -19,11 +14,6 @@
 ; CHECK: getelementptr nuw i32, ptr addrspace(1) %x, i64
 ; CHECK: add nuw i32 %words, 4
 ; CHECK: %words.next = add nuw i32 %words, 8
-; EXIT-LABEL: define agx_kernel void @hsum(
-; EXIT: %iv = phi i32
-; OFF-LABEL: define agx_kernel void @hsum(
-; OFF-NOT: words
-; OFF: getelementptr inbounds nuw [2 x i8]
 
 ; A counter whose 32-bit offsets could wrap (no bound on the row) is left.
 ; CHECK-LABEL: define agx_kernel void @unbounded(
@@ -105,10 +95,6 @@ attributes #0 = { "agx-upper-bounds:air.thread_position_in_grid"="1024,0,0" }
 ; CHECK-NEXT: %c = icmp eq i32 %words.next, 512
 ; CHECK-NOT: %iv
 ; CHECK: ret void
-; EXIT-LABEL: define agx_kernel void @exit(
-; EXIT: %iv = phi i32
-; EXIT: %c = icmp eq i64 %zn, 2048
-; EXIT: %words.next = add nuw i32 %words, 4
 define agx_kernel void @exit(ptr addrspace(1) %x, ptr addrspace(1) %y) {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
@@ -143,8 +129,6 @@ out:
 ; CHECK-NEXT: %c = icmp eq i32 %words.next, %words.end
 ; CHECK-NOT: %j
 ; CHECK: %done = phi i64 [ %nz, %loop ]
-; COUNT-LABEL: define agx_kernel void @count(
-; COUNT: %c = icmp eq i64 %jz, %nz
 define agx_kernel void @count(ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %n) #0 {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
@@ -203,8 +187,6 @@ out:
 ; CHECK-NEXT: %c = icmp eq i32 %iv.next, %[[END]]
 ; CHECK-NOT: %j
 ; CHECK: ret void
-; STEP-LABEL: define agx_kernel void @step(
-; STEP: %c = icmp eq i64 %jz, %n8
 define agx_kernel void @step(ptr addrspace(1) %x, ptr addrspace(1) %y, i64 %n) #0 {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
@@ -239,8 +221,6 @@ out:
 ; CHECK: %c = icmp eq i32 %iv.next,
 ; CHECK-NOT: %j
 ; CHECK: %rest = phi i64 [ 0, %entry ], [ %n8, %exit ]
-; AFTER-LABEL: define agx_kernel void @after(
-; AFTER: %c = icmp eq i64 %jz, %n8
 define agx_kernel void @after(ptr addrspace(1) %x, ptr addrspace(1) %y, i64 %n) #0 {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.grid.x()

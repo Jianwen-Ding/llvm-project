@@ -1,6 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-merge-down-counters=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-merge-down-counters-by-step=0 < %s | FileCheck %s --check-prefix=BYSTEPOFF
 
 ; LSR counts this loop down to zero beside the index it steps: an isub each
 ; iteration. The counter only the exit test uses, and the index's step odd,
@@ -16,9 +14,6 @@ declare i32 @llvm.umax.i32(i32, i32)
 ; CHECK: Loop Header
 ; CHECK-NOT: isub
 ; CHECK: while_icmp r0l, nueq, r{{[0-9]+}}, r{{[0-9]+}}, 1
-; OFF-LABEL: rowmax:
-; OFF: Loop Header
-; OFF: isub
 define agx_kernel void @rowmax(ptr addrspace(1) %x, ptr addrspace(1) %o, i32 %n) {
 entry:
   %r = call i32 @llvm.agx.thread.position.in.grid.x()
@@ -78,8 +73,6 @@ done:
 ; CHECK-NOT:   isub
 ; CHECK:       while_icmp r0l, nueq,
 ; CHECK-NEXT:  jmp_exec_any [[LOOP]]
-; BYSTEPOFF-LABEL: colsum4:
-; BYSTEPOFF:   isub
 define agx_kernel void @colsum4(ptr addrspace(1) %x, ptr addrspace(1) %o) #0 {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.grid.x()

@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-reroll-double-loops < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-reroll-double-loops -agx-reroll-copies=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s -o /dev/null
 
 @t = internal addrspace(3) global [64 x double] poison, align 8
@@ -31,9 +30,6 @@
 ; CHECK:       exit:
 ; CHECK-NEXT:    store double %s1.reroll
 
-; OFF-LABEL: define agx_kernel void @sum8(
-; OFF-NOT:     reroll
-; OFF:         %s8 = fadd double %s7, %v7
 
 define agx_kernel void @sum8(ptr addrspace(1) %out, i32 %n) {
 entry:

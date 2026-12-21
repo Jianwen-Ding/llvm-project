@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare -agx-masked-head-starts=0 < %s | FileCheck %s --check-prefix=NOHEAD
 ;
 ; A loop whose reductions take their identity once a mask on an increasing
 ; index holds (a causal mask: j + lane > row) ends there: its bound becomes
@@ -240,9 +239,6 @@ done:
 ; CHECK: phi i64 [{{.*}}%unmasked.start.b, %loop.preheader ]
 ; CHECK-NOT: select
 ; CHECK: %r.n = fadd float %r, %x
-; NOHEAD-LABEL: @window(
-; NOHEAD-NOT: unmasked.start
-; NOHEAD: ret void
 define agx_kernel void @window(ptr addrspace(1) %p, ptr addrspace(1) %o, i32 %row32, i32 %lane32, i32 %n32) {
 entry:
   %row = zext i32 %row32 to i64
