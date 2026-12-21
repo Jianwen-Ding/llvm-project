@@ -169,20 +169,5 @@ static bool guardModule(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses AIRSimdDivergenceGuardPass::run(Module &M,
-                                                  ModuleAnalysisManager &AM) {
-  return guardModule(M) ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
-
-bool AIRSimdDivergenceGuardLegacy::runOnModule(Module &M) {
-  return guardModule(M);
-}
-
-char AIRSimdDivergenceGuardLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRSimdDivergenceGuardLegacy, DEBUG_TYPE,
-                "AIR SIMD-group divergence guard", false, false)
-
-ModulePass *llvm::createAIRSimdDivergenceGuardLegacyPass() {
-  return new AIRSimdDivergenceGuardLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRSimdDivergenceGuard, guardModule,
+                       "AIR SIMD-group divergence guard")

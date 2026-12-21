@@ -486,6 +486,24 @@ struct GPUShuffleOpLowering : ConvertOpToLLVMPattern<gpu::ShuffleOp> {
         constantInt(adaptor.getWidth(), op.getWidth());
     std::optional<int64_t> offset =
         constantInt(adaptor.getOffset(), op.getOffset());
+    auto laneId = [&] {
+      return callAIR(rewriter, op, "air.thread_index_in_simdgroup", i32, {},
+                     AIREffects::None, laneRange);
+    };
+    // The lane a thread of `lane` reads with a variable offset.
+    auto sourceLane = [&](Value lane, Value off) -> Value {
+      switch (op.getMode()) {
+      case gpu::ShuffleMode::UP:
+        return LLVM::SubOp::create(rewriter, loc, i32, lane, off);
+      case gpu::ShuffleMode::DOWN:
+        return LLVM::AddOp::create(rewriter, loc, i32, lane, off);
+      case gpu::ShuffleMode::XOR:
+        return LLVM::XOrOp::create(rewriter, loc, i32, lane, off);
+      case gpu::ShuffleMode::IDX:
+        break;
+      }
+      return off;
+    };
 
     // AIR's shuffle_xor / up / down.
     StringRef native;
@@ -563,8 +581,7 @@ struct GPUShuffleOpLowering : ConvertOpToLLVMPattern<gpu::ShuffleOp> {
                              : LLVM::ConstantOp::create(rewriter, loc, i16,
                                                         *offset)
                                    .getResult();
-      Value lane = callAIR(rewriter, op, "air.thread_index_in_simdgroup", i32,
-                           {}, AIREffects::None, laneRange);
+      Value lane = laneId();
       auto c = [&](int64_t v) {
         return LLVM::ConstantOp::create(rewriter, loc, i32, v);
       };
@@ -595,21 +612,7 @@ struct GPUShuffleOpLowering : ConvertOpToLLVMPattern<gpu::ShuffleOp> {
       } else {
         Value start =
             LLVM::AndOp::create(rewriter, loc, i32, lane, c(-*width));
-        Value srcLane;
-        switch (op.getMode()) {
-        case gpu::ShuffleMode::UP:
-          srcLane = LLVM::SubOp::create(rewriter, loc, i32, lane, off);
-          break;
-        case gpu::ShuffleMode::DOWN:
-          srcLane = LLVM::AddOp::create(rewriter, loc, i32, lane, off);
-          break;
-        case gpu::ShuffleMode::XOR:
-          srcLane = LLVM::XOrOp::create(rewriter, loc, i32, lane, off);
-          break;
-        default:
-          srcLane = off;
-          break;
-        }
+        Value srcLane = sourceLane(lane, off);
         // (the source lane in the segment: a uniform offset may be negative)
         Value aboveStart = LLVM::ICmpOp::create(
             rewriter, loc, LLVM::ICmpPredicate::sge, srcLane, start);
@@ -624,8 +627,7 @@ struct GPUShuffleOpLowering : ConvertOpToLLVMPattern<gpu::ShuffleOp> {
         valid = LLVM::ConstantOp::create(rewriter, loc, i1, 1);
       } else {
         // up: lane >= offset; down: lane + offset < 32.
-        Value lane = callAIR(rewriter, op, "air.thread_index_in_simdgroup", i32,
-                             {}, AIREffects::None, laneRange);
+        Value lane = laneId();
         bool up = op.getMode() == gpu::ShuffleMode::UP;
         Value bound =
             LLVM::ConstantOp::create(rewriter, loc, i32, up ? *offset
@@ -636,31 +638,13 @@ struct GPUShuffleOpLowering : ConvertOpToLLVMPattern<gpu::ShuffleOp> {
             lane, bound);
       }
     } else {
-      Value lane = callAIR(rewriter, op, "air.thread_index_in_simdgroup", i32,
-                           {}, AIREffects::None, laneRange);
+      Value lane = laneId();
       Value width = adaptor.getWidth();
       Value zero = LLVM::ConstantOp::create(rewriter, loc, i32, 0);
       Value negWidth = LLVM::SubOp::create(rewriter, loc, i32, zero, width);
       Value add = LLVM::AddOp::create(rewriter, loc, i32, lane, width);
       Value segmentEnd = LLVM::AndOp::create(rewriter, loc, i32, add, negWidth);
-      Value srcLane;
-      switch (op.getMode()) {
-      case gpu::ShuffleMode::UP:
-        srcLane = LLVM::SubOp::create(rewriter, loc, i32, lane,
-                                      adaptor.getOffset());
-        break;
-      case gpu::ShuffleMode::DOWN:
-        srcLane = LLVM::AddOp::create(rewriter, loc, i32, lane,
-                                      adaptor.getOffset());
-        break;
-      case gpu::ShuffleMode::XOR:
-        srcLane = LLVM::XOrOp::create(rewriter, loc, i32, lane,
-                                      adaptor.getOffset());
-        break;
-      case gpu::ShuffleMode::IDX:
-        srcLane = adaptor.getOffset();
-        break;
-      }
+      Value srcLane = sourceLane(lane, adaptor.getOffset());
       // The source lane must be in the thread's segment of `width` lanes.
       Value segmentStart =
           LLVM::AndOp::create(rewriter, loc, i32, lane, negWidth);
@@ -781,15 +765,20 @@ static Value orderedFloatKey(ConversionPatternRewriter &rewriter, Location loc,
   return LLVM::XOrOp::create(rewriter, loc, bits, mask);
 }
 
+/// Whether \p kind is maximumf or minimumf, the reductions that order NaNs
+/// and zeros.
+static bool isOrderedFloatMinMax(gpu::AllReduceOperation kind) {
+  return kind == gpu::AllReduceOperation::MAXIMUMF ||
+         kind == gpu::AllReduceOperation::MINIMUMF;
+}
+
 /// Whether another gpu.subgroup_reduce maximumf / minimumf reduces the value
 /// of \p op: they share its key and "is NaN" (and, over the same lanes, the
 /// or of it).
 static bool sharesNaNOr(gpu::SubgroupReduceOp op) {
   for (Operation *user : op.getValue().getUsers()) {
     auto other = dyn_cast<gpu::SubgroupReduceOp>(user);
-    if (other && other != op &&
-        (other.getOp() == gpu::AllReduceOperation::MAXIMUMF ||
-         other.getOp() == gpu::AllReduceOperation::MINIMUMF))
+    if (other && other != op && isOrderedFloatMinMax(other.getOp()))
       return true;
   }
   return false;
@@ -900,6 +889,134 @@ static Value f64Fma(ImplicitLocOpBuilder &b, Value u, Value v, Value w) {
   return arith::AddFOp::create(b, arith::MulFOp::create(b, u, v), w);
 }
 
+namespace {
+/// The f64 expansions below (fdlibm's forms, branch-free) and the f64 and
+/// i64 operations they are written in, under short names, all built at one
+/// location.
+struct F64Expansion {
+  explicit F64Expansion(ImplicitLocOpBuilder &b)
+      : b(b), f64(b.getF64Type()), i64(b.getI64Type()) {}
+
+  Value c(double v) {
+    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v));
+  }
+  Value ci(int64_t v) { return arith::ConstantIntOp::create(b, i64, v); }
+  Value add(Value u, Value v) { return arith::AddFOp::create(b, u, v); }
+  Value sub(Value u, Value v) { return arith::SubFOp::create(b, u, v); }
+  Value mul(Value u, Value v) { return arith::MulFOp::create(b, u, v); }
+  Value div(Value u, Value v) { return arith::DivFOp::create(b, u, v); }
+  Value neg(Value u) { return arith::NegFOp::create(b, u); }
+  /// u v + w of a polynomial or one of fdlibm's steps (f64Fma).
+  Value fma(Value u, Value v, Value w) { return f64Fma(b, u, v, w); }
+  Value sel(Value cnd, Value u, Value v) {
+    return arith::SelectOp::create(b, cnd, u, v);
+  }
+  Value fcmp(arith::CmpFPredicate p, Value u, Value v) {
+    return arith::CmpFOp::create(b, p, u, v);
+  }
+  Value icmp(arith::CmpIPredicate p, Value u, Value v) {
+    return arith::CmpIOp::create(b, p, u, v);
+  }
+  /// The i64 bits of a double, and the double of i64 bits.
+  Value bits(Value v) { return arith::BitcastOp::create(b, i64, v); }
+  Value dbl(Value v) { return arith::BitcastOp::create(b, f64, v); }
+  Value iadd(Value u, Value v) { return arith::AddIOp::create(b, u, v); }
+  Value isub(Value u, Value v) { return arith::SubIOp::create(b, u, v); }
+  Value iand(Value u, Value v) { return arith::AndIOp::create(b, u, v); }
+  Value ior(Value u, Value v) { return arith::OrIOp::create(b, u, v); }
+  Value shl(Value u, Value v) { return arith::ShLIOp::create(b, u, v); }
+  Value shr(Value u, Value v) { return arith::ShRUIOp::create(b, u, v); }
+  /// A double with its low word cleared (fdlibm's SET_LOW_WORD(x, 0)).
+  Value lowCleared(Value v) {
+    return dbl(iand(bits(v), ci(int64_t(0xffffffff00000000ULL))));
+  }
+  /// 2^e of an i64 e, a normal double's exponent.
+  Value pow2(Value e) { return dbl(shl(iadd(e, ci(1023)), ci(52))); }
+  /// y 2^k where that is normal: the i64 k added to y's exponent field.
+  Value scaleByPow2(Value y, Value k) {
+    return dbl(iadd(bits(y), shl(k, ci(52))));
+  }
+
+  Value expPolynomial(Value t);
+  std::pair<Value, Value> logRational(Value f);
+  Value logSpecials(Value x, Value res);
+  Value expm1Direct(Value x);
+  Value log1pDirect(Value x);
+  std::tuple<Value, Value, Value> remPio2(Value x);
+  Value kernelSin(Value x, Value y);
+  Value kernelCos(Value x, Value y);
+  Value kernelTan(Value x, Value y, Value odd);
+  Value expTwoPart(Value hi, Value lo);
+  Value atanOfAbs(Value a);
+  std::pair<Value, Value> asinRational(Value t);
+
+  // The expansions of the ops (rewriteF64's).
+  template <typename OpTy>
+  Value trig(OpTy op);
+  Value pow(math::PowFOp op);
+  template <typename OpTy>
+  Value erf(OpTy op);
+  template <typename OpTy>
+  Value inverseTrig(OpTy op);
+  template <typename OpTy>
+  Value inverseHyperbolic(OpTy op);
+  Value exp(math::ExpOp op);
+  Value log(math::LogOp op);
+  template <typename OpTy>
+  Value fromExpLog(OpTy op);
+
+  ImplicitLocOpBuilder &b;
+  Type f64, i64;
+};
+} // namespace
+
+/// An f64 expansion as a rewrite: an \p OpTy of f64 is the value \p Expand
+/// builds at its location.
+template <typename OpTy, Value (F64Expansion::*Expand)(OpTy)>
+static LogicalResult rewriteF64(OpTy op, PatternRewriter &rewriter) {
+  if (!op.getType().isF64())
+    return failure();
+  ImplicitLocOpBuilder b(op.getLoc(), rewriter);
+  Value r = (F64Expansion(b).*Expand)(op);
+  rewriter.replaceOp(op, r);
+  return success();
+}
+
+/// fdlibm's e_exp.c's polynomial P(t), t = r^2, of exp(r)'s c = r - t P(t).
+Value F64Expansion::expPolynomial(Value t) {
+  Value p = c(4.13813679705723846039e-08);
+  for (double coef : {-1.65339022054652515390e-06, 6.61375632143793436117e-05,
+                      -2.77777777770155933842e-03, 1.66666666666666019037e-01})
+    p = fma(t, p, c(coef));
+  return p;
+}
+
+/// fdlibm's e_log.c's s = f / (2 + f) and R, its polynomial in s^2, of
+/// log(1 + f).
+std::pair<Value, Value> F64Expansion::logRational(Value f) {
+  Value sv = arith::DivFOp::create(b, f, add(c(2.0), f));
+  Value z = mul(sv, sv), w = mul(z, z);
+  Value t1 = mul(w, fma(w, fma(w, c(1.531383769920937332e-01),
+                               c(2.222219843214978396e-01)),
+                        c(3.999999999940941908e-01)));
+  Value t2 = mul(z, fma(w, fma(w, fma(w, c(1.479819860511658591e-01),
+                                      c(1.818357216161805012e-01)),
+                               c(2.857142874366239149e-01)),
+                        c(6.666666666666735130e-01)));
+  return {sv, add(t2, t1)};
+}
+
+/// \p res, a logarithm of x, but for +inf itself, -inf for +0 and -0 and NaN
+/// for negative values (and NaN).
+Value F64Expansion::logSpecials(Value x, Value res) {
+  Value inf = c(std::numeric_limits<double>::infinity());
+  res = sel(fcmp(arith::CmpFPredicate::OEQ, x, inf), inf, res);
+  res = sel(fcmp(arith::CmpFPredicate::OEQ, x, c(0.0)),
+            c(-std::numeric_limits<double>::infinity()), res);
+  return sel(fcmp(arith::CmpFPredicate::ULT, x, c(0.0)),
+             c(std::numeric_limits<double>::quiet_NaN()), res);
+}
+
 /// expm1 of an f64 x: fdlibm's s_expm1.c in f64 and i64 operations, its
 /// branches selects (within 1 ulp; L15-E814). x = k ln 2 + r (k =
 /// roundeven(x / ln 2), r = hi - lo with its rounding error c, as exp's
@@ -910,30 +1027,7 @@ static Value f64Fma(ImplicitLocOpBuilder &b, Value u, Value v, Value w) {
 /// (overflow) reduced as 0, the result selected; |x| below 2^-54 gives x
 /// (and -0 -0). Not exp's u - 1 and Kahan's (u - 1) x / log(u) near 0: no
 /// log and two divisions fewer.
-static Value expm1F64(ImplicitLocOpBuilder &b, Value x) {
-  Type f64 = b.getF64Type(), i64 = b.getI64Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v));
-  };
-  auto ci = [&](int64_t v) { return arith::ConstantIntOp::create(b, i64, v); };
-  auto add = [&](Value u, Value v) { return arith::AddFOp::create(b, u, v); };
-  auto sub = [&](Value u, Value v) { return arith::SubFOp::create(b, u, v); };
-  auto mul = [&](Value u, Value v) { return arith::MulFOp::create(b, u, v); };
-  auto neg = [&](Value u) { return arith::NegFOp::create(b, u); };
-  auto fma = [&](Value u, Value v, Value w) -> Value {
-    return f64Fma(b, u, v, w);
-  };
-  auto sel = [&](Value cnd, Value u, Value v) {
-    return arith::SelectOp::create(b, cnd, u, v);
-  };
-  auto fcmp = [&](arith::CmpFPredicate p, Value u, Value v) {
-    return arith::CmpFOp::create(b, p, u, v);
-  };
-  auto icmp = [&](arith::CmpIPredicate p, Value u, Value v) {
-    return arith::CmpIOp::create(b, p, u, v);
-  };
-  auto bits = [&](Value v) { return arith::BitcastOp::create(b, i64, v); };
-  auto dbl = [&](Value v) { return arith::BitcastOp::create(b, f64, v); };
+Value F64Expansion::expm1Direct(Value x) {
   Value over = fcmp(arith::CmpFPredicate::UGT, x, c(7.09782712893383973096e+02));
   Value xr = sel(fcmp(arith::CmpFPredicate::OLT, x, c(-40.0)), c(-40.0), x);
   xr = sel(over, c(0.0), xr);
@@ -953,11 +1047,6 @@ static Value expm1F64(ImplicitLocOpBuilder &b, Value x) {
   Value e = mul(hxs, arith::DivFOp::create(b, sub(r1, t),
                                            fma(neg(r), t, c(6.0))));
   Value ki = arith::FPToSIOp::create(b, i64, kf);
-  // r 2^k: k added to the exponent field
-  auto scale = [&](Value y) {
-    return dbl(arith::AddIOp::create(b, bits(y),
-                                     arith::ShLIOp::create(b, ki, ci(52))));
-  };
   // fdlibm's reconstructions are 2^k ((1 - 2^-k) - (e2 - r)), e2 = (r (e -
   // c) - c) - hxs (for k 0, -1, 1 and below 20: with 64-bit fields 1 - 2^-k
   // is exact up to k = 52, and the same for k = 0 and from -58, whose
@@ -980,7 +1069,8 @@ static Value expm1F64(ImplicitLocOpBuilder &b, Value x) {
       fcmp(arith::CmpFPredicate::OLT, r, c(-0.25)));
   Value f = sel(oneLow, c(0.5), neg(e2s));
   Value g = sel(oneLow, neg(e2), tk);
-  Value res = scale(add(add(r, f), g));
+  // r 2^k: k added to the exponent field
+  Value res = scaleByPow2(add(add(r, f), g), ki);
   res = sel(fcmp(arith::CmpFPredicate::OLT, math::AbsFOp::create(b, x),
                  c(0x1p-54)),
             x, res);
@@ -999,27 +1089,8 @@ static Value expm1F64(ImplicitLocOpBuilder &b, Value x) {
 /// -1 gives -inf, below -1 and NaN the default NaN (as log of 1 + x did),
 /// +inf itself, |x| below 2^-54 x (and -0 -0). Not log(1 + x) with Kahan's
 /// log(u) x / (u - 1) below 1/2: one division of doubles fewer.
-static Value log1pF64(ImplicitLocOpBuilder &b, Value x) {
-  Type f64 = b.getF64Type(), i64 = b.getI64Type(), f32 = b.getF32Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v));
-  };
-  auto ci = [&](int64_t v) { return arith::ConstantIntOp::create(b, i64, v); };
-  auto add = [&](Value u, Value v) { return arith::AddFOp::create(b, u, v); };
-  auto sub = [&](Value u, Value v) { return arith::SubFOp::create(b, u, v); };
-  auto mul = [&](Value u, Value v) { return arith::MulFOp::create(b, u, v); };
-  auto fma = [&](Value u, Value v, Value w) -> Value {
-    return f64Fma(b, u, v, w);
-  };
-  auto sel = [&](Value cnd, Value u, Value v) {
-    return arith::SelectOp::create(b, cnd, u, v);
-  };
-  auto fcmp = [&](arith::CmpFPredicate p, Value u, Value v) {
-    return arith::CmpFOp::create(b, p, u, v);
-  };
-  auto icmp = [&](arith::CmpIPredicate p, Value u, Value v) {
-    return arith::CmpIOp::create(b, p, u, v);
-  };
+Value F64Expansion::log1pDirect(Value x) {
+  Type f32 = b.getF32Type();
   Value u = add(c(1.0), x);
   Value bu = arith::BitcastOp::create(b, i64, u);
   Value hu = arith::ShRUIOp::create(b, bu, ci(32));
@@ -1051,16 +1122,7 @@ static Value log1pF64(ImplicitLocOpBuilder &b, Value x) {
   f = sel(near, x, f);
   k = sel(near, ci(0), k);
   cu = sel(near, c(0.0), cu);
-  Value sv = arith::DivFOp::create(b, f, add(c(2.0), f));
-  Value z = mul(sv, sv), w = mul(z, z);
-  Value t1 = mul(w, fma(w, fma(w, c(1.531383769920937332e-01),
-                               c(2.222219843214978396e-01)),
-                        c(3.999999999940941908e-01)));
-  Value t2 = mul(z, fma(w, fma(w, fma(w, c(1.479819860511658591e-01),
-                                      c(1.818357216161805012e-01)),
-                               c(2.857142874366239149e-01)),
-                        c(6.666666666666735130e-01)));
-  Value r = add(t2, t1);
+  auto [sv, r] = logRational(f);
   Value dk = arith::SIToFPOp::create(b, f64, k);
   Value hfsq = mul(mul(c(0.5), f), f);
   Value res = sub(mul(dk, c(6.93147180369123816490e-01)),
@@ -1161,7 +1223,7 @@ static LogicalResult rewriteAccurateM1(OpTy op, PatternRewriter &rewriter) {
     (void)small;
     if (type.isF64() && expm1F64Direct) {
       ImplicitLocOpBuilder ib(loc, rewriter);
-      r = expm1F64(ib, x);
+      r = F64Expansion(ib).expm1Direct(x);
     } else {
       r = accurateExpM1(rewriter, loc, x,
                         math::ExpOp::create(rewriter, loc, x));
@@ -1169,7 +1231,7 @@ static LogicalResult rewriteAccurateM1(OpTy op, PatternRewriter &rewriter) {
   } else if (type.isF64() && log1pF64Direct) {
     (void)small;
     ImplicitLocOpBuilder ib(loc, rewriter);
-    r = log1pF64(ib, x);
+    r = F64Expansion(ib).log1pDirect(x);
   } else {
     Value u = arith::AddFOp::create(rewriter, loc, one, x);
     Value lu = math::LogOp::create(rewriter, loc, u);
@@ -1353,54 +1415,7 @@ static const uint64_t twoOverPiWords[20] = {
 /// bits below, past one half less one (n + 1), normalized to two doubles
 /// times pi/2 in two parts (the product's error by an fma). In an scf.if: a
 /// SIMD group with no such lane runs none of it.
-static std::tuple<Value, Value, Value> remPio2F64(ImplicitLocOpBuilder &b,
-                                                  Value x) {
-  Type f64 = b.getF64Type(), i64 = b.getI64Type(), i1 = b.getI1Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v)).getResult();
-  };
-  auto ci = [&](int64_t v) {
-    return arith::ConstantIntOp::create(b, i64, v).getResult();
-  };
-  auto add = [&](Value u, Value v) {
-    return arith::AddFOp::create(b, u, v).getResult();
-  };
-  auto sub = [&](Value u, Value v) {
-    return arith::SubFOp::create(b, u, v).getResult();
-  };
-  auto mul = [&](Value u, Value v) {
-    return arith::MulFOp::create(b, u, v).getResult();
-  };
-  auto sel = [&](Value cnd, Value u, Value v) {
-    return arith::SelectOp::create(b, cnd, u, v).getResult();
-  };
-  auto iadd = [&](Value u, Value v) {
-    return arith::AddIOp::create(b, u, v).getResult();
-  };
-  auto isub = [&](Value u, Value v) {
-    return arith::SubIOp::create(b, u, v).getResult();
-  };
-  auto iand = [&](Value u, Value v) {
-    return arith::AndIOp::create(b, u, v).getResult();
-  };
-  auto ior = [&](Value u, Value v) {
-    return arith::OrIOp::create(b, u, v).getResult();
-  };
-  auto shl = [&](Value u, Value v) {
-    return arith::ShLIOp::create(b, u, v).getResult();
-  };
-  auto shr = [&](Value u, Value v) {
-    return arith::ShRUIOp::create(b, u, v).getResult();
-  };
-  auto icmp = [&](arith::CmpIPredicate p, Value u, Value v) {
-    return arith::CmpIOp::create(b, p, u, v).getResult();
-  };
-  auto bits = [&](Value v) {
-    return arith::BitcastOp::create(b, i64, v).getResult();
-  };
-  auto dbl = [&](Value v) {
-    return arith::BitcastOp::create(b, f64, v).getResult();
-  };
+std::tuple<Value, Value, Value> F64Expansion::remPio2(Value x) {
   Value a = math::AbsFOp::create(b, x);
   Value neg = icmp(arith::CmpIPredicate::slt, bits(x), ci(0));
   Value large = arith::CmpFOp::create(b, arith::CmpFPredicate::UGE, a,
@@ -1459,7 +1474,6 @@ static std::tuple<Value, Value, Value> remPio2F64(ImplicitLocOpBuilder &b,
     Value nl = shl(flo, sh);
     Value h53 = shr(nh, ci(11));
     Value rest = ior(shl(iand(nh, ci(0x7ff)), ci(53)), shr(nl, ci(11)));
-    auto pow2 = [&](Value e) { return dbl(shl(iadd(e, ci(1023)), ci(52))); };
     Value hi = mul(arith::UIToFPOp::create(b, f64, h53),
                    pow2(isub(ci(-53), sh)));
     Value lo = mul(arith::UIToFPOp::create(b, f64, rest),
@@ -1497,7 +1511,6 @@ static std::tuple<Value, Value, Value> remPio2F64(ImplicitLocOpBuilder &b,
     Value n = arith::FPToSIOp::create(b, i64, fn);
     scf::YieldOp::create(b, ValueRange{y0, y1, n});
   }
-  (void)i1;
   Value y0 = ifOp.getResult(0), y1 = ifOp.getResult(1), n = ifOp.getResult(2);
   y0 = sel(neg, arith::NegFOp::create(b, y0).getResult(), y0);
   y1 = sel(neg, arith::NegFOp::create(b, y1).getResult(), y1);
@@ -1507,13 +1520,7 @@ static std::tuple<Value, Value, Value> remPio2F64(ImplicitLocOpBuilder &b,
 
 /// fdlibm's __kernel_sin(y0, y1) and FreeBSD's __kernel_cos(y0, y1) on
 /// |y0 + y1| <= pi/4 (L15-E822).
-static Value kernelSinF64(ImplicitLocOpBuilder &b, Value x, Value y) {
-  Type f64 = b.getF64Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v)).getResult();
-  };
-  auto sub = [&](Value u, Value v) { return arith::SubFOp::create(b, u, v).getResult(); };
-  auto mul = [&](Value u, Value v) { return arith::MulFOp::create(b, u, v).getResult(); };
+Value F64Expansion::kernelSin(Value x, Value y) {
   Value z = mul(x, x), v = mul(z, x);
   Value r = c(1.58969099521155010221e-10);
   for (double k : {-2.50507602534068634195e-08, 2.75573137070700676789e-06,
@@ -1523,14 +1530,7 @@ static Value kernelSinF64(ImplicitLocOpBuilder &b, Value x, Value y) {
   return sub(x, sub(sub(mul(z, sub(mul(c(0.5), y), mul(v, r))), y),
                     mul(v, c(-1.66666666666666324348e-01))));
 }
-static Value kernelCosF64(ImplicitLocOpBuilder &b, Value x, Value y) {
-  Type f64 = b.getF64Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v)).getResult();
-  };
-  auto add = [&](Value u, Value v) { return arith::AddFOp::create(b, u, v).getResult(); };
-  auto sub = [&](Value u, Value v) { return arith::SubFOp::create(b, u, v).getResult(); };
-  auto mul = [&](Value u, Value v) { return arith::MulFOp::create(b, u, v).getResult(); };
+Value F64Expansion::kernelCos(Value x, Value y) {
   Value z = mul(x, x), w = mul(z, z);
   Value r1 = f64Fma(b, z, f64Fma(b, z, c(2.48015872894767294178e-05),
                                  c(-1.38888888888741095749e-03)),
@@ -1546,27 +1546,7 @@ static Value kernelCosF64(ImplicitLocOpBuilder &b, Value x, Value y) {
 /// FreeBSD's __kernel_tan(y0, y1, odd ? -1 : 1): tan, or -1/tan for odd n;
 /// from |y| 0.6744 tan(pi/4 - y)'s identity; the two divisions (that
 /// form's and -1 / (x + r)'s) one, of operands selected (L15-E822).
-static Value kernelTanF64(ImplicitLocOpBuilder &b, Value x, Value y,
-                          Value odd) {
-  Type f64 = b.getF64Type(), i64 = b.getI64Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v)).getResult();
-  };
-  auto add = [&](Value u, Value v) { return arith::AddFOp::create(b, u, v).getResult(); };
-  auto sub = [&](Value u, Value v) { return arith::SubFOp::create(b, u, v).getResult(); };
-  auto mul = [&](Value u, Value v) { return arith::MulFOp::create(b, u, v).getResult(); };
-  auto sel = [&](Value cnd, Value u, Value v) {
-    return arith::SelectOp::create(b, cnd, u, v).getResult();
-  };
-  auto lowCleared = [&](Value v) {
-    return arith::BitcastOp::create(
-               b, f64,
-               arith::AndIOp::create(
-                   b, arith::BitcastOp::create(b, i64, v),
-                   arith::ConstantIntOp::create(
-                       b, i64, int64_t(0xffffffff00000000ULL))))
-        .getResult();
-  };
+Value F64Expansion::kernelTan(Value x, Value y, Value odd) {
   Value ax = math::AbsFOp::create(b, x);
   Value big = arith::CmpFOp::create(b, arith::CmpFPredicate::OGE, ax,
                                     c(0x1.59428p-1));
@@ -1616,17 +1596,7 @@ static Value kernelTanF64(ImplicitLocOpBuilder &b, Value x, Value y,
 /// or -1/tan); x itself for sin and tan of |x| below 2^-27 (and -0), 1 for
 /// cos; NaN for infinities and NaNs.
 template <typename OpTy>
-static LogicalResult rewriteTrigF64(OpTy op, PatternRewriter &rewriter) {
-  if (!op.getType().isF64())
-    return failure();
-  ImplicitLocOpBuilder b(op.getLoc(), rewriter);
-  Type f64 = b.getF64Type(), i64 = b.getI64Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v)).getResult();
-  };
-  auto sel = [&](Value cnd, Value u, Value v) {
-    return arith::SelectOp::create(b, cnd, u, v).getResult();
-  };
+Value F64Expansion::trig(OpTy op) {
   auto bit = [&](Value n, int64_t k) {
     return arith::CmpIOp::create(
                b, arith::CmpIPredicate::ne,
@@ -1635,13 +1605,12 @@ static LogicalResult rewriteTrigF64(OpTy op, PatternRewriter &rewriter) {
                arith::ConstantIntOp::create(b, i64, 0))
         .getResult();
   };
-  auto neg = [&](Value v) { return arith::NegFOp::create(b, v).getResult(); };
   Value x = op.getOperand();
   Value a = math::AbsFOp::create(b, x);
-  auto [y0, y1, n] = remPio2F64(b, x);
+  auto [y0, y1, n] = remPio2(x);
   Value r;
   if constexpr (std::is_same_v<OpTy, math::TanOp>) {
-    r = kernelTanF64(b, y0, y1, bit(n, 1));
+    r = kernelTan(y0, y1, bit(n, 1));
     r = sel(arith::CmpFOp::create(b, arith::CmpFPredicate::OLT, a, c(0x1p-27)),
             x, r);
   } else {
@@ -1678,15 +1647,6 @@ static LogicalResult rewriteTrigF64(OpTy op, PatternRewriter &rewriter) {
                                      2.48015872894767294178e-05,
                                      -1.38888888888741095749e-03,
                                      4.16666666666666019037e-02};
-      auto add = [&](Value u, Value w) {
-        return arith::AddFOp::create(b, u, w).getResult();
-      };
-      auto sub = [&](Value u, Value w) {
-        return arith::SubFOp::create(b, u, w).getResult();
-      };
-      auto mul = [&](Value u, Value w) {
-        return arith::MulFOp::create(b, u, w).getResult();
-      };
       Value z = mul(y0, y0);
       Value p = sel(cosK, c(cosC[0]), c(sinC[0]));
       for (int k = 1; k < 6; ++k)
@@ -1702,7 +1662,7 @@ static LogicalResult rewriteTrigF64(OpTy op, PatternRewriter &rewriter) {
                               sub(mul(z, mul(z, p)), mul(y0, y1))));
       v = sel(cosK, cosV, sinV);
     } else {
-      Value s = kernelSinF64(b, y0, y1), co = kernelCosF64(b, y0, y1);
+      Value s = kernelSin(y0, y1), co = kernelCos(y0, y1);
       v = isCos ? sel(odd, s, co) : sel(odd, co, s);
     }
     r = sel(minus, neg(v), v);
@@ -1713,8 +1673,7 @@ static LogicalResult rewriteTrigF64(OpTy op, PatternRewriter &rewriter) {
   r = sel(arith::CmpFOp::create(b, arith::CmpFPredicate::UGE, a,
                                 c(std::numeric_limits<double>::infinity())),
           c(std::numeric_limits<double>::quiet_NaN()), r);
-  rewriter.replaceOp(op, r);
-  return success();
+  return r;
 }
 
 /// pow of f64 (L15-E823; before, llvm.pow.f64 had no emulation and the
@@ -1729,39 +1688,7 @@ static LogicalResult rewriteTrigF64(OpTy op, PatternRewriter &rewriter) {
 /// y = 0 or x = 1: 1; NaN; y infinite (|x| = 1: 1); |x| zero or infinite;
 /// x negative: NaN for y not an integer, the sign for y odd; |y| above 2^64
 /// over or underflow.
-static LogicalResult rewritePowF64(math::PowFOp op, PatternRewriter &rewriter) {
-  if (!op.getType().isF64())
-    return failure();
-  ImplicitLocOpBuilder b(op.getLoc(), rewriter);
-  Type f64 = b.getF64Type(), i64 = b.getI64Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v)).getResult();
-  };
-  auto ci = [&](int64_t v) {
-    return arith::ConstantIntOp::create(b, i64, v).getResult();
-  };
-  auto add = [&](Value u, Value v) { return arith::AddFOp::create(b, u, v).getResult(); };
-  auto sub = [&](Value u, Value v) { return arith::SubFOp::create(b, u, v).getResult(); };
-  auto mul = [&](Value u, Value v) { return arith::MulFOp::create(b, u, v).getResult(); };
-  auto div = [&](Value u, Value v) { return arith::DivFOp::create(b, u, v).getResult(); };
-  auto fma = [&](Value u, Value v, Value w) -> Value { return f64Fma(b, u, v, w); };
-  auto sel = [&](Value cnd, Value u, Value v) {
-    return arith::SelectOp::create(b, cnd, u, v).getResult();
-  };
-  auto fcmp = [&](arith::CmpFPredicate p, Value u, Value v) {
-    return arith::CmpFOp::create(b, p, u, v).getResult();
-  };
-  auto icmp = [&](arith::CmpIPredicate p, Value u, Value v) {
-    return arith::CmpIOp::create(b, p, u, v).getResult();
-  };
-  auto bits = [&](Value v) { return arith::BitcastOp::create(b, i64, v).getResult(); };
-  auto dbl = [&](Value v) { return arith::BitcastOp::create(b, f64, v).getResult(); };
-  auto iadd = [&](Value u, Value v) { return arith::AddIOp::create(b, u, v).getResult(); };
-  auto isub = [&](Value u, Value v) { return arith::SubIOp::create(b, u, v).getResult(); };
-  auto iand = [&](Value u, Value v) { return arith::AndIOp::create(b, u, v).getResult(); };
-  auto ior = [&](Value u, Value v) { return arith::OrIOp::create(b, u, v).getResult(); };
-  auto shl = [&](Value u, Value v) { return arith::ShLIOp::create(b, u, v).getResult(); };
-  auto shr = [&](Value u, Value v) { return arith::ShRUIOp::create(b, u, v).getResult(); };
+Value F64Expansion::pow(math::PowFOp op) {
   auto bnot = [&](Value v) {
     return arith::XOrIOp::create(
                b, v, arith::ConstantIntOp::create(b, b.getI1Type(), 1))
@@ -1769,10 +1696,6 @@ static LogicalResult rewritePowF64(math::PowFOp op, PatternRewriter &rewriter) {
   };
   auto band = [&](Value u, Value v) { return arith::AndIOp::create(b, u, v).getResult(); };
   auto bor = [&](Value u, Value v) { return arith::OrIOp::create(b, u, v).getResult(); };
-  // a double with its low word cleared
-  auto lowCleared = [&](Value v) {
-    return dbl(iand(bits(v), ci(int64_t(0xffffffff00000000ULL))));
-  };
   const double inf = std::numeric_limits<double>::infinity();
   const double nan = std::numeric_limits<double>::quiet_NaN();
   Value x = op.getLhs(), y = op.getRhs();
@@ -1880,18 +1803,14 @@ static LogicalResult rewritePowF64(math::PowFOp op, PatternRewriter &rewriter) {
   Value ze = add(ue, ve);
   Value we = sub(ve, sub(ze, ue));
   Value tt = mul(ze, ze);
-  Value pe = c(4.13813679705723846039e-08);
-  for (double kk : {-1.65339022054652515390e-06, 6.61375632143793436117e-05,
-                    -2.77777777770155933842e-03, 1.66666666666666019037e-01})
-    pe = fma(tt, pe, c(kk));
+  Value pe = expPolynomial(tt);
   Value t1e = sub(ze, mul(tt, pe));
   Value re = sub(div(mul(ze, t1e), sub(t1e, c(2.0))), add(we, mul(ze, we)));
   Value e = sub(c(1.0), sub(re, ze));
   // e 2^n, n within [-1075, 1024], in two exact steps (e within [0.7, 1.42])
   Value ni = arith::FPToSIOp::create(b, i64, nf);
   Value n1 = arith::ShRSIOp::create(b, ni, ci(1));
-  auto pow2 = [&](Value k) { return dbl(shl(iadd(k, ci(1023)), ci(52))); };
-  Value res = mul(dbl(iadd(bits(e), shl(n1, ci(52)))), pow2(isub(ni, n1)));
+  Value res = mul(scaleByPow2(e, n1), pow2(isub(ni, n1)));
   res = sel(over, c(inf), sel(under, c(0.0), res));
   res = sel(minus, arith::NegFOp::create(b, res).getResult(), res);
 
@@ -1938,8 +1857,7 @@ static LogicalResult rewritePowF64(math::PowFOp op, PatternRewriter &rewriter) {
   res = sel(bor(fcmp(arith::CmpFPredicate::OEQ, y, c(0.0)),
                 fcmp(arith::CmpFPredicate::OEQ, x, c(1.0))),
             c(1.0), res);
-  rewriter.replaceOp(op, res);
-  return success();
+  return res;
 }
 
 /// e^(hi + lo) of f64 parts with hi + lo at most about 0 (fdlibm's e_exp.c,
@@ -1948,16 +1866,7 @@ static LogicalResult rewritePowF64(math::PowFOp op, PatternRewriter &rewriter) {
 /// bit below 2^-36 (erf's -z^2 - 9/16), so that the sum's rounding is r's,
 /// not that of an argument up to 800 (which e^ magnifies to many ulps); 2^k
 /// in two exact steps, a denormal result rounded once.
-static Value expTwoPartF64(ImplicitLocOpBuilder &b, Value hi, Value lo) {
-  Type f64 = b.getF64Type(), i64 = b.getI64Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v)).getResult();
-  };
-  auto ci = [&](int64_t v) { return arith::ConstantIntOp::create(b, i64, v).getResult(); };
-  auto add = [&](Value u, Value v) { return arith::AddFOp::create(b, u, v).getResult(); };
-  auto sub = [&](Value u, Value v) { return arith::SubFOp::create(b, u, v).getResult(); };
-  auto mul = [&](Value u, Value v) { return arith::MulFOp::create(b, u, v).getResult(); };
-  auto dbl = [&](Value v) { return arith::BitcastOp::create(b, f64, v).getResult(); };
+Value F64Expansion::expTwoPart(Value hi, Value lo) {
   Value s = add(hi, lo);
   s = arith::SelectOp::create(
       b, arith::CmpFOp::create(b, arith::CmpFPredicate::OLT, s, c(-1000.0)),
@@ -1967,10 +1876,7 @@ static Value expTwoPartF64(ImplicitLocOpBuilder &b, Value hi, Value lo) {
   Value l = mul(k, c(1.90821492927058770002e-10));
   Value r = sub(h, l);
   Value t = mul(r, r);
-  Value p = c(4.13813679705723846039e-08);
-  for (double coef : {-1.65339022054652515390e-06, 6.61375632143793436117e-05,
-                      -2.77777777770155933842e-03, 1.66666666666666019037e-01})
-    p = f64Fma(b, t, p, c(coef));
+  Value p = expPolynomial(t);
   Value cc = sub(r, mul(t, p));
   Value y = sub(c(1.0), sub(sub(l, arith::DivFOp::create(b, mul(r, cc),
                                                           sub(c(2.0), cc))),
@@ -1978,10 +1884,7 @@ static Value expTwoPartF64(ImplicitLocOpBuilder &b, Value hi, Value lo) {
   Value ki = arith::FPToSIOp::create(b, i64, k);
   Value k1 = arith::ShRSIOp::create(b, ki, ci(1));
   Value k2 = arith::SubIOp::create(b, ki, k1);
-  Value scaled = dbl(arith::AddIOp::create(
-      b, arith::BitcastOp::create(b, i64, y), arith::ShLIOp::create(b, k1, ci(52))));
-  return mul(scaled, dbl(arith::ShLIOp::create(
-                         b, arith::AddIOp::create(b, k2, ci(1023)), ci(52))));
+  return mul(scaleByPow2(y, k1), pow2(k2));
 }
 
 /// erf and erfc of f64 (L15-E824; before, math.erf and math.erfc of f64
@@ -1996,22 +1899,8 @@ static Value expTwoPartF64(ImplicitLocOpBuilder &b, Value hi, Value lo) {
 /// or 1 + erx + P/Q, r / |x| or 2 - r / |x|, 2 below -6, 0 from 28). Tiny x:
 /// x + efx x (erf), 1 - x (erfc); NaNs themselves.
 template <typename OpTy>
-static LogicalResult rewriteErfF64(OpTy op, PatternRewriter &rewriter) {
-  if (!op.getType().isF64())
-    return failure();
+Value F64Expansion::erf(OpTy op) {
   constexpr bool isErfc = std::is_same_v<OpTy, math::ErfcOp>;
-  ImplicitLocOpBuilder b(op.getLoc(), rewriter);
-  Type f64 = b.getF64Type(), i64 = b.getI64Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v)).getResult();
-  };
-  auto add = [&](Value u, Value v) { return arith::AddFOp::create(b, u, v).getResult(); };
-  auto sub = [&](Value u, Value v) { return arith::SubFOp::create(b, u, v).getResult(); };
-  auto mul = [&](Value u, Value v) { return arith::MulFOp::create(b, u, v).getResult(); };
-  auto div = [&](Value u, Value v) { return arith::DivFOp::create(b, u, v).getResult(); };
-  auto sel = [&](Value cnd, Value u, Value v) {
-    return arith::SelectOp::create(b, cnd, u, v).getResult();
-  };
   auto lt = [&](Value u, double v) {
     return arith::CmpFOp::create(b, arith::CmpFPredicate::OLT, u, c(v)).getResult();
   };
@@ -2063,14 +1952,10 @@ static LogicalResult rewriteErfF64(OpTy op, PatternRewriter &rewriter) {
     pd = f64Fma(b, pd, t, coef(den[0][i], den[1][i], den[2][i], den[3][i]));
   Value q = div(pn, pd);
   // the tail's r = e^(-z^2 - 0.5625 + (z - |x|)(z + |x|) + R/S)
-  Value z = arith::BitcastOp::create(
-      b, f64,
-      arith::AndIOp::create(b, arith::BitcastOp::create(b, i64, a),
-                            arith::ConstantIntOp::create(
-                                b, i64, int64_t(0xffffffff00000000ULL))));
+  Value z = lowCleared(a);
   Value hi = sub(arith::NegFOp::create(b, mul(z, z)).getResult(), c(0.5625));
   Value lo = add(mul(sub(z, a), add(z, a)), q);
-  Value rt = div(expTwoPartF64(b, hi, lo), a);
+  Value rt = div(expTwoPart(hi, lo), a);
   const double erx = 8.45062911510467529297e-01;
   Value res;
   if constexpr (!isErfc) {
@@ -2096,8 +1981,13 @@ static LogicalResult rewriteErfF64(OpTy op, PatternRewriter &rewriter) {
     res = sel(lt(a, 0x1p-56), sub(c(1.0), x), res);
   }
   res = sel(arith::CmpFOp::create(b, arith::CmpFPredicate::UNO, x, x), x, res);
-  rewriter.replaceOp(op, res);
-  return success();
+  return res;
+}
+
+/// A fixed 1-D vector of at most 16 f64, which the patterns below unroll.
+static bool isSmallF64Vector(VectorType vt) {
+  return vt.getRank() == 1 && !vt.isScalable() &&
+         vt.getElementType().isF64() && vt.getNumElements() <= 16;
 }
 
 /// vector.reduction of a 1-D vector of f64 as its scalar operations in
@@ -2109,8 +1999,7 @@ struct UnrollVectorF64Reduction : public OpRewritePattern<vector::ReductionOp> {
   LogicalResult matchAndRewrite(vector::ReductionOp op,
                                 PatternRewriter &rewriter) const override {
     VectorType vt = op.getSourceVectorType();
-    if (vt.getRank() != 1 || vt.isScalable() || !vt.getElementType().isF64() ||
-        vt.getNumElements() > 16)
+    if (!isSmallF64Vector(vt))
       return failure();
     Location loc = op.getLoc();
     auto combine = [&](Value a, Value b) -> Value {
@@ -2161,8 +2050,7 @@ struct UnrollVectorF64Math : public RewritePattern {
         !op->hasTrait<OpTrait::Elementwise>())
       return failure();
     auto vt = dyn_cast<VectorType>(op->getResult(0).getType());
-    if (!vt || vt.getRank() != 1 || vt.isScalable() ||
-        !vt.getElementType().isF64() || vt.getNumElements() > 16)
+    if (!vt || !isSmallF64Vector(vt))
       return failure();
     for (Value o : op->getOperands()) {
       auto ot = dyn_cast<VectorType>(o.getType());
@@ -2194,20 +2082,7 @@ struct UnrollVectorF64Math : public RewritePattern {
 /// division, its operands selected), with atan's value at 0.5, 1, 1.5 or
 /// inf in two parts; the reconstruction hi - ((r S - lo) - r) is fdlibm's
 /// r - r S where hi and lo are 0 (L15-E821).
-static Value atanF64(ImplicitLocOpBuilder &b, Value a) {
-  Type f64 = b.getF64Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v));
-  };
-  auto add = [&](Value u, Value v) { return arith::AddFOp::create(b, u, v); };
-  auto sub = [&](Value u, Value v) { return arith::SubFOp::create(b, u, v); };
-  auto mul = [&](Value u, Value v) { return arith::MulFOp::create(b, u, v); };
-  auto fma = [&](Value u, Value v, Value w) -> Value {
-    return f64Fma(b, u, v, w);
-  };
-  auto sel = [&](Value cnd, Value u, Value v) {
-    return arith::SelectOp::create(b, cnd, u, v);
-  };
+Value F64Expansion::atanOfAbs(Value a) {
   auto lt = [&](Value u, double v) {
     return arith::CmpFOp::create(b, arith::CmpFPredicate::OLT, u, c(v));
   };
@@ -2246,15 +2121,7 @@ static Value atanF64(ImplicitLocOpBuilder &b, Value a) {
 
 /// asin's and acos's rational R(t) = p(t) / q(t) of fdlibm (e_asin.c's pS
 /// and qS): its dividend and divisor.
-static std::pair<Value, Value> asinRationalF64(ImplicitLocOpBuilder &b,
-                                               Value t) {
-  Type f64 = b.getF64Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v));
-  };
-  auto fma = [&](Value u, Value v, Value w) -> Value {
-    return f64Fma(b, u, v, w);
-  };
+std::pair<Value, Value> F64Expansion::asinRational(Value t) {
   Value p = c(3.47933107596021167570e-05);
   for (double v : {7.91534994289814532176e-04, -4.00555345006794114027e-02,
                    2.01212532134862925881e-01, -3.25565818622400915405e-01,
@@ -2284,36 +2151,10 @@ static std::pair<Value, Value> asinRationalF64(ImplicitLocOpBuilder &b,
 ///           s's high word; 1 0, -1 pi, NaN past 1.
 /// One R division each (its argument selected), and sqrt of the far one.
 template <typename OpTy>
-static LogicalResult rewriteInverseTrigF64(OpTy op, PatternRewriter &rewriter) {
-  if (!op.getType().isF64())
-    return failure();
-  ImplicitLocOpBuilder b(op.getLoc(), rewriter);
-  Type f64 = b.getF64Type(), i64 = b.getI64Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v));
-  };
-  auto add = [&](Value u, Value v) { return arith::AddFOp::create(b, u, v); };
-  auto sub = [&](Value u, Value v) { return arith::SubFOp::create(b, u, v); };
-  auto mul = [&](Value u, Value v) { return arith::MulFOp::create(b, u, v); };
-  auto div = [&](Value u, Value v) { return arith::DivFOp::create(b, u, v); };
-  auto sel = [&](Value cnd, Value u, Value v) {
-    return arith::SelectOp::create(b, cnd, u, v);
-  };
-  auto fcmp = [&](arith::CmpFPredicate p, Value u, Value v) {
-    return arith::CmpFOp::create(b, p, u, v);
-  };
+Value F64Expansion::inverseTrig(OpTy op) {
   auto abs = [&](Value v) { return math::AbsFOp::create(b, v); };
   auto copysign = [&](Value m, Value s) {
     return math::CopySignOp::create(b, m, s);
-  };
-  // s with its low word cleared (fdlibm's SET_LOW_WORD(df, 0))
-  auto highWord = [&](Value v) {
-    return arith::BitcastOp::create(
-        b, f64,
-        arith::AndIOp::create(
-            b, arith::BitcastOp::create(b, i64, v),
-            arith::ConstantIntOp::create(b, i64,
-                                         int64_t(0xffffffff00000000ULL))));
   };
   const double pio2Hi = 1.57079632679489655800e+00,
                pio2Lo = 6.12323399573676603587e-17,
@@ -2324,7 +2165,7 @@ static LogicalResult rewriteInverseTrigF64(OpTy op, PatternRewriter &rewriter) {
   Value r;
   if constexpr (std::is_same_v<OpTy, math::AtanOp>) {
     Value x = op.getOperand();
-    r = copysign(atanF64(b, abs(x)), x);
+    r = copysign(atanOfAbs(abs(x)), x);
     r = sel(fcmp(arith::CmpFPredicate::UNO, x, x), x, r);
   } else if constexpr (std::is_same_v<OpTy, math::Atan2Op>) {
     Value y = op.getLhs(), x = op.getRhs();
@@ -2347,7 +2188,7 @@ static LogicalResult rewriteInverseTrigF64(OpTy op, PatternRewriter &rewriter) {
         b, xNeg,
         arith::CmpIOp::create(b, arith::CmpIPredicate::slt, k,
                               arith::ConstantIntOp::create(b, i64, -60)));
-    Value z = atanF64(b, abs(div(y, x)));
+    Value z = atanOfAbs(abs(div(y, x)));
     z = sel(far, c(pio2Hi + 0.5 * piLo), sel(tinyNeg, c(0.0), z));
     // quadrants (far: as for x > 0)
     Value left = arith::AndIOp::create(
@@ -2390,10 +2231,11 @@ static LogicalResult rewriteInverseTrigF64(OpTy op, PatternRewriter &rewriter) {
     Value small = fcmp(arith::CmpFPredicate::OLT, a, c(0.5));
     // the rational's argument: x^2 below 1/2, (1 - |x|) / 2 from it
     Value t = sel(small, mul(x, x), mul(c(0.5), sub(c(1.0), a)));
-    auto [p, q] = asinRationalF64(b, t);
+    auto [p, q] = asinRational(t);
     Value rr = div(p, q);
     Value s = math::SqrtOp::create(b, t);
-    Value df = highWord(s);
+    // s with its low word cleared (fdlibm's SET_LOW_WORD(df, 0))
+    Value df = lowCleared(s);
     // (t - df^2) / (s + df): what s lacks below its high word
     Value cc = div(sub(t, mul(df, df)), add(s, df));
     if constexpr (std::is_same_v<OpTy, math::AsinOp>) {
@@ -2425,8 +2267,7 @@ static LogicalResult rewriteInverseTrigF64(OpTy op, PatternRewriter &rewriter) {
       r = sel(fcmp(arith::CmpFPredicate::UNO, x, x), x, r);
     }
   }
-  rewriter.replaceOp(op, r);
-  return success();
+  return r;
 }
 
 /// asinh, acosh, atanh and cbrt of f64 (L15-E820; before, none lowered):
@@ -2446,26 +2287,7 @@ static LogicalResult rewriteInverseTrigF64(OpTy op, PatternRewriter &rewriter) {
 ///           from zero to 23 bits, and a Newton step to 53 (within 0.667
 ///           ulp); zeros, infinities and NaNs themselves.
 template <typename OpTy>
-static LogicalResult rewriteInverseHyperbolicF64(OpTy op,
-                                                 PatternRewriter &rewriter) {
-  if (!op.getType().isF64())
-    return failure();
-  ImplicitLocOpBuilder b(op.getLoc(), rewriter);
-  Type f64 = b.getF64Type(), i64 = b.getI64Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v));
-  };
-  auto ci = [&](int64_t v) { return arith::ConstantIntOp::create(b, i64, v); };
-  auto add = [&](Value u, Value v) { return arith::AddFOp::create(b, u, v); };
-  auto sub = [&](Value u, Value v) { return arith::SubFOp::create(b, u, v); };
-  auto mul = [&](Value u, Value v) { return arith::MulFOp::create(b, u, v); };
-  auto div = [&](Value u, Value v) { return arith::DivFOp::create(b, u, v); };
-  auto sel = [&](Value cnd, Value u, Value v) {
-    return arith::SelectOp::create(b, cnd, u, v);
-  };
-  auto fcmp = [&](arith::CmpFPredicate p, Value u, Value v) {
-    return arith::CmpFOp::create(b, p, u, v);
-  };
+Value F64Expansion::inverseHyperbolic(OpTy op) {
   auto log1p = [&](Value v) { return math::Log1pOp::create(b, v); };
   auto sqrt = [&](Value v) { return math::SqrtOp::create(b, v); };
   Value x = op.getOperand();
@@ -2496,8 +2318,6 @@ static LogicalResult rewriteInverseHyperbolicF64(OpTy op,
     r = sel(fcmp(arith::CmpFPredicate::OLT, a, c(0x1p-28)), x, r);
   } else {
     static_assert(std::is_same_v<OpTy, math::CbrtOp>);
-    auto bits = [&](Value v) { return arith::BitcastOp::create(b, i64, v); };
-    auto dbl = [&](Value v) { return arith::BitcastOp::create(b, f64, v); };
     Value bx = bits(x);
     Value sign = arith::AndIOp::create(b, bx, ci(INT64_MIN));
     // (a denormal scaled by 2^54, its high word's third less 18 << 20)
@@ -2531,12 +2351,9 @@ static LogicalResult rewriteInverseHyperbolicF64(OpTy op,
     r = sel(fcmp(arith::CmpFPredicate::UEQ, a,
                  c(std::numeric_limits<double>::infinity())),
             x, r);
-    rewriter.replaceOp(op, r);
-    return success();
+    return r;
   }
-  r = sel(fcmp(arith::CmpFPredicate::UNO, x, x), x, r);
-  rewriter.replaceOp(op, r);
-  return success();
+  return sel(fcmp(arith::CmpFPredicate::UNO, x, x), x, r);
 }
 
 /// math.erfc of f32: upstream's approximation (PolynomialApproximation.cpp,
@@ -2618,26 +2435,7 @@ static LogicalResult rewriteErfc(math::ErfcOp op, PatternRewriter &rewriter) {
 /// times 2^k as two powers of two (each normal; the product rounds once
 /// where it is denormal). x is clamped to [-746, 710] first (by compares
 /// that keep a NaN), beyond which the result is 0 or infinite anyway.
-static LogicalResult rewriteExpF64(math::ExpOp op, PatternRewriter &rewriter) {
-  if (!op.getType().isF64())
-    return failure();
-  ImplicitLocOpBuilder b(op.getLoc(), rewriter);
-  Type f64 = b.getF64Type(), i64 = b.getI64Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v));
-  };
-  auto ci = [&](int64_t v) {
-    return arith::ConstantIntOp::create(b, i64, v);
-  };
-  auto add = [&](Value x, Value y) { return arith::AddFOp::create(b, x, y); };
-  auto sub = [&](Value x, Value y) { return arith::SubFOp::create(b, x, y); };
-  auto mul = [&](Value x, Value y) { return arith::MulFOp::create(b, x, y); };
-  auto fma = [&](Value x, Value y, Value z) -> Value {
-    return f64Fma(b, x, y, z);
-  };
-  auto sel = [&](Value cnd, Value x, Value y) {
-    return arith::SelectOp::create(b, cnd, x, y);
-  };
+Value F64Expansion::exp(math::ExpOp op) {
   Value x = op.getOperand();
   x = sel(arith::CmpFOp::create(b, arith::CmpFPredicate::OGT, x, c(710.0)),
           c(710.0), x);
@@ -2648,10 +2446,7 @@ static LogicalResult rewriteExpF64(math::ExpOp op, PatternRewriter &rewriter) {
   Value lo = mul(k, c(1.90821492927058770002e-10));
   Value r = sub(hi, lo);
   Value t = mul(r, r);
-  Value p = c(4.13813679705723846039e-08);
-  for (double coef : {-1.65339022054652515390e-06, 6.61375632143793436117e-05,
-                      -2.77777777770155933842e-03, 1.66666666666666019037e-01})
-    p = fma(t, p, c(coef));
+  Value p = expPolynomial(t);
   Value cc = sub(r, mul(t, p));
   Value y = sub(c(1.0), sub(sub(lo, arith::DivFOp::create(
                                        b, mul(r, cc), sub(c(2.0), cc))),
@@ -2660,22 +2455,13 @@ static LogicalResult rewriteExpF64(math::ExpOp op, PatternRewriter &rewriter) {
   Value ki = arith::FPToSIOp::create(b, i64, k);
   Value k1 = arith::ShRSIOp::create(b, ki, ci(1));
   Value k2 = arith::SubIOp::create(b, ki, k1);
-  auto pow2 = [&](Value e) {
-    return arith::BitcastOp::create(
-        b, f64,
-        arith::ShLIOp::create(b, arith::AddIOp::create(b, e, ci(1023)), ci(52)));
-  };
   // y 2^k1 is exact and normal (y within [0.7, 1.42], k1 within [-538,
   // 512]): k1 added to y's exponent field, one integer addition for a double
   // multiplication; a NaN x keeps y (L15-E326)
-  Value scaled = arith::BitcastOp::create(
-      b, f64,
-      arith::AddIOp::create(b, arith::BitcastOp::create(b, i64, y),
-                            arith::ShLIOp::create(b, k1, ci(52))));
+  Value scaled = scaleByPow2(y, k1);
   scaled = sel(arith::CmpFOp::create(b, arith::CmpFPredicate::UNO, y, y), y,
                scaled);
-  rewriter.replaceOp(op, mul(scaled, pow2(k2)));
-  return success();
+  return mul(scaled, pow2(k2));
 }
 
 /// math.log of f64: fdlibm's e_log.c in double and integer operations
@@ -2685,31 +2471,7 @@ static LogicalResult rewriteExpF64(math::ExpOp op, PatternRewriter &rewriter) {
 /// form without f^2 / 2 that fdlibm takes near the interval's ends (both
 /// computed, one selected); +0 / -0 give -inf, negative values NaN, +inf
 /// itself, NaN NaN.
-static LogicalResult rewriteLogF64(math::LogOp op, PatternRewriter &rewriter) {
-  if (!op.getType().isF64())
-    return failure();
-  ImplicitLocOpBuilder b(op.getLoc(), rewriter);
-  Type f64 = b.getF64Type(), i64 = b.getI64Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v));
-  };
-  auto ci = [&](int64_t v) { return arith::ConstantIntOp::create(b, i64, v); };
-  auto add = [&](Value x, Value y) { return arith::AddFOp::create(b, x, y); };
-  auto sub = [&](Value x, Value y) { return arith::SubFOp::create(b, x, y); };
-  auto mul = [&](Value x, Value y) { return arith::MulFOp::create(b, x, y); };
-  auto fma = [&](Value x, Value y, Value z) -> Value {
-    return f64Fma(b, x, y, z);
-  };
-  auto sel = [&](Value cnd, Value x, Value y) {
-    return arith::SelectOp::create(b, cnd, x, y);
-  };
-  auto icmp = [&](arith::CmpIPredicate p, Value x, Value y) {
-    return arith::CmpIOp::create(b, p, x, y);
-  };
-  auto fcmp = [&](arith::CmpFPredicate p, Value x, Value y) {
-    return arith::CmpFOp::create(b, p, x, y);
-  };
-  auto bits = [&](Value v) { return arith::BitcastOp::create(b, i64, v); };
+Value F64Expansion::log(math::LogOp op) {
   Value x = op.getOperand();
   // denormals scaled by 2^54
   Value tiny = fcmp(arith::CmpFPredicate::OLT, x, c(0x1p-1022));
@@ -2731,16 +2493,7 @@ static LogicalResult rewriteLogF64(math::LogOp op, PatternRewriter &rewriter) {
                            arith::AndIOp::create(b, bx, ci(0xffffffff))));
   k = arith::AddIOp::create(b, k, arith::ShRUIOp::create(b, i, ci(20)));
   Value f = sub(x3, c(1.0));
-  Value sv = arith::DivFOp::create(b, f, add(c(2.0), f));
-  Value z = mul(sv, sv), w = mul(z, z);
-  Value t1 = mul(w, fma(w, fma(w, c(1.531383769920937332e-01),
-                               c(2.222219843214978396e-01)),
-                        c(3.999999999940941908e-01)));
-  Value t2 = mul(z, fma(w, fma(w, fma(w, c(1.479819860511658591e-01),
-                                      c(1.818357216161805012e-01)),
-                               c(2.857142874366239149e-01)),
-                        c(6.666666666666735130e-01)));
-  Value r = add(t2, t1);
+  auto [sv, r] = logRational(f);
   Value dk = arith::SIToFPOp::create(b, f64, k);
   Value hiPart = mul(dk, c(6.93147180369123816490e-01));
   Value loPart = mul(dk, c(1.90821492927058770002e-10));
@@ -2751,15 +2504,7 @@ static LogicalResult rewriteLogF64(math::LogOp op, PatternRewriter &rewriter) {
       b, arith::SubIOp::create(b, hx, ci(0x6147a)),
       arith::SubIOp::create(b, ci(0x6b851), hx));
   Value res = sel(icmp(arith::CmpIPredicate::sgt, ij, ci(0)), a, bb);
-  // specials
-  Value inf = c(std::numeric_limits<double>::infinity());
-  res = sel(fcmp(arith::CmpFPredicate::OEQ, x, inf), inf, res);
-  res = sel(fcmp(arith::CmpFPredicate::OEQ, x, c(0.0)),
-            c(-std::numeric_limits<double>::infinity()), res);
-  res = sel(fcmp(arith::CmpFPredicate::ULT, x, c(0.0)),
-            c(std::numeric_limits<double>::quiet_NaN()), res);
-  rewriter.replaceOp(op, res);
-  return success();
+  return logSpecials(x, res);
 }
 
 /// exp2, log2, log10, cosh, sinh and tanh of f64 from the f64 exp, log and
@@ -2777,32 +2522,10 @@ static LogicalResult rewriteLogF64(math::LogOp op, PatternRewriter &rewriter) {
 ///   tanh x = 1 - 2 / (t + 2) from |x| = 1, t / (t + 2) below, t =
 ///     expm1(2|x|); a - a^3/3 + 2a^5/15 below 2^-9, 1 from 22, with x's sign.
 template <typename OpTy>
-static LogicalResult rewriteF64Function(OpTy op, PatternRewriter &rewriter) {
-  if (!op.getType().isF64())
-    return failure();
-  ImplicitLocOpBuilder b(op.getLoc(), rewriter);
-  Type f64 = b.getF64Type(), i64 = b.getI64Type();
-  auto c = [&](double v) {
-    return arith::ConstantOp::create(b, f64, b.getF64FloatAttr(v));
-  };
-  auto ci = [&](int64_t v) { return arith::ConstantIntOp::create(b, i64, v); };
-  auto add = [&](Value x, Value y) { return arith::AddFOp::create(b, x, y); };
-  auto sub = [&](Value x, Value y) { return arith::SubFOp::create(b, x, y); };
-  auto mul = [&](Value x, Value y) { return arith::MulFOp::create(b, x, y); };
-  auto div = [&](Value x, Value y) { return arith::DivFOp::create(b, x, y); };
-  auto fma = [&](Value x, Value y, Value z) {
+Value F64Expansion::fromExpLog(OpTy op) {
+  // (a fused multiply-add proper, not f64Fma's)
+  auto fmaOp = [&](Value x, Value y, Value z) -> Value {
     return math::FmaOp::create(b, x, y, z);
-  };
-  auto sel = [&](Value cnd, Value x, Value y) {
-    return arith::SelectOp::create(b, cnd, x, y);
-  };
-  auto fcmp = [&](arith::CmpFPredicate p, Value x, Value y) {
-    return arith::CmpFOp::create(b, p, x, y);
-  };
-  auto pow2 = [&](Value e) {
-    return arith::BitcastOp::create(
-        b, f64,
-        arith::ShLIOp::create(b, arith::AddIOp::create(b, e, ci(1023)), ci(52)));
   };
   Value x = op.getOperand();
   Value r;
@@ -2814,18 +2537,15 @@ static LogicalResult rewriteF64Function(OpTy op, PatternRewriter &rewriter) {
     Value ln2 = c(0x1.62e42fefa39efp-1);
     Value hi = mul(rr, ln2);
     // r ln 2 - hi: fma's exact remainder plus r times ln 2's own error
-    Value lo = add(fma(rr, ln2, arith::NegFOp::create(b, hi)),
+    Value lo = add(fmaOp(rr, ln2, arith::NegFOp::create(b, hi)),
                    mul(rr, c(2.319046813846299558e-17)));
     Value e = math::ExpOp::create(b, hi);
-    e = fma(e, lo, e);
+    e = fmaOp(e, lo, e);
     Value ki = arith::FPToSIOp::create(b, i64, k);
     Value k1 = arith::ShRSIOp::create(b, ki, ci(1));
     // e 2^k1 exact and normal (e within [0.7, 1.42], k1 within [-540,
     // 515]): on the exponent field, as in exp (L15-E326)
-    Value scaled = arith::BitcastOp::create(
-        b, f64,
-        arith::AddIOp::create(b, arith::BitcastOp::create(b, i64, e),
-                              arith::ShLIOp::create(b, k1, ci(52))));
+    Value scaled = scaleByPow2(e, k1);
     scaled = sel(fcmp(arith::CmpFPredicate::UNO, e, e), e, scaled);
     r = mul(scaled, pow2(arith::SubIOp::create(b, ki, k1)));
   } else if constexpr (std::is_same_v<OpTy, math::Log2Op> ||
@@ -2846,17 +2566,12 @@ static LogicalResult rewriteF64Function(OpTy op, PatternRewriter &rewriter) {
     Value dk = arith::SIToFPOp::create(b, f64, k);
     Value lm = math::LogOp::create(b, m);
     if constexpr (std::is_same_v<OpTy, math::Log2Op>)
-      r = fma(lm, c(1.4426950408889634), dk);
+      r = fmaOp(lm, c(1.4426950408889634), dk);
     else
       r = add(mul(dk, c(0.30102999566398120)),
-              fma(lm, c(0.43429448190325182),
-                  mul(dk, c(-2.8037281277851704e-18))));
-    Value inf = c(std::numeric_limits<double>::infinity());
-    r = sel(fcmp(arith::CmpFPredicate::OEQ, x, inf), inf, r);
-    r = sel(fcmp(arith::CmpFPredicate::OEQ, x, c(0.0)),
-            c(-std::numeric_limits<double>::infinity()), r);
-    r = sel(fcmp(arith::CmpFPredicate::ULT, x, c(0.0)),
-            c(std::numeric_limits<double>::quiet_NaN()), r);
+              fmaOp(lm, c(0.43429448190325182),
+                    mul(dk, c(-2.8037281277851704e-18))));
+    r = logSpecials(x, r);
   } else if constexpr (std::is_same_v<OpTy, math::CoshOp>) {
     Value a = math::AbsFOp::create(b, x);
     // from 709 (where e^|x| overflows): e^(|x|/2) squared, halved; |x| - ln 2
@@ -2881,7 +2596,7 @@ static LogicalResult rewriteF64Function(OpTy op, PatternRewriter &rewriter) {
       // fdlibm's expm1 of the argument (L15-E814), and e^arg = t + 1 where
       // it is read (|x| from 22: t from 2^31, an integer multiple of its
       // ulp, so t + 1 is exact)
-      t = expm1F64(b, arg);
+      t = expm1Direct(arg);
       w = add(t, c(1.0));
     } else {
       w = math::ExpOp::create(b, arg);
@@ -2925,8 +2640,7 @@ static LogicalResult rewriteF64Function(OpTy op, PatternRewriter &rewriter) {
     r = sel(fcmp(arith::CmpFPredicate::OLT, a, c(0x1p-55)), x, r);
     r = sel(fcmp(arith::CmpFPredicate::UNO, x, x), x, r);
   }
-  rewriter.replaceOp(op, r);
-  return success();
+  return r;
 }
 
 static thread_local bool smallFloatExtViaHalf = true;
@@ -3010,13 +2724,19 @@ static std::optional<SmallFloat> smallFloat(Type t) {
   return s;
 }
 
+/// The element's \p a as a constant of \p ty: itself, or a vector's splat.
+static TypedAttr splatAttr(Type ty, TypedAttr a) {
+  if (auto vt = dyn_cast<VectorType>(ty))
+    return DenseElementsAttr::get(vt, a);
+  return a;
+}
+
 /// An integer constant of \p ty (a scalar or a vector of it).
 static Value smallFloatConst(ImplicitLocOpBuilder &b, Type ty, uint64_t v) {
   Type et = getElementTypeOrSelf(ty);
-  TypedAttr a = b.getIntegerAttr(et, APInt(et.getIntOrFloatBitWidth(), v));
-  if (auto vt = dyn_cast<VectorType>(ty))
-    a = DenseElementsAttr::get(vt, a);
-  return arith::ConstantOp::create(b, ty, a);
+  return arith::ConstantOp::create(
+      b, ty,
+      splatAttr(ty, b.getIntegerAttr(et, APInt(et.getIntOrFloatBitWidth(), v))));
 }
 
 static Type smallFloatShaped(Type like, Type et) {
@@ -3056,14 +2776,18 @@ static LogicalResult rewriteSmallFloatExtF(arith::ExtFOp op,
     float scale = std::ldexp(1.0f, 15 - bias);
     uint32_t magMask = (1u << (s->w - 1)) - 1;
     SmallVector<std::pair<uint32_t, uint32_t>> specials;
-    bool ok = true;
-    for (uint32_t c = 0; c < (1u << s->w) && ok; ++c) {
+    // the value of the half that code c's fields are the top bits of
+    auto halfValue = [&](uint32_t c) {
       uint32_t mag = c & magMask;
       uint16_t hb = uint16_t(((c >> (s->w - 1)) << 15) | (mag << up));
       APFloat h(APFloat::IEEEhalf(), APInt(16, hb));
       bool lost;
       h.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven, &lost);
-      float hv = llvm::bit_cast<float>(uint32_t(h.bitcastToAPInt().getZExtValue()));
+      return h.convertToFloat();
+    };
+    bool ok = true;
+    for (uint32_t c = 0; c < (1u << s->w) && ok; ++c) {
+      float hv = halfValue(c);
       uint32_t bits = llvm::bit_cast<uint32_t>(hv * scale);
       bool bothNaN = std::isnan(hv) &&
                      (s->table[c] & 0x7fffffffu) > 0x7f800000u;
@@ -3096,10 +2820,9 @@ static LogicalResult rewriteSmallFloatExtF(arith::ExtFOp op,
       if (rt == f16 && bias == 15) {
         r = h;
       } else {
-        TypedAttr sa = rt == f16 ? TypedAttr(b.getF16FloatAttr(scale))
-                                 : TypedAttr(b.getF32FloatAttr(scale));
-        if (auto vt = dyn_cast<VectorType>(rt))
-          sa = DenseElementsAttr::get(vt, sa);
+        TypedAttr sa =
+            splatAttr(rt, rt == f16 ? TypedAttr(b.getF16FloatAttr(scale))
+                                    : TypedAttr(b.getF32FloatAttr(scale)));
         Value hx = rt == f16 ? h : arith::ExtFOp::create(b, f32, h).getResult();
         r = bias == 15 ? hx
                        : arith::MulFOp::create(
@@ -3113,12 +2836,7 @@ static LogicalResult rewriteSmallFloatExtF(arith::ExtFOp op,
         std::optional<float> m;
         bool merge = specials.size() > 1;
         auto formulaOf = [&](uint32_t c) {
-          uint32_t mag = c & magMask;
-          uint16_t hbv = uint16_t(((c >> (s->w - 1)) << 15) | (mag << up));
-          APFloat hh(APFloat::IEEEhalf(), APInt(16, hbv));
-          bool lost;
-          hh.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven, &lost);
-          return std::fabs(hh.convertToFloat() * scale);
+          return std::fabs(halfValue(c) * scale);
         };
         for (auto [c, f] : specials) {
           if ((f & 0x7fffffffu) <= 0x7f800000u)
@@ -3134,17 +2852,13 @@ static LogicalResult rewriteSmallFloatExtF(arith::ExtFOp op,
             merge = false;
         if (merge && !std::isnan(*m)) {
           Type et = getElementTypeOrSelf(rt);
-          auto splat = [&](TypedAttr a) -> TypedAttr {
-            if (auto vt = dyn_cast<VectorType>(rt))
-              return DenseElementsAttr::get(vt, a);
-            return a;
-          };
           Value mc = arith::ConstantOp::create(
-              b, rt, splat(b.getFloatAttr(et, *m)));
+              b, rt, splatAttr(rt, b.getFloatAttr(et, *m)));
           Value nanc = arith::ConstantOp::create(
               b, rt,
-              splat(b.getFloatAttr(
-                  et, APFloat::getQNaN(cast<FloatType>(et).getFloatSemantics()))));
+              splatAttr(rt, b.getFloatAttr(et, APFloat::getQNaN(cast<FloatType>(
+                                                   et)
+                                                   .getFloatSemantics()))));
           r = arith::SelectOp::create(
               b,
               arith::CmpFOp::create(b, arith::CmpFPredicate::OEQ,
@@ -3158,9 +2872,8 @@ static LogicalResult rewriteSmallFloatExtF(arith::ExtFOp op,
         bool lost;
         if (rt == f16)
           v.convert(APFloat::IEEEhalf(), APFloat::rmNearestTiesToEven, &lost);
-        TypedAttr fa = b.getFloatAttr(getElementTypeOrSelf(rt), v);
-        if (auto vt = dyn_cast<VectorType>(rt))
-          fa = DenseElementsAttr::get(vt, fa);
+        TypedAttr fa =
+            splatAttr(rt, b.getFloatAttr(getElementTypeOrSelf(rt), v));
         r = arith::SelectOp::create(
             b,
             arith::CmpIOp::create(b, arith::CmpIPredicate::eq, code,
@@ -3184,10 +2897,8 @@ static LogicalResult rewriteSmallFloatExtF(arith::ExtFOp op,
   Value mm = arith::AndIOp::create(b, mag, c32((1u << s->m) - 1));
   Value normal = arith::AddIOp::create(
       b, arith::ShLIOp::create(b, mag, c32(23 - s->m)), c32(s->k));
-  TypedAttr scaleAttr =
-      b.getF32FloatAttr(std::ldexp(1.0f, s->emin - int(s->m)));
-  if (auto vt = dyn_cast<VectorType>(f32))
-    scaleAttr = DenseElementsAttr::get(vt, scaleAttr);
+  TypedAttr scaleAttr = splatAttr(
+      f32, b.getF32FloatAttr(std::ldexp(1.0f, s->emin - int(s->m))));
   Value denormal = arith::BitcastOp::create(
       b, i32,
       arith::MulFOp::create(b, arith::UIToFPOp::create(b, f32, mm),
@@ -3259,15 +2970,15 @@ static LogicalResult rewriteSmallFloatTruncF(arith::TruncFOp op,
   // and shift of its bits as the codes are the half's top bits (E846)
   unsigned fe = s->w - 1 - s->m;
   int fbias = 1 - s->emin;
+  auto cmp = [&](arith::CmpIPredicate p, Value l, Value r) {
+    return arith::CmpIOp::create(b, p, l, r);
+  };
+  auto sel = [&](Value cnd, Value t, Value f) {
+    return arith::SelectOp::create(b, cnd, t, f);
+  };
+  using P = arith::CmpIPredicate;
   if (smallFloatExtViaHalf && srcEt.isF32() &&
       (fe <= 4 || (fe == 5 && fbias == 15 && s->hasInf))) {
-    auto cmp = [&](arith::CmpIPredicate p, Value l, Value r) {
-      return arith::CmpIOp::create(b, p, l, r);
-    };
-    auto sel = [&](Value cnd, Value t, Value f) {
-      return arith::SelectOp::create(b, cnd, t, f);
-    };
-    using P = arith::CmpIPredicate;
     using FP = arith::CmpFPredicate;
     Type f32t = x.getType();
     Type f16t = smallFloatShaped(f32t, b.getF16Type());
@@ -3276,9 +2987,8 @@ static LogicalResult rewriteSmallFloatTruncF(arith::TruncFOp op,
     unsigned up = 10 - s->m;
     Value xs = x;
     if (fbias != 15) {
-      TypedAttr sa = b.getF32FloatAttr(std::ldexp(1.0f, fbias - 15));
-      if (auto vt = dyn_cast<VectorType>(f32t))
-        sa = DenseElementsAttr::get(vt, sa);
+      TypedAttr sa =
+          splatAttr(f32t, b.getF32FloatAttr(std::ldexp(1.0f, fbias - 15)));
       xs = arith::MulFOp::create(b, x, arith::ConstantOp::create(b, f32t, sa));
     }
     Value h = arith::TruncFOp::create(b, f16t, xs);
@@ -3337,13 +3047,6 @@ static LogicalResult rewriteSmallFloatTruncF(arith::TruncFOp op,
   int64_t tbias = 127 - int64_t(int32_t(s->k) >> 23);
   Type is = smallFloatShaped(x.getType(), b.getIntegerType(S));
   auto cs = [&](uint64_t v) { return smallFloatConst(b, is, v); };
-  auto cmp = [&](arith::CmpIPredicate p, Value l, Value r) {
-    return arith::CmpIOp::create(b, p, l, r);
-  };
-  auto sel = [&](Value cnd, Value t, Value f) {
-    return arith::SelectOp::create(b, cnd, t, f);
-  };
-  using P = arith::CmpIPredicate;
   uint64_t absMask = (S == 64 ? ~0ull : 0xffffffffull) >> 1;
   uint64_t fracMask = (1ull << F) - 1;
   uint64_t infBits = d64 ? 0x7ff0000000000000ull : 0x7f800000ull;
@@ -3461,11 +3164,9 @@ static LogicalResult rewriteNibbleExt(OpTy op, PatternRewriter &rewriter) {
     Type outTy = op.getType();
     unsigned ow = outEt.getIntOrFloatBitWidth();
     Value r = w;
-    if (outEt.isF16())
-      r = w;
-    else if (ow > 16)
+    if (ow > 16)
       r = arith::ExtFOp::create(b, outTy, w);
-    else
+    else if (!outEt.isF16())
       r = arith::TruncFOp::create(
           b, outTy,
           arith::ExtFOp::create(
@@ -3526,6 +3227,19 @@ static bool mmaMemrefMatches(Value memref, int64_t ld) {
   return strides[1] == 1 && strides[0] == ld;
 }
 
+/// The indices of the 8x8 block (bi, bj) of the matrix at [i, j] (when
+/// \p transposed, the source's block at (8 bj, 8 bi), read transposed).
+static std::pair<Value, Value> mmaBlockIndices(OpBuilder &b, Location loc,
+                                               Value i, Value j, int64_t bi,
+                                               int64_t bj, bool transposed) {
+  int64_t di = 8 * (transposed ? bj : bi), dj = 8 * (transposed ? bi : bj);
+  Value ii = arith::AddIOp::create(b, loc, i,
+                                   arith::ConstantIndexOp::create(b, loc, di));
+  Value jj = arith::AddIOp::create(b, loc, j,
+                                   arith::ConstantIndexOp::create(b, loc, dj));
+  return {ii, jj};
+}
+
 struct MmaLoadToAIR : OpConversionPattern<gpu::SubgroupMmaLoadMatrixOp> {
   using OpConversionPattern::OpConversionPattern;
   LogicalResult
@@ -3545,12 +3259,7 @@ struct MmaLoadToAIR : OpConversionPattern<gpu::SubgroupMmaLoadMatrixOp> {
     SmallVector<Value> parts;
     for (int64_t bi = 0; bi < blocks->first; ++bi)
       for (int64_t bj = 0; bj < blocks->second; ++bj) {
-        // (transposed: the block of the source at (8 bj, 8 bi), transposed)
-        int64_t di = 8 * (tr ? bj : bi), dj = 8 * (tr ? bi : bj);
-        Value ii = arith::AddIOp::create(
-            rewriter, loc, i, arith::ConstantIndexOp::create(rewriter, loc, di));
-        Value jj = arith::AddIOp::create(
-            rewriter, loc, j, arith::ConstantIndexOp::create(rewriter, loc, dj));
+        auto [ii, jj] = mmaBlockIndices(rewriter, loc, i, j, bi, bj, tr);
         auto l = air::MatrixLoadOp::create(rewriter, loc, vt, src,
                                            ValueRange{ii, jj});
         if (tr)
@@ -3580,11 +3289,7 @@ struct MmaStoreToAIR : OpConversionPattern<gpu::SubgroupMmaStoreMatrixOp> {
     Value i = adaptor.getIndices()[0].front(), j = adaptor.getIndices()[1].front();
     for (int64_t bi = 0; bi < blocks->first; ++bi)
       for (int64_t bj = 0; bj < blocks->second; ++bj) {
-        int64_t di = 8 * (tr ? bj : bi), dj = 8 * (tr ? bi : bj);
-        Value ii = arith::AddIOp::create(
-            rewriter, loc, i, arith::ConstantIndexOp::create(rewriter, loc, di));
-        Value jj = arith::AddIOp::create(
-            rewriter, loc, j, arith::ConstantIndexOp::create(rewriter, loc, dj));
+        auto [ii, jj] = mmaBlockIndices(rewriter, loc, i, j, bi, bj, tr);
         auto st = air::MatrixStoreOp::create(
             rewriter, loc, parts[bi * blocks->second + bj], dst,
             ValueRange{ii, jj});
@@ -3729,16 +3434,22 @@ struct MmaElementwiseToAIR
 };
 } // namespace
 
+/// Whether \p pred holds for an op in \p root (or \p root itself).
+static bool anyOp(Operation *root, function_ref<bool(Operation *)> pred) {
+  return root
+      ->walk([&](Operation *op) {
+        return pred(op) ? WalkResult::interrupt() : WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
 /// Lowers the module's gpu.subgroup_mma ops to AIR matrices (L15-E852).
 static LogicalResult lowerSubgroupMma(Operation *m) {
-  bool any = false;
-  m->walk([&](Operation *op) {
-    any = isa<gpu::SubgroupMmaLoadMatrixOp, gpu::SubgroupMmaStoreMatrixOp,
-              gpu::SubgroupMmaComputeOp, gpu::SubgroupMmaConstantMatrixOp,
-              gpu::SubgroupMmaElementwiseOp>(op);
-    return any ? WalkResult::interrupt() : WalkResult::advance();
-  });
-  if (!any)
+  if (!anyOp(m, [](Operation *op) {
+        return isa<gpu::SubgroupMmaLoadMatrixOp, gpu::SubgroupMmaStoreMatrixOp,
+                   gpu::SubgroupMmaComputeOp, gpu::SubgroupMmaConstantMatrixOp,
+                   gpu::SubgroupMmaElementwiseOp>(op);
+      }))
     return success();
   MLIRContext *ctx = m->getContext();
   TypeConverter tc;
@@ -4006,8 +3717,7 @@ static bool airSubgroupReduce(gpu::SubgroupReduceOp op) {
   // adds, as i64's, L15-E826)
   if (!(type.isF32() || type.isF16() || type.isBF16()) && !type.isInteger(32))
     return false;
-  if (op.getOp() == gpu::AllReduceOperation::MAXIMUMF ||
-      op.getOp() == gpu::AllReduceOperation::MINIMUMF)
+  if (isOrderedFloatMinMax(op.getOp()))
     return type.isF32();
   return true;
 }
@@ -4035,10 +3745,8 @@ struct GPUSubgroupReduceOpLowering
     bool isFloat = isa<FloatType>(type);
     if (!airSubgroupReduce(op))
       return rewriter.notifyMatchFailure(op, "only i32, f32, f16 and bf16");
-    if (op.getOp() == gpu::AllReduceOperation::MAXIMUMF ||
-        op.getOp() == gpu::AllReduceOperation::MINIMUMF) {
-      if (!type.isF32())
-        return rewriter.notifyMatchFailure(op, "maximumf / minimumf of f32");
+    // (of f32: airSubgroupReduce)
+    if (isOrderedFloatMinMax(op.getOp())) {
       rewriter.replaceOp(op, reduceOrderedFloat(rewriter, op,
                                                 adaptor.getValue(), group));
       return success();
@@ -4122,48 +3830,57 @@ matrixShape(ConversionPatternRewriter &rewriter, Location loc,
   return {dims, strides, origin};
 }
 
-struct MatrixLoadOpLowering : ConvertOpToLLVMPattern<air::MatrixLoadOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+/// An AIR matrix load or store of the memref's element at the op's indices.
+template <typename OpTy>
+struct MatrixAccessLowering : ConvertOpToLLVMPattern<OpTy> {
+  using ConvertOpToLLVMPattern<OpTy>::ConvertOpToLLVMPattern;
+
+  /// Appends the access's operands (the element's pointer and matrixShape's)
+  /// to \p args and returns the name of AIR's function \p access ("load" or
+  /// "store") of the element type and the pointer's address space.
+  std::string matrixAccess(OpTy op, typename OpTy::Adaptor adaptor,
+                           ConversionPatternRewriter &rewriter,
+                           StringRef access,
+                           SmallVectorImpl<Value> &args) const {
+    Location loc = op->getLoc();
+    MemRefType type = op.getBase().getType();
+    Value ptr = this->getStridedElementPtr(rewriter, loc, type,
+                                           adaptor.getBase(),
+                                           adaptor.getIndices());
+    args.push_back(ptr);
+    llvm::append_range(args, matrixShape(rewriter, loc, adaptor.getBase(),
+                                         op.getTranspose()));
+    std::string elt = typeSuffix(type.getElementType());
+    unsigned as = cast<LLVM::LLVMPointerType>(ptr.getType()).getAddressSpace();
+    return ("air.simdgroup_matrix_8x8_" + access + ".v64" + elt + ".p" +
+            Twine(as) + elt)
+        .str();
+  }
+};
+
+struct MatrixLoadOpLowering : MatrixAccessLowering<air::MatrixLoadOp> {
+  using MatrixAccessLowering::MatrixAccessLowering;
 
   LogicalResult
   matchAndRewrite(air::MatrixLoadOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Location loc = op->getLoc();
-    MemRefType type = op.getBase().getType();
-    Value ptr = getStridedElementPtr(rewriter, loc, type, adaptor.getBase(),
-                                     adaptor.getIndices());
-    SmallVector<Value, 3> shape =
-        matrixShape(rewriter, loc, adaptor.getBase(), op.getTranspose());
-    std::string elt = typeSuffix(type.getElementType());
-    unsigned as = cast<LLVM::LLVMPointerType>(ptr.getType()).getAddressSpace();
-    std::string name = "air.simdgroup_matrix_8x8_load.v64" + elt + ".p" +
-                       std::to_string(as) + elt;
-    rewriter.replaceOp(op, callAIR(rewriter, op, name, op.getType(),
-                                   {ptr, shape[0], shape[1], shape[2]},
+    SmallVector<Value, 4> args;
+    std::string name = matrixAccess(op, adaptor, rewriter, "load", args);
+    rewriter.replaceOp(op, callAIR(rewriter, op, name, op.getType(), args,
                                    AIREffects::ConvergentRead));
     return success();
   }
 };
 
-struct MatrixStoreOpLowering : ConvertOpToLLVMPattern<air::MatrixStoreOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+struct MatrixStoreOpLowering : MatrixAccessLowering<air::MatrixStoreOp> {
+  using MatrixAccessLowering::MatrixAccessLowering;
 
   LogicalResult
   matchAndRewrite(air::MatrixStoreOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Location loc = op->getLoc();
-    MemRefType type = op.getBase().getType();
-    Value ptr = getStridedElementPtr(rewriter, loc, type, adaptor.getBase(),
-                                     adaptor.getIndices());
-    SmallVector<Value, 3> shape =
-        matrixShape(rewriter, loc, adaptor.getBase(), op.getTranspose());
-    std::string elt = typeSuffix(type.getElementType());
-    unsigned as = cast<LLVM::LLVMPointerType>(ptr.getType()).getAddressSpace();
-    std::string name = "air.simdgroup_matrix_8x8_store.v64" + elt + ".p" +
-                       std::to_string(as) + elt;
-    callAIR(rewriter, op, name, nullptr,
-            {adaptor.getValue(), ptr, shape[0], shape[1], shape[2]},
-            AIREffects::ConvergentWrite);
+    SmallVector<Value, 5> args{adaptor.getValue()};
+    std::string name = matrixAccess(op, adaptor, rewriter, "store", args);
+    callAIR(rewriter, op, name, nullptr, args, AIREffects::ConvergentWrite);
     rewriter.eraseOp(op);
     return success();
   }
@@ -4615,7 +4332,7 @@ static bool narrowBinarySearch(scf::WhileOp w, IRRewriter &rewriter) {
   auto yield = cast<scf::YieldOp>(after.getTerminator());
   // the yielded values: lo, hi, mid, mid + 1, or selects of them
   std::function<bool(Value, unsigned)> bounded = [&](Value v, unsigned d) {
-    if (v == lo || v == hi || v == mid || (midInc && v == midInc))
+    if (v == lo || v == hi || v == mid || v == midInc)
       return true;
     auto sel = v.getDefiningOp<arith::SelectOp>();
     return sel && d < 4 && sel->getBlock() == &after &&
@@ -4650,7 +4367,7 @@ static bool narrowBinarySearch(scf::WhileOp w, IRRewriter &rewriter) {
       map.map(midInc, arith::IndexCastUIOp::create(b, l, idx, midInc32));
     for (Operation &op : after.without_terminator()) {
       if (&op == sum.getOperation() || &op == half.getOperation() ||
-          (midInc && op.getNumResults() == 1 && op.getResult(0) == midInc))
+          (op.getNumResults() == 1 && op.getResult(0) == midInc))
         continue;
       b.clone(op, map);
     }
@@ -4661,7 +4378,7 @@ static bool narrowBinarySearch(scf::WhileOp w, IRRewriter &rewriter) {
         return hi32;
       if (v == mid)
         return mid32;
-      if (midInc && v == midInc)
+      if (v == midInc)
         return midInc32;
       auto sel = v.getDefiningOp<arith::SelectOp>();
       return arith::SelectOp::create(b, l, map.lookup(sel.getCondition()),
@@ -4722,6 +4439,35 @@ static bool indexesEveryIteration(scf::ForOp loop) {
   return false;
 }
 
+/// The scf.for loops of \p m over index, compared signed.
+static SmallVector<scf::ForOp> signedIndexLoops(gpu::GPUModuleOp m) {
+  SmallVector<scf::ForOp> loops;
+  m.walk([&](scf::ForOp loop) {
+    if (loop.getInductionVar().getType().isIndex() && !loop.getUnsignedCmp())
+      loops.push_back(loop);
+  });
+  return loops;
+}
+
+/// Empties the body of \p newLoop, just created, and puts \p rewriter at its
+/// start, where the loop it replaces computes its induction variable.
+static void openLoopBody(IRRewriter &rewriter, scf::ForOp newLoop) {
+  Block *body = newLoop.getBody();
+  if (!body->empty())
+    rewriter.eraseOp(body->getTerminator());
+  rewriter.setInsertionPointToStart(body);
+}
+
+/// Replaces \p loop by \p newLoop, which takes its body with \p iv for its
+/// induction variable.
+static void replaceLoop(IRRewriter &rewriter, scf::ForOp loop,
+                        scf::ForOp newLoop, Value iv) {
+  SmallVector<Value> args{iv};
+  llvm::append_range(args, newLoop.getRegionIterArgs());
+  rewriter.mergeBlocks(loop.getBody(), newLoop.getBody(), args);
+  rewriter.replaceOp(loop, newLoop.getResults());
+}
+
 /// An scf.for over index by 1 from lb to ub, both i32 values cast to index by
 /// signed casts (or both by unsigned ones), at least one not a constant, is
 /// the loop over i32 from lb to ub (compared signed, or unsigned), its iv the
@@ -4754,10 +4500,7 @@ static bool narrowI32BoundsLoop(scf::ForOp loop, IRRewriter &rewriter) {
                                       loop.getInitArgs(),
                                       /*bodyBuilder=*/nullptr,
                                       /*unsignedCmp=*/!isSigned);
-    Block *body = newLoop.getBody();
-    if (!body->empty())
-      rewriter.eraseOp(body->getTerminator());
-    rewriter.setInsertionPointToStart(body);
+    openLoopBody(rewriter, newLoop);
     Value iv = newLoop.getInductionVar();
     Type index = rewriter.getIndexType();
     APInt lbValue;
@@ -4771,10 +4514,7 @@ static bool narrowI32BoundsLoop(scf::ForOp loop, IRRewriter &rewriter) {
                        .getResult()
                  : arith::IndexCastUIOp::create(rewriter, loc, index, iv)
                        .getResult();
-    SmallVector<Value> args{wide};
-    llvm::append_range(args, newLoop.getRegionIterArgs());
-    rewriter.mergeBlocks(loop.getBody(), body, args);
-    rewriter.replaceOp(loop, newLoop.getResults());
+    replaceLoop(rewriter, loop, newLoop, wide);
     return true;
   }
   return false;
@@ -4965,13 +4705,8 @@ static void speculateGuardedLoads(gpu::GPUModuleOp m) {
 /// %c1024 step %c32`, runs 32 times for every lane), which the AGX unroller
 /// needs (L15-E511).
 static void constantTripLoops(gpu::GPUModuleOp m) {
-  SmallVector<scf::ForOp> loops;
-  m.walk([&](scf::ForOp loop) {
-    if (loop.getInductionVar().getType().isIndex() && !loop.getUnsignedCmp())
-      loops.push_back(loop);
-  });
   IRRewriter rewriter(m.getContext());
-  for (scf::ForOp loop : loops) {
+  for (scf::ForOp loop : signedIndexLoops(m)) {
     std::optional<int64_t> ub = getConstantIntValue(loop.getUpperBound());
     std::optional<int64_t> step = getConstantIntValue(loop.getStep());
     if (!ub || !step || *step <= 0 || *ub <= 0 || *ub > (int64_t(1) << 31) ||
@@ -4997,10 +4732,7 @@ static void constantTripLoops(gpu::GPUModuleOp m) {
     Value one = arith::ConstantIndexOp::create(rewriter, loc, 1);
     auto newLoop = scf::ForOp::create(rewriter, loc, zero, count, one,
                                       loop.getInitArgs());
-    Block *body = newLoop.getBody();
-    if (!body->empty())
-      rewriter.eraseOp(body->getTerminator());
-    rewriter.setInsertionPointToStart(body);
+    openLoopBody(rewriter, newLoop);
     // (lb + k step <= hi + (T - 1) step < ub: no wrap)
     auto flags = arith::IntegerOverflowFlags::nuw |
                  arith::IntegerOverflowFlags::nsw;
@@ -5009,10 +4741,7 @@ static void constantTripLoops(gpu::GPUModuleOp m) {
                                          loop.getStep(), flags);
     Value iv = arith::AddIOp::create(rewriter, loc, loop.getLowerBound(),
                                      offset, flags);
-    SmallVector<Value> args{iv};
-    llvm::append_range(args, newLoop.getRegionIterArgs());
-    rewriter.mergeBlocks(loop.getBody(), body, args);
-    rewriter.replaceOp(loop, newLoop.getResults());
+    replaceLoop(rewriter, loop, newLoop, iv);
   }
 }
 
@@ -5032,13 +4761,8 @@ static void narrowLoops(gpu::GPUModuleOp m) {
     for (scf::WhileOp w : whiles)
       narrowBinarySearch(w, rewriter);
   }
-  SmallVector<scf::ForOp> loops;
-  m.walk([&](scf::ForOp loop) {
-    if (loop.getInductionVar().getType().isIndex() && !loop.getUnsignedCmp())
-      loops.push_back(loop);
-  });
   IRRewriter rewriter(m.getContext());
-  for (scf::ForOp loop : loops) {
+  for (scf::ForOp loop : signedIndexLoops(m)) {
     if (narrowI32BoundsLoop(loop, rewriter))
       continue;
     std::optional<uint64_t> bound = loopOffsetBound(loop);
@@ -5066,19 +4790,13 @@ static void narrowLoops(gpu::GPUModuleOp m) {
         rewriter, loc, arith::ConstantIntOp::create(rewriter, loc, i32, 0),
         narrow(extent), narrow(step), loop.getInitArgs(),
         /*bodyBuilder=*/nullptr, /*unsignedCmp=*/true);
-    Block *body = newLoop.getBody();
-    if (!body->empty())
-      rewriter.eraseOp(body->getTerminator());
-    rewriter.setInsertionPointToStart(body);
+    openLoopBody(rewriter, newLoop);
     Value iv = arith::IndexCastUIOp::create(rewriter, loc,
                                             rewriter.getIndexType(),
                                             newLoop.getInductionVar());
     if (!matchPattern(lb, m_Zero()))
       iv = arith::AddIOp::create(rewriter, loc, lb, iv);
-    SmallVector<Value> args{iv};
-    llvm::append_range(args, newLoop.getRegionIterArgs());
-    rewriter.mergeBlocks(loop.getBody(), body, args);
-    rewriter.replaceOp(loop, newLoop.getResults());
+    replaceLoop(rewriter, loop, newLoop, iv);
   }
 }
 
@@ -5098,16 +4816,6 @@ static bool mayRepeat(Operation *op) {
   return true;
 }
 
-/// A uniform gpu.all_reduce of an f16, f32 or i32 by an operation AIR's
-/// SIMD-group reductions have, in a kernel whose known threadgroup size is a
-/// multiple of 32 (whole SIMD-groups), is the SIMD-group reduction, the
-/// partial of each SIMD-group in a threadgroup buffer, a barrier, and each
-/// SIMD-group's reduction of the partials (lane l reads partial l; the lanes
-/// past the SIMD-group count read partial 0, or the identity of an addition,
-/// multiplication or xor): the result in every thread, without the generic
-/// lowering's partial-SIMD-group shuffles and its second round through
-/// threadgroup memory. Where the reduction may run again, a barrier after it
-/// keeps the next round's partials from overwriting ones not yet read.
 namespace {
 /// A gpu.all_reduce lowerAllReducesToSimdgroups takes, with the identity its
 /// out-of-range lanes read (none for min, max, and, or).
@@ -5284,6 +4992,16 @@ static void lowerAllReducesToSimdgroups(gpu::GPUModuleOp m) {
   }
 }
 
+/// A gpu.subgroup_reduce of \p value by \p kind over the lanes \p like
+/// reduces (its uniformity and clusters).
+static Value subgroupReduceLike(OpBuilder &b, Location loc, Value value,
+                                gpu::AllReduceOperation kind,
+                                gpu::SubgroupReduceOp like) {
+  return gpu::SubgroupReduceOp::create(b, loc, value, kind, like.getUniform(),
+                                       like.getClusterSize(),
+                                       like.getClusterStride());
+}
+
 struct LowerGpuOpsToAIROpsPass final
     : public impl::ConvertGpuOpsToAIROpsBase<LowerGpuOpsToAIROpsPass> {
   using Base::Base;
@@ -5438,9 +5156,7 @@ struct LowerGpuOpsToAIROpsPass final
         OpBuilder b(op);
         Location loc = op.getLoc();
         Type type = op.getType();
-        TypedAttr oneAttr = b.getF32FloatAttr(1.0f);
-        if (auto vt = dyn_cast<VectorType>(type))
-          oneAttr = DenseElementsAttr::get(vt, b.getF32FloatAttr(1.0f));
+        TypedAttr oneAttr = splatAttr(type, b.getF32FloatAttr(1.0f));
         Value one = arith::ConstantOp::create(b, loc, type, oneAttr);
         Value p = op.getLhs(), q = op.getRhs();
         Value y0 = arith::DivFOp::create(b, loc, one, q,
@@ -5470,15 +5186,10 @@ struct LowerGpuOpsToAIROpsPass final
                           complex::PowiOp, complex::RsqrtOp, complex::SignOp,
                           complex::SinOp, complex::SqrtOp, complex::TanhOp,
                           complex::TanOp, complex::ConjOp, complex::AngleOp>();
-      bool any = false;
-      m.walk([&](Operation *op) {
-        if (op->getDialect() &&
-            isa<complex::ComplexDialect>(op->getDialect()) &&
-            target.isIllegal(op))
-          any = true;
-        return any ? WalkResult::interrupt() : WalkResult::advance();
-      });
-      if (any) {
+      if (anyOp(m, [&](Operation *op) {
+            return isa_and_nonnull<complex::ComplexDialect>(op->getDialect()) &&
+                   target.isIllegal(op);
+          })) {
         RewritePatternSet patterns(ctx);
         populateComplexToStandardConversionPatterns(patterns);
         if (failed(applyPartialConversion(m, target, std::move(patterns))))
@@ -5491,19 +5202,16 @@ struct LowerGpuOpsToAIROpsPass final
     // patterns below do not do (L15-E828); only where the module has such a
     // vector or op, so that 1-D kernels are as they were.
     {
-      bool nd = false;
-      m.walk([&](Operation *op) {
-        if (isa<vector::ContractionOp, vector::TransposeOp,
-                vector::MultiDimReductionOp, vector::OuterProductOp,
-                vector::ShapeCastOp, vector::ConstantMaskOp,
-                vector::TransferReadOp, vector::TransferWriteOp>(op))
-          nd = true;
-        for (Type t : op->getResultTypes())
-          if (auto vt = dyn_cast<VectorType>(t); vt && vt.getRank() > 1)
-            nd = true;
-        return nd ? WalkResult::interrupt() : WalkResult::advance();
-      });
-      if (nd) {
+      if (anyOp(m, [](Operation *op) {
+            return isa<vector::ContractionOp, vector::TransposeOp,
+                       vector::MultiDimReductionOp, vector::OuterProductOp,
+                       vector::ShapeCastOp, vector::ConstantMaskOp,
+                       vector::TransferReadOp, vector::TransferWriteOp>(op) ||
+                   llvm::any_of(op->getResultTypes(), [](Type t) {
+                     auto vt = dyn_cast<VectorType>(t);
+                     return vt && vt.getRank() > 1;
+                   });
+          })) {
         RewritePatternSet patterns(ctx);
         vector::populateVectorToVectorCanonicalizationPatterns(patterns);
         vector::populateVectorBroadcastLoweringPatterns(patterns);
@@ -5556,19 +5264,15 @@ struct LowerGpuOpsToAIROpsPass final
       auto isSmall = [&](Type t) {
         return llvm::is_contained(small, getElementTypeOrSelf(t));
       };
-      bool any = false;
-      m.walk([&](Operation *op) {
-        if (isa<arith::ExtFOp, arith::TruncFOp, arith::BitcastOp,
-                arith::ConstantOp, arith::SelectOp, arith::ScalingExtFOp,
-                arith::ScalingTruncFOp>(op) ||
-            !isa_and_nonnull<arith::ArithDialect, math::MathDialect>(
-                op->getDialect()))
-          return WalkResult::advance();
-        any = llvm::any_of(op->getOperandTypes(), isSmall) ||
-              llvm::any_of(op->getResultTypes(), isSmall);
-        return any ? WalkResult::interrupt() : WalkResult::advance();
-      });
-      if (any) {
+      if (anyOp(m, [&](Operation *op) {
+            return !isa<arith::ExtFOp, arith::TruncFOp, arith::BitcastOp,
+                        arith::ConstantOp, arith::SelectOp,
+                        arith::ScalingExtFOp, arith::ScalingTruncFOp>(op) &&
+                   isa_and_nonnull<arith::ArithDialect, math::MathDialect>(
+                       op->getDialect()) &&
+                   (llvm::any_of(op->getOperandTypes(), isSmall) ||
+                    llvm::any_of(op->getResultTypes(), isSmall));
+          })) {
         TypeConverter emulated;
         arith::populateEmulateUnsupportedFloatsConversions(
             emulated, small, Float32Type::get(ctx));
@@ -5603,16 +5307,13 @@ struct LowerGpuOpsToAIROpsPass final
     // shifts of the bytes, no i4 vector (which the backend scalarized into a
     // byte load an element)
     {
-      bool narrow = false;
-      m.walk([&](Operation *op) {
-        for (Type t : op->getResultTypes())
-          if (auto vt = dyn_cast<VectorType>(t);
-              vt && vt.getElementType().isInteger() &&
-              vt.getElementType().getIntOrFloatBitWidth() < 8)
-            narrow = true;
-        return narrow ? WalkResult::interrupt() : WalkResult::advance();
-      });
-      if (narrow && subByteRewrites) {
+      if (subByteRewrites && anyOp(m, [](Operation *op) {
+            return llvm::any_of(op->getResultTypes(), [](Type t) {
+              auto vt = dyn_cast<VectorType>(t);
+              return vt && vt.getElementType().isInteger() &&
+                     vt.getElementType().getIntOrFloatBitWidth() < 8;
+            });
+          })) {
         RewritePatternSet patterns(ctx);
         patterns.add(rewriteNibbleExt<arith::ExtSIOp>, /*benefit=*/4);
         patterns.add(rewriteNibbleExt<arith::ExtUIOp>, /*benefit=*/4);
@@ -5631,14 +5332,11 @@ struct LowerGpuOpsToAIROpsPass final
     // max, loads, stores, loops) to arith, memref and scf, as lower-affine
     // would.
     {
-      bool views = false;
-      m.walk([&](Operation *op) {
-        views = isa<memref::SubViewOp, memref::ExpandShapeOp,
-                    memref::CollapseShapeOp>(op) ||
-                isa_and_nonnull<affine::AffineDialect>(op->getDialect());
-        return views ? WalkResult::interrupt() : WalkResult::advance();
-      });
-      if (views) {
+      if (anyOp(m, [](Operation *op) {
+            return isa<memref::SubViewOp, memref::ExpandShapeOp,
+                       memref::CollapseShapeOp>(op) ||
+                   isa_and_nonnull<affine::AffineDialect>(op->getDialect());
+          })) {
         RewritePatternSet patterns(ctx);
         memref::populateExpandStridedMetadataPatterns(patterns);
         memref::populateResolveExtractStridedMetadataPatterns(patterns);
@@ -5656,10 +5354,10 @@ struct LowerGpuOpsToAIROpsPass final
       patterns.add<UnrollVectorF64Math>(ctx);
       patterns.add<UnrollVectorF64Reduction>(ctx);
       patterns.add(rewriteInverseHyperbolic<math::AsinhOp>);
-      patterns.add(rewriteInverseHyperbolicF64<math::AsinhOp>);
-      patterns.add(rewriteInverseHyperbolicF64<math::AcoshOp>);
-      patterns.add(rewriteInverseHyperbolicF64<math::AtanhOp>);
-      patterns.add(rewriteInverseHyperbolicF64<math::CbrtOp>);
+      patterns.add(rewriteF64<math::AsinhOp, &F64Expansion::inverseHyperbolic>);
+      patterns.add(rewriteF64<math::AcoshOp, &F64Expansion::inverseHyperbolic>);
+      patterns.add(rewriteF64<math::AtanhOp, &F64Expansion::inverseHyperbolic>);
+      patterns.add(rewriteF64<math::CbrtOp, &F64Expansion::inverseHyperbolic>);
       patterns.add(rewriteInverseHyperbolic<math::AcoshOp>);
       patterns.add(rewriteInverseHyperbolic<math::AtanhOp>);
       patterns.add(rewriteInverseHyperbolic<math::CbrtOp>);
@@ -5681,24 +5379,24 @@ struct LowerGpuOpsToAIROpsPass final
       patterns.add(rewriteSmallFloatTruncF);
       arith::populateExpandF8E8M0Patterns(patterns);
       arith::populateExpandScalingExtTruncPatterns(patterns);
-      patterns.add(rewriteExpF64);
-      patterns.add(rewriteLogF64);
-      patterns.add(rewriteF64Function<math::Exp2Op>);
-      patterns.add(rewriteF64Function<math::Log2Op>);
-      patterns.add(rewriteF64Function<math::Log10Op>);
-      patterns.add(rewriteF64Function<math::CoshOp>);
-      patterns.add(rewriteF64Function<math::SinhOp>);
-      patterns.add(rewriteF64Function<math::TanhOp>);
-      patterns.add(rewriteInverseTrigF64<math::AtanOp>);
-      patterns.add(rewriteTrigF64<math::SinOp>);
-      patterns.add(rewritePowF64);
-      patterns.add(rewriteErfF64<math::ErfOp>);
-      patterns.add(rewriteErfF64<math::ErfcOp>);
-      patterns.add(rewriteTrigF64<math::CosOp>);
-      patterns.add(rewriteTrigF64<math::TanOp>);
-      patterns.add(rewriteInverseTrigF64<math::Atan2Op>);
-      patterns.add(rewriteInverseTrigF64<math::AsinOp>);
-      patterns.add(rewriteInverseTrigF64<math::AcosOp>);
+      patterns.add(rewriteF64<math::ExpOp, &F64Expansion::exp>);
+      patterns.add(rewriteF64<math::LogOp, &F64Expansion::log>);
+      patterns.add(rewriteF64<math::Exp2Op, &F64Expansion::fromExpLog>);
+      patterns.add(rewriteF64<math::Log2Op, &F64Expansion::fromExpLog>);
+      patterns.add(rewriteF64<math::Log10Op, &F64Expansion::fromExpLog>);
+      patterns.add(rewriteF64<math::CoshOp, &F64Expansion::fromExpLog>);
+      patterns.add(rewriteF64<math::SinhOp, &F64Expansion::fromExpLog>);
+      patterns.add(rewriteF64<math::TanhOp, &F64Expansion::fromExpLog>);
+      patterns.add(rewriteF64<math::AtanOp, &F64Expansion::inverseTrig>);
+      patterns.add(rewriteF64<math::SinOp, &F64Expansion::trig>);
+      patterns.add(rewriteF64<math::PowFOp, &F64Expansion::pow>);
+      patterns.add(rewriteF64<math::ErfOp, &F64Expansion::erf>);
+      patterns.add(rewriteF64<math::ErfcOp, &F64Expansion::erf>);
+      patterns.add(rewriteF64<math::CosOp, &F64Expansion::trig>);
+      patterns.add(rewriteF64<math::TanOp, &F64Expansion::trig>);
+      patterns.add(rewriteF64<math::Atan2Op, &F64Expansion::inverseTrig>);
+      patterns.add(rewriteF64<math::AsinOp, &F64Expansion::inverseTrig>);
+      patterns.add(rewriteF64<math::AcosOp, &F64Expansion::inverseTrig>);
       patterns.add(rewriteIPowI);
       patterns.add(rewritePow2FloorCeilDiv<arith::FloorDivSIOp>);
       patterns.add(rewritePow2FloorCeilDiv<arith::CeilDivSIOp>);
@@ -5736,9 +5434,7 @@ struct LowerGpuOpsToAIROpsPass final
           SmallVector<Value> elems;
           for (int64_t k = 0, n = vt.getNumElements(); k < n; ++k) {
             Value e = vector::ExtractOp::create(b, loc, op.getValue(), k);
-            elems.push_back(gpu::SubgroupReduceOp::create(
-                b, loc, e, op.getOp(), op.getUniform(), op.getClusterSize(),
-                op.getClusterStride()));
+            elems.push_back(subgroupReduceLike(b, loc, e, op.getOp(), op));
           }
           op.replaceAllUsesWith(
               vector::FromElementsOp::create(b, loc, vt, elems).getResult());
@@ -5750,8 +5446,7 @@ struct LowerGpuOpsToAIROpsPass final
         Type type = op.getType();
         if (type.isInteger(8) || type.isInteger(16) ||
             ((type.isF16() || type.isBF16()) &&
-             (op.getOp() == gpu::AllReduceOperation::MAXIMUMF ||
-              op.getOp() == gpu::AllReduceOperation::MINIMUMF)))
+             isOrderedFloatMinMax(op.getOp())))
           narrow.push_back(op);
       });
       IRRewriter rewriter(ctx);
@@ -5762,11 +5457,9 @@ struct LowerGpuOpsToAIROpsPass final
           Value wide = arith::ExtFOp::create(rewriter, loc,
                                              rewriter.getF32Type(),
                                              op.getValue());
-          auto reduced = gpu::SubgroupReduceOp::create(
-              rewriter, loc, wide, op.getOp(), op.getUniform(),
-              op.getClusterSize(), op.getClusterStride());
-          rewriter.replaceOpWithNewOp<arith::TruncFOp>(op, op.getType(),
-                                                       reduced.getResult());
+          rewriter.replaceOpWithNewOp<arith::TruncFOp>(
+              op, op.getType(),
+              subgroupReduceLike(rewriter, loc, wide, op.getOp(), op));
           continue;
         }
         Type i32 = rewriter.getI32Type();
@@ -5776,11 +5469,9 @@ struct LowerGpuOpsToAIROpsPass final
             isSigned
                 ? Value(arith::ExtSIOp::create(rewriter, loc, i32, op.getValue()))
                 : Value(arith::ExtUIOp::create(rewriter, loc, i32, op.getValue()));
-        auto reduced = gpu::SubgroupReduceOp::create(
-            rewriter, loc, wide, op.getOp(), op.getUniform(),
-            op.getClusterSize(), op.getClusterStride());
-        rewriter.replaceOpWithNewOp<arith::TruncIOp>(op, op.getType(),
-                                                     reduced.getResult());
+        rewriter.replaceOpWithNewOp<arith::TruncIOp>(
+            op, op.getType(),
+            subgroupReduceLike(rewriter, loc, wide, op.getOp(), op));
       }
       // i64 minimum / maximum (signed or not) as two AIR reductions of i32:
       // the high words' (in the operation's signedness), then the low
@@ -5808,11 +5499,8 @@ struct LowerGpuOpsToAIROpsPass final
         rewriter.setInsertionPoint(op);
         Location loc = op.getLoc();
         Type i32 = rewriter.getI32Type(), i64 = rewriter.getI64Type();
-        auto reduce32 = [&](Value x, gpu::AllReduceOperation kind) -> Value {
-          return gpu::SubgroupReduceOp::create(rewriter, loc, x, kind,
-                                               op.getUniform(),
-                                               op.getClusterSize(),
-                                               op.getClusterStride());
+        auto reduce32 = [&](Value x, gpu::AllReduceOperation kind) {
+          return subgroupReduceLike(rewriter, loc, x, kind, op);
         };
         auto c64 = [&](int64_t c) -> Value {
           return arith::ConstantIntOp::create(rewriter, loc, i64, c);
@@ -5870,19 +5558,14 @@ struct LowerGpuOpsToAIROpsPass final
         Value hi = arith::TruncIOp::create(
             rewriter, loc, i32, arith::ShRUIOp::create(rewriter, loc, v, c32));
         Value lo = arith::TruncIOp::create(rewriter, loc, i32, v);
-        Value mh = gpu::SubgroupReduceOp::create(
-            rewriter, loc, hi, op.getOp(), op.getUniform(), op.getClusterSize(),
-            op.getClusterStride());
+        Value mh = reduce32(hi, op.getOp());
         Value eq = arith::CmpIOp::create(rewriter, loc,
                                          arith::CmpIPredicate::eq, hi, mh);
         Value id = arith::ConstantIntOp::create(rewriter, loc, i32,
                                                 isMax ? 0 : -1);
         Value lo2 = arith::SelectOp::create(rewriter, loc, eq, lo, id);
-        Value ml = gpu::SubgroupReduceOp::create(
-            rewriter, loc, lo2,
-            isMax ? gpu::AllReduceOperation::MAXUI
-                  : gpu::AllReduceOperation::MINUI,
-            op.getUniform(), op.getClusterSize(), op.getClusterStride());
+        Value ml = reduce32(lo2, isMax ? gpu::AllReduceOperation::MAXUI
+                                       : gpu::AllReduceOperation::MINUI);
         Value h64 = arith::ShLIOp::create(
             rewriter, loc, arith::ExtUIOp::create(rewriter, loc, i64, mh), c32);
         Value l64 = arith::ExtUIOp::create(rewriter, loc, i64, ml);
@@ -5902,9 +5585,7 @@ struct LowerGpuOpsToAIROpsPass final
         Type type = op.getType();
         if (!size || (*size != 8 && *size != 16) || op.getClusterStride() != 1 ||
             !(type.isInteger(32) || isa<FloatType>(type)) ||
-            ((op.getOp() == gpu::AllReduceOperation::MAXIMUMF ||
-              op.getOp() == gpu::AllReduceOperation::MINIMUMF) &&
-             !type.isF32()))
+            (isOrderedFloatMinMax(op.getOp()) && !type.isF32()))
           return failure();
         Location loc = op.getLoc();
         Value v = gpu::SubgroupReduceOp::create(rewriter, loc, op.getValue(),
@@ -6026,45 +5707,42 @@ struct LowerGpuOpsToAIROpsPass final
       if (ArrayAttr old = f.getPassthroughAttr())
         passthrough.append(old.begin(), old.end());
       passthrough.push_back(StringAttr::get(ctx, "air-kernel"));
-      auto knownBlockSize = gpuDialect->getKnownBlockSizeAttrHelper();
-      if (DenseI32ArrayAttr size = knownBlockSize.getAttr(f)) {
-        int64_t threads = 1;
-        for (int32_t d : size.asArrayRef())
-          threads *= d;
+      auto hint = [&](const Twine &name, const Twine &value) {
         passthrough.push_back(ArrayAttr::get(
-            ctx, {StringAttr::get(ctx, "agx-max-threads-per-threadgroup"),
-                  StringAttr::get(ctx, std::to_string(threads))}));
+            ctx, {StringAttr::get(ctx, name), StringAttr::get(ctx, value)}));
+      };
+      auto join = [](ArrayRef<int64_t> v) {
+        std::string out;
+        for (int64_t x : v)
+          out += (out.empty() ? "" : ",") + std::to_string(x);
+        return out;
+      };
+      DenseI32ArrayAttr knownSize =
+          gpuDialect->getKnownBlockSizeAttrHelper().getAttr(f);
+      SmallVector<int64_t> size;
+      if (knownSize) {
+        size.assign(knownSize.asArrayRef().begin(),
+                    knownSize.asArrayRef().end());
+        int64_t threads = 1;
+        for (int64_t d : size)
+          threads *= d;
+        hint("agx-max-threads-per-threadgroup", Twine(threads));
         // and each extent (the AGX backend bounds the threadgroup's
         // positions and sizes by it)
-        std::string dims;
-        for (int32_t d : size.asArrayRef())
-          dims += (dims.empty() ? "" : ",") + std::to_string(d);
-        passthrough.push_back(ArrayAttr::get(
-            ctx, {StringAttr::get(ctx, "agx-threads-per-threadgroup"),
-                  StringAttr::get(ctx, dims)}));
+        hint("agx-threads-per-threadgroup", join(size));
       }
       // The grid's extents when known (the launch promises them): the AGX
       // backend bounds the position special registers by them just before
       // instruction selection.
       auto knownGridSize = gpuDialect->getKnownGridSizeAttrHelper();
       if (DenseI32ArrayAttr grid = knownGridSize.getAttr(f)) {
-        auto join = [](ArrayRef<int64_t> v) {
-          std::string out;
-          for (int64_t x : v)
-            out += (out.empty() ? "" : ",") + std::to_string(x);
-          return out;
-        };
         SmallVector<int64_t> groups(grid.asArrayRef());
-        passthrough.push_back(ArrayAttr::get(
-            ctx, {StringAttr::get(ctx, "agx-threadgroups-per-grid"),
-                  StringAttr::get(ctx, join(groups))}));
-        if (DenseI32ArrayAttr size = knownBlockSize.getAttr(f)) {
+        hint("agx-threadgroups-per-grid", join(groups));
+        if (knownSize) {
           SmallVector<int64_t> threads;
-          for (auto [g, b] : llvm::zip(grid.asArrayRef(), size.asArrayRef()))
-            threads.push_back(int64_t(g) * b);
-          passthrough.push_back(ArrayAttr::get(
-              ctx, {StringAttr::get(ctx, "agx-threads-per-grid"),
-                    StringAttr::get(ctx, join(threads))}));
+          for (auto [g, b] : llvm::zip(groups, size))
+            threads.push_back(g * b);
+          hint("agx-threads-per-grid", join(threads));
         }
       }
       if (auto it = kernelBounds.find(f.getName()); it != kernelBounds.end()) {
@@ -6074,12 +5752,8 @@ struct LowerGpuOpsToAIROpsPass final
         for (auto [kind, b] : llvm::enumerate(it->second)) {
           if (!b[0] && !b[1] && !b[2])
             continue;
-          passthrough.push_back(ArrayAttr::get(
-              ctx, {StringAttr::get(ctx, std::string("agx-upper-bounds:") +
-                                             roles[kind]),
-                    StringAttr::get(ctx, std::to_string(b[0]) + "," +
-                                             std::to_string(b[1]) + "," +
-                                             std::to_string(b[2]))}));
+          hint(Twine("agx-upper-bounds:") + roles[kind],
+               Twine(b[0]) + "," + Twine(b[1]) + "," + Twine(b[2]));
         }
       }
       f.setPassthroughAttr(ArrayAttr::get(ctx, passthrough));

@@ -177,35 +177,6 @@ static bool collectAccesses(Instruction *Add, PHINode *P, Value *Base,
   return true;
 }
 
-/// Versions L on Unsafe: L runs where it is false, a copy as L was where it
-/// is true (L in simplify form, one exit block, LCSSA form).
-static void versionOn(Loop *L, Value *Unsafe, LoopInfo &LI,
-                      DominatorTree &DT) {
-  BasicBlock *CheckBB = L->getLoopPreheader();
-  BasicBlock *PH = SplitBlock(CheckBB, CheckBB->getTerminator(), &DT, &LI,
-                              nullptr, L->getHeader()->getName() + ".words.ph");
-  ValueToValueMapTy VMap;
-  SmallVector<BasicBlock *, 8> Blocks;
-  Loop *Orig = cloneLoopWithPreheader(PH, CheckBB, L, VMap, ".words.orig",
-                                      &LI, &DT, Blocks);
-  remapInstructionsInBlocks(Blocks, VMap);
-  Instruction *Term = CheckBB->getTerminator();
-  IRBuilder<>(Term).CreateCondBr(Unsafe, Orig->getLoopPreheader(),
-                                 L->getLoopPreheader());
-  Term->eraseFromParent();
-  BasicBlock *Exit = L->getExitBlock();
-  DT.changeImmediateDominator(Exit, CheckBB);
-  BasicBlock *Exiting = L->getExitingBlock();
-  auto *OrigExiting = cast<BasicBlock>(VMap[Exiting]);
-  for (PHINode &PN : Exit->phis()) {
-    Value *V = PN.getIncomingValueForBlock(Exiting);
-    Value *Mapped = VMap.lookup(V);
-    PN.addIncoming(Mapped ? Mapped : V, OrigExiting);
-  }
-  formDedicatedExitBlocks(Orig, &DT, &LI, nullptr, true);
-  formDedicatedExitBlocks(L, &DT, &LI, nullptr, true);
-}
-
 bool AGXWordCounterVersioning::runOnFunction(Function &F) {
   if (!EnableWordCounterVersioning || skipFunction(F) ||
       F.getCallingConv() != CallingConv::AGX_KERNEL)
@@ -398,7 +369,7 @@ bool AGXWordCounterVersioning::runOnFunction(Function &F) {
       Safe = B.CreateICmpEQ(
           Ballot, B.CreateIntrinsic(Intrinsic::agx_simd_ballot, {}, {B.getTrue()}));
     }
-    versionOn(L, B.CreateNot(Safe), LI, DT);
+    AGX::versionLoopOn(L, B.CreateNot(Safe), ".words", LI, DT);
     // the copy for counters that fit: one 32-bit counter of words from 0,
     // each access at its counter's start (plus its base and constant) and
     // that many words

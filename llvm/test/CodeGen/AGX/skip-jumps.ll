@@ -1,7 +1,5 @@
 ; RUN: llc -mtriple=agx -agx-fold-condition-chains=0 -agx-preisel-simplifycfg=0 -mcpu=agx-g14c -verify-machineinstrs < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -agx-fold-condition-chains=0 -agx-preisel-simplifycfg=0 -mcpu=agx-g14c -agx-max-unskipped-instrs=0 -verify-machineinstrs < %s | FileCheck %s --check-prefix=ALWAYS
-; RUN: llc -mtriple=agx -agx-fold-condition-chains=0 -agx-preisel-simplifycfg=0 -mcpu=agx-g14c -agx-unskipped-loads=0 -verify-machineinstrs < %s | FileCheck %s --check-prefix=NOLOADS
-; RUN: llc -mtriple=agx -agx-fold-condition-chains=0 -agx-preisel-simplifycfg=0 -mcpu=agx-g14c -agx-unskipped-device-stores=0 -verify-machineinstrs < %s | FileCheck %s --check-prefix=NOSTORES
 
 ; A short ALU-only body runs with an empty execution mask instead of being
 ; jumped over (B31), and so does one with a plain load (L15-E432) or a plain
@@ -36,9 +34,6 @@ join:
 ; CHECK:         if_icmp
 ; CHECK-NOT:     jmp_exec_none
 ; CHECK:         device_store
-; NOSTORES-LABEL: {{^}}memory:
-; NOSTORES:      if_icmp
-; NOSTORES-NEXT: jmp_exec_none
 define agx_kernel void @memory(ptr addrspace(1) %out, i32 %n) {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
@@ -57,9 +52,6 @@ join:
 ; CHECK-NOT:     jmp_exec_none
 ; CHECK:         device_load
 ; CHECK:         pop_exec
-; NOLOADS-LABEL: {{^}}guarded_load:
-; NOLOADS:       if_icmp
-; NOLOADS-NEXT:  jmp_exec_none
 define agx_kernel void @guarded_load(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %n) {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.grid.x()

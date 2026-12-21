@@ -27,10 +27,6 @@ using namespace llvm;
 
 // AIR threadgroup address space.
 
-// AIR barrier intrinsic names (new and legacy).
-static constexpr StringLiteral kBarrier("air.wg.barrier");
-static constexpr StringLiteral kBarrierOld("air.threadgroup.barrier");
-
 static bool isTGStore(const Instruction *I) {
   if (auto *SI = dyn_cast<StoreInst>(I))
     return SI->getPointerAddressSpace() == metal::AS::Threadgroup;
@@ -47,7 +43,7 @@ static bool isBarrierCall(const Instruction *I) {
   if (auto *CI = dyn_cast<CallInst>(I))
     if (const Function *F = CI->getCalledFunction()) {
       StringRef N = F->getName();
-      return N == kBarrier || N == kBarrierOld;
+      return N == kAIRBarrier || N == kAIRBarrierOld;
     }
   return false;
 }
@@ -57,11 +53,11 @@ static bool isBarrierCall(const Instruction *I) {
 static CallInst *createBarrier(IRBuilder<> &B, Module &M) {
   LLVMContext &Ctx = M.getContext();
   Type *I32 = Type::getInt32Ty(Ctx);
-  Function *Existing = M.getFunction(kBarrier);
+  Function *Existing = M.getFunction(kAIRBarrier);
   bool WithOrder = Existing && Existing->arg_size() == 3;
   SmallVector<Type *, 3> Params(WithOrder ? 3 : 2, I32);
   FunctionCallee FC = M.getOrInsertFunction(
-      kBarrier, FunctionType::get(Type::getVoidTy(Ctx), Params, false));
+      kAIRBarrier, FunctionType::get(Type::getVoidTy(Ctx), Params, false));
   // mem_threadgroup, (seq_cst,) thread_scope_threadgroup.
   if (WithOrder)
     return B.CreateCall(FC, {ConstantInt::get(I32, 2), ConstantInt::get(I32, 5),
@@ -145,12 +141,55 @@ static bool mayDifferBetweenThreads(const Instruction &I) {
          N.starts_with("air.simd") || N.starts_with("air.atomic.");
 }
 
+/// Removes the second of two threadgroup barriers in a block with no memory
+/// access or call between them.
+static bool coalesceBarriers(Function &F) {
+  bool Changed = false;
+  for (BasicBlock &BB : F) {
+    Instruction *PrevBarrier = nullptr;
+    SmallVector<Instruction *, 8> ToErase;
+    for (Instruction &I : BB) {
+      if (isBarrierCall(&I)) {
+        if (PrevBarrier)
+          ToErase.push_back(&I);
+        else
+          PrevBarrier = &I;
+        continue;
+      }
+      if (isTGStore(&I) || isTGLoad(&I) || isa<CallInst>(I) ||
+          I.mayReadOrWriteMemory())
+        PrevBarrier = nullptr;
+    }
+    for (Instruction *I : ToErase) {
+      I->eraseFromParent();
+      Changed = true;
+    }
+  }
+  return Changed;
+}
+
+/// Whether the module says that it has every barrier its program needs
+/// (module flag air.explicit-barriers, nonzero): a producer whose source
+/// language makes synchronization explicit, such as PTX (bar.sync) or MLIR's
+/// gpu.barrier. The barriers inserted below would only slow such a program
+/// down, on the device and in every consumer that reads its AIR back.
+static bool hasExplicitBarriers(const Module &M) {
+  auto *Flag = mdconst::extract_or_null<ConstantInt>(
+      M.getModuleFlag("air.explicit-barriers"));
+  return Flag && !Flag->isZero();
+}
+
 static bool tgBarrierInsert(Module &M) {
   bool Changed = false;
+  const bool Explicit = hasExplicitBarriers(M);
 
   for (Function &F : M) {
     if (F.isDeclaration())
       continue;
+    if (Explicit) {
+      Changed |= coalesceBarriers(F);
+      continue;
+    }
 
     // Collect blocks with TG stores and loads.
     SmallPtrSet<BasicBlock *, 8> TGStoreBlocks, TGLoadBlocks;
@@ -396,46 +435,11 @@ static bool tgBarrierInsert(Module &M) {
       Changed = true;
     }
 
-    for (BasicBlock &BB : F) {
-      Instruction *PrevBarrier = nullptr;
-      SmallVector<Instruction *, 8> ToErase;
-      for (Instruction &I : BB) {
-        if (isBarrierCall(&I)) {
-          if (PrevBarrier)
-            ToErase.push_back(&I);
-          else
-            PrevBarrier = &I;
-          continue;
-        }
-        if (isTGStore(&I) || isTGLoad(&I) || isa<CallInst>(I) ||
-            I.mayReadOrWriteMemory())
-          PrevBarrier = nullptr;
-      }
-      for (Instruction *I : ToErase) {
-        I->eraseFromParent();
-        Changed = true;
-      }
-    }
+    Changed |= coalesceBarriers(F);
   }
 
   return Changed;
 }
 
-PreservedAnalyses AIRTGBarrierInsertPass::run(Module &M,
-                                                ModuleAnalysisManager &AM) {
-  return tgBarrierInsert(M) ? PreservedAnalyses::none()
-                            : PreservedAnalyses::all();
-}
-
-bool AIRTGBarrierInsertLegacy::runOnModule(Module &M) {
-  return tgBarrierInsert(M);
-}
-
-char AIRTGBarrierInsertLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRTGBarrierInsertLegacy, DEBUG_TYPE,
-                "AIR Threadgroup Barrier Insertion", false, false)
-
-ModulePass *llvm::createAIRTGBarrierInsertLegacyPass() {
-  return new AIRTGBarrierInsertLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRTGBarrierInsert, tgBarrierInsert,
+                       "AIR Threadgroup Barrier Insertion")

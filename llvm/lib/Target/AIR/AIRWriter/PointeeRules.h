@@ -28,6 +28,10 @@
 namespace llvm {
 namespace metal {
 
+/// The type an air.atomic.* function operates on, from the suffix of its name
+/// (.i32, .i64 or .f32), or null for another suffix.
+Type *atomicElemFromName(StringRef Name, LLVMContext &Ctx);
+
 Type *atomicPointeeFromUsers(Value *Ptr);
 
 Type *mmaElemFromName(StringRef Name, LLVMContext &Ctx);

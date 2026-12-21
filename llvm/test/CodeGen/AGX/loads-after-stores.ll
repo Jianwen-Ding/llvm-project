@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-sched-loads-after-stores=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A loop over a thread's own row (its address the thread position times 512)
 ; of light work: the second half's loads stay after the first half's store
@@ -10,10 +9,6 @@
 ; CHECK: device_store
 ; CHECK: device_load
 ; CHECK: device_store
-; OFF-LABEL: rows:
-; OFF: device_load
-; OFF-NEXT: device_load
-; OFF: device_store
 
 ; A column (the thread position not scaled): both loads first.
 ; CHECK-LABEL: cols:

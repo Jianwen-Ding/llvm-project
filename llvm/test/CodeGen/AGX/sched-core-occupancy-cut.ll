@@ -1,16 +1,14 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants -agx-sched-core-occupancy-cut=18 < %s | FileCheck %s --check-prefix=OLD
 ;
 ; MLIR's row_exp (y = exp(x - s) over rows of 512, a thread per row; mlir-opt,
 ; opt -O3): its unrolled loop of 16 exponentials, four 16-byte loads, is a
-; region of few device loads for each instruction (agx-sched-core-occupancy),
-; whose free order took 48 -> 74 halves, the core's SIMD-groups 68 -> 40 (a
-; cut of 1.7 times): kept until L15-E761, the original order since (a cut of
-; 1.2 times or more), 37 -> 29 registers, 44 -> 55 resident groups in
-; agx-bench's count, tput 2608.8 -> 2472.3.
+; region of few device loads for each instruction, whose free order took
+; 48 -> 74 halves, the core's SIMD-groups 68 -> 40 (a cut of 1.7 times): kept
+; until L15-E761, the original order since (a cut of 1.2 times or more),
+; 37 -> 29 registers, 44 -> 55 resident groups in agx-bench's count, tput
+; 2608.8 -> 2472.3.
 
 ; CHECK: general purpose registers: 29 x 32-bit
-; OLD: general purpose registers: 37 x 32-bit
 
 target datalayout = "e-m:e-p:64:64-p1:64:64-p3:32:32-p4:64:64-p5:32:32-i1:8-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-v16:16-v32:32-v64:64-v96:32-v128:128-n16:32:64-S32-A5-G1"
 target triple = "agx"

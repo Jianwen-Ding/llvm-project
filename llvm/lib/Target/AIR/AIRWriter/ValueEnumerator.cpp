@@ -15,6 +15,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "ValueEnumerator.h"
+#include "PointeeRules.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -75,14 +76,11 @@ ValueEnumerator::ValueEnumerator(Module &M, const PointeeTypeMap &PTM)
   addType(Type::getVoidTy(Ctx));
   addType(Type::getFloatTy(Ctx));
 
-  {
-    StructType *EventTy = StructType::getTypeByName(Ctx, kEventTypeName);
-    if (EventTy) {
-      addType(EventTy);
-      auto *PtrAs3 = PointerType::get(Ctx, 3);
-      inferredPointee[PtrAs3] = EventTy;
-      ptrTypeIdx(PtrAs3, EventTy);
-    }
+  if (StructType *EventTy = StructType::getTypeByName(Ctx, kEventTypeName)) {
+    addType(EventTy);
+    auto *PtrAs3 = PointerType::get(Ctx, 3);
+    inferredPointee[PtrAs3] = EventTy;
+    ptrTypeIdx(PtrAs3, EventTy);
   }
 
   for (auto &F : M)
@@ -126,8 +124,7 @@ ValueEnumerator::ValueEnumerator(Module &M, const PointeeTypeMap &PTM)
 
         if (auto *AI = dyn_cast<AllocaInst>(&I)) {
           addType(AI->getAllocatedType());
-          ptrTypeIdx(PointerType::get(M.getContext(), 0),
-                     AI->getAllocatedType());
+          ptrTypeIdx(PtrAs0, AI->getAllocatedType());
         }
 
         if (auto *SI = dyn_cast<StoreInst>(&I)) {
@@ -143,9 +140,7 @@ ValueEnumerator::ValueEnumerator(Module &M, const PointeeTypeMap &PTM)
           if (isa<UndefValue>(GEP->getPointerOperand()))
             ptrTypeIdx(GEP->getPointerOperand()->getType(),
                        GEP->getSourceElementType());
-        }
 
-        if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
           if (GEP->getType()->isPointerTy()) {
             Type *ResultPointee = GEP->getResultElementType();
             unsigned AddrSpace = GEP->getType()->getPointerAddressSpace();
@@ -153,27 +148,23 @@ ValueEnumerator::ValueEnumerator(Module &M, const PointeeTypeMap &PTM)
               if (auto *PtmTy = PTM.get(GEP))
                 ResultPointee = PtmTy;
             }
-            ptrTypeIdx(PointerType::get(M.getContext(), AddrSpace),
-                       ResultPointee);
+            ptrTypeIdx(GEP->getType(), ResultPointee);
           }
         }
 
         if (auto *PN = dyn_cast<PHINode>(&I)) {
           if (PN->getType()->isPointerTy()) {
-            unsigned AddrSpace = PN->getType()->getPointerAddressSpace();
             Type *Pointee = PTM.get(PN);
             if (!Pointee)
-              Pointee = Type::getFloatTy(M.getContext());
-            ptrTypeIdx(PointerType::get(M.getContext(), AddrSpace), Pointee);
+              Pointee = Type::getFloatTy(Ctx);
+            ptrTypeIdx(PN->getType(), Pointee);
           }
         }
 
         if (!isa<AllocaInst>(&I) && !isa<GetElementPtrInst>(&I) &&
             I.getType()->isPointerTy())
           if (auto *PtmTy = PTM.get(&I))
-            ptrTypeIdx(PointerType::get(M.getContext(),
-                                        I.getType()->getPointerAddressSpace()),
-                       PtmTy);
+            ptrTypeIdx(I.getType(), PtmTy);
       }
     }
   }
@@ -265,9 +256,7 @@ unsigned ValueEnumerator::typeIdx(Type *T) {
 }
 
 unsigned ValueEnumerator::ptrTypeIdxForValue(const Value *V) {
-  Type *Pointee = nullptr;
-  if (auto *Ty = PTM.get(const_cast<Value *>(V)))
-    Pointee = Ty;
+  Type *Pointee = PTM.get(const_cast<Value *>(V));
   if (!Pointee)
     Pointee = pointeeType(V->getType());
   if (frozen && !typeMap.count(TypeEntry{V->getType(), Pointee})) {
@@ -339,11 +328,6 @@ Type *ValueEnumerator::pointeeType(Type *PtrTy) const {
   auto It = inferredPointee.find(PtrTy);
   if (It != inferredPointee.end())
     return It->second;
-  if (auto *PT = dyn_cast<PointerType>(PtrTy)) {
-    unsigned AddrSpace = PT->getAddressSpace();
-    if (AddrSpace == 1 || AddrSpace == 3)
-      return Type::getFloatTy(PtrTy->getContext());
-  }
   return Type::getFloatTy(PtrTy->getContext());
 }
 
@@ -369,18 +353,13 @@ unsigned ValueEnumerator::addType(Type *T) {
   if (isa<PointerType>(T))
     return ptrTypeIdx(T, pointeeType(T));
 
-  if (auto *FT = dyn_cast<FunctionType>(T)) {
-    TypeEntry E{T, nullptr};
-    auto It = typeMap.find(E);
-    if (It != typeMap.end())
-      return It->second;
-    return addFunctionType(FT, nullptr);
-  }
-
   TypeEntry E{T, nullptr};
   auto It = typeMap.find(E);
   if (It != typeMap.end())
     return It->second;
+
+  if (auto *FT = dyn_cast<FunctionType>(T))
+    return addFunctionType(FT, nullptr);
 
   if (auto *VT = dyn_cast<VectorType>(T)) {
     addType(VT->getElementType());
@@ -434,11 +413,8 @@ unsigned ValueEnumerator::addFunctionType(FunctionType *FT, const Function *F) {
     Type *RetPointee = nullptr;
 
     if (F && F->isDeclaration() &&
-        F->getName().starts_with("air.simdgroup_async_copy")) {
-      auto &Ctx = F->getContext();
-      if (auto *EventTy = StructType::getTypeByName(Ctx, kEventTypeName))
-        RetPointee = EventTy;
-    }
+        F->getName().starts_with("air.simdgroup_async_copy"))
+      RetPointee = StructType::getTypeByName(F->getContext(), kEventTypeName);
 
     if (!RetPointee && F && F->isDeclaration()) {
       for (auto *U : F->users()) {
@@ -483,26 +459,17 @@ SmallVector<unsigned, 8> ValueEnumerator::paramIndices(FunctionType *FT,
 
     if (F && F->isDeclaration()) {
       StringRef Name = F->getName();
-      if (Name.starts_with("air.atomic.")) {
-        unsigned AddrSpace = cast<PointerType>(PT)->getAddressSpace();
-        if (AddrSpace == 1 || AddrSpace == 3) {
-          if (Name.ends_with(".i32"))
-            Pointee = Type::getInt32Ty(F->getContext());
-          else if (Name.ends_with(".f32"))
-            Pointee = Type::getFloatTy(F->getContext());
-        }
-      }
+      unsigned AddrSpace = PT->getPointerAddressSpace();
+      bool DeviceOrTG = AddrSpace == 1 || AddrSpace == 3;
+      if (DeviceOrTG && Name.starts_with("air.atomic."))
+        Pointee = atomicElemFromName(Name, F->getContext());
 
-      if (Name.starts_with("air.simdgroup_async_copy")) {
-        unsigned AddrSpace = cast<PointerType>(PT)->getAddressSpace();
-        if (AddrSpace == 1 || AddrSpace == 3)
-          Pointee = Type::getInt8Ty(F->getContext());
-      }
+      if (DeviceOrTG && Name.starts_with("air.simdgroup_async_copy"))
+        Pointee = Type::getInt8Ty(F->getContext());
 
       if (Name == "air.wait_simdgroup_events" && I == 1) {
-        auto *PtrAs3 = PointerType::get(F->getContext(), 3);
-        Pointee = PtrAs3;
-        ParamIndices.push_back(ptrTypeIdx(PT, Pointee));
+        ParamIndices.push_back(
+            ptrTypeIdx(PT, PointerType::get(F->getContext(), 3)));
         continue;
       }
     }

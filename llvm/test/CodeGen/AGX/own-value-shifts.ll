@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-own-value-shifts=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; select(lane < 32 - k, shuffle_down(v, k), v) is the shuffle: AIR's shifts
 ; leave the lanes without a source lane their own value (as
@@ -10,8 +9,6 @@
 ; CHECK: simd_shuffle_down
 ; CHECK-NOT: icmpsel
 ; CHECK: stop
-; OFF-LABEL: down:
-; OFF: icmpsel ult
 define agx_kernel void @down(ptr addrspace(1) %p) {
   %lane = call i32 @llvm.agx.thread.index.in.simdgroup()
   %t = call i32 @llvm.agx.thread.position.in.grid.x()

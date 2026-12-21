@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare -agx-ranged-compares-bounds=0 < %s | FileCheck %s --check-prefix=OFF
 ;
 ; A padded stencil's centre tap: (x | y) <u 1024 with x, y below MLIR's
 ; upper bounds of 1024 (agx-upper-bounds) holds: the or's known bits have
@@ -10,8 +9,6 @@
 ; CHECK: br i1 true, label %load, label %next
 ; CHECK: br i1 %in2, label %load2, label %done
 ; CHECK: ret void
-; OFF-LABEL: @centre(
-; OFF: br i1 %in, label %load, label %next
 define agx_kernel void @centre(ptr addrspace(1) %p, ptr addrspace(1) %o) #0 {
 entry:
   %x = call i32 @llvm.agx.thread.position.in.grid.x()

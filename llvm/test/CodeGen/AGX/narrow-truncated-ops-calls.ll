@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-experimental-leaf-calls -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-experimental-leaf-calls -agx-narrow-truncated-dag-ops=0 -agx-fold-constant-address-chains=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A called function stores through a generic pointer that its only caller
 ; makes from a private array (Cycles' SVM stack): the private address is the
@@ -7,9 +6,6 @@
 ; CHECK-LABEL: store_stack:
 ; CHECK-NOT:   iadd r{{[0-9]+}}_r{{[0-9]+}},
 ; CHECK:       stack_store
-; OFF-LABEL:   store_stack:
-; OFF:         iadd r{{[0-9]+}}_r{{[0-9]+}},
-; OFF:         stack_store
 define void @store_stack(ptr %stack, i64 %i, float %v) noinline {
   %p = getelementptr inbounds float, ptr %stack, i64 %i
   store float %v, ptr %p, align 4

@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-merged-index-chains=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A device access at a chain of geps (a memref subview's offset, then the
 ; element's index, as expand-strided-metadata lowers them), whose indices
@@ -10,8 +9,6 @@
 ; CHECK-NOT: iadd {{r[0-9]+}}_{{r[0-9]+}}
 ; CHECK: device_load 0, i32, x, {{r[0-9]+}}, u0_u1, {{r[0-9]+}}, unsigned
 ; CHECK: device_store 0, i32, x, {{r[0-9]+}}, u2_u3, {{r[0-9]+}}, unsigned
-; OFF-LABEL: subview:
-; OFF: iadd {{r[0-9]+}}_{{r[0-9]+}}
 define agx_kernel void @subview(ptr addrspace(1) nofree readonly captures(none) %0, ptr addrspace(1) nofree writeonly captures(none) %1) local_unnamed_addr #0 {
 entry:
   %2 = tail call i32 @llvm.agx.threadgroup.position.in.grid.x()

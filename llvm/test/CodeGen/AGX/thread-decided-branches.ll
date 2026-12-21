@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare -agx-thread-decided-branches=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s | FileCheck %s --check-prefix=ASM
 
 ; MLIR's find_first: an scf.while whose condition guards its load,
@@ -13,8 +12,6 @@
 ; CHECK:       [[GO:%.*]] = fcmp ole float
 ; CHECK-NOT:   and i1
 ; CHECK:       br i1 [[GO]], label %{{.*}}, label %[[EXIT]]
-; OFF-LABEL: @find_first(
-; OFF:       and i1
 ; ASM-LABEL: find_first:
 ; ASM:       if_icmp r0l, ult
 ; ASM:       device_load

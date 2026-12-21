@@ -29,6 +29,7 @@
 
 #include "AIRInlineNonKernel.h"
 #include "AIR.h"
+#include "AIRKernelParams.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/SCCIterator.h"
 #include "llvm/Analysis/CallGraph.h"
@@ -72,7 +73,7 @@ Count satMul(Count A, Count B) {
 }
 
 bool isKernel(const Function &F, bool HaveKernelAttr) {
-  return HaveKernelAttr ? F.hasFnAttribute("air-kernel") : false;
+  return HaveKernelAttr && F.hasFnAttribute("air-kernel");
 }
 
 // Whether a kept function may take or return a value of type T: not a
@@ -138,6 +139,13 @@ bool mayKeep(const Function &F) {
   return true;
 }
 
+// The function I calls directly, if I is a call of a function defined here.
+Function *definedCallee(Instruction &I) {
+  auto *CI = dyn_cast<CallInst>(&I);
+  Function *Callee = CI ? CI->getCalledFunction() : nullptr;
+  return Callee && !Callee->isDeclaration() ? Callee : nullptr;
+}
+
 unsigned instructionCount(const Function &F) {
   unsigned N = 0;
   for (const BasicBlock &BB : F)
@@ -168,18 +176,14 @@ static bool inlineNonKernel(Module &M) {
   // functions nothing calls are dead (the mid-end optimizer may inline a
   // helper's only call site itself, leaving it uncalled); without marks they
   // are the kernels.
-  bool HaveKernelAttr = any_of(M, [](const Function &F) {
-    return !F.isDeclaration() && F.hasFnAttribute("air-kernel");
-  });
+  bool HaveKernelAttr = moduleMarksKernels(M);
 
   // The direct calls of each defined function, by caller.
   DenseMap<Function *, SmallVector<CallInst *, 4>> CallsOf;
   for (Function *F : PostOrder)
     for (Instruction &I : instructions(*F))
-      if (auto *CI = dyn_cast<CallInst>(&I))
-        if (Function *Callee = CI->getCalledFunction();
-            Callee && !Callee->isDeclaration())
-          CallsOf[Callee].push_back(CI);
+      if (Function *Callee = definedCallee(I))
+        CallsOf[Callee].push_back(cast<CallInst>(&I));
   auto IsRoot = [&](Function *F) {
     return isKernel(*F, HaveKernelAttr) ||
            (!HaveKernelAttr && !CallsOf.count(F));
@@ -215,12 +219,10 @@ static bool inlineNonKernel(Module &M) {
     Count S = instructionCount(*F);
     bool TG = usesThreadgroupVariable(*F);
     for (Instruction &I : instructions(*F))
-      if (auto *CI = dyn_cast<CallInst>(&I))
-        if (Function *Callee = CI->getCalledFunction();
-            Callee && !Callee->isDeclaration() && !Keep.lookup(Callee)) {
-          S = satAdd(S, Size.lookup(Callee));
-          TG |= Threadgroup.lookup(Callee);
-        }
+      if (Function *Callee = definedCallee(I); Callee && !Keep.lookup(Callee)) {
+        S = satAdd(S, Size.lookup(Callee));
+        TG |= Threadgroup.lookup(Callee);
+      }
     Size[F] = S;
     Threadgroup[F] = TG;
     Count N = FullCopies.lookup(F);
@@ -260,10 +262,8 @@ static bool inlineNonKernel(Module &M) {
       continue;
     SmallVector<CallInst *, 16> ToInline;
     for (Instruction &I : instructions(*F))
-      if (auto *CI = dyn_cast<CallInst>(&I))
-        if (Function *Callee = CI->getCalledFunction();
-            Callee && !Callee->isDeclaration() && !Keep.lookup(Callee))
-          ToInline.push_back(CI);
+      if (Function *Callee = definedCallee(I); Callee && !Keep.lookup(Callee))
+        ToInline.push_back(cast<CallInst>(&I));
     for (CallInst *CI : ToInline) {
       Function *Callee = CI->getCalledFunction();
       // Strip noinline so InlineFunction succeeds even on frontend-marked
@@ -310,21 +310,5 @@ static bool inlineNonKernel(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses AIRInlineNonKernelPass::run(Module &M,
-                                                ModuleAnalysisManager &AM) {
-  return inlineNonKernel(M) ? PreservedAnalyses::none()
-                            : PreservedAnalyses::all();
-}
-
-bool AIRInlineNonKernelLegacy::runOnModule(Module &M) {
-  return inlineNonKernel(M);
-}
-
-char AIRInlineNonKernelLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRInlineNonKernelLegacy, DEBUG_TYPE,
-                "AIR Inline Non-Kernel Functions", false, false)
-
-ModulePass *llvm::createAIRInlineNonKernelLegacyPass() {
-  return new AIRInlineNonKernelLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRInlineNonKernel, inlineNonKernel,
+                       "AIR Inline Non-Kernel Functions")

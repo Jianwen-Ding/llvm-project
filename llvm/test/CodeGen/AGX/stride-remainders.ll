@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-stride-remainders=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A tile copied by the threadgroup, for (l = tid; l < n; l += 256) with
 ; column l % 16 (the PTX front end's l - (l & -16)): the step adds only
@@ -13,10 +12,6 @@ declare i32 @llvm.agx.thread.position.in.threadgroup.x()
 ; CHECK: // =>This Inner Loop Header
 ; CHECK-NOT: and
 ; CHECK: jmp_exec_any
-; OFF-LABEL: tile:
-; OFF: // =>This Inner Loop Header
-; OFF: and
-; OFF: jmp_exec_any
 define agx_kernel void @tile(ptr addrspace(1) %src, ptr addrspace(1) %dst, i32 %n) {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.threadgroup.x()

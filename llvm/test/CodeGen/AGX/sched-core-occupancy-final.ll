@@ -1,7 +1,5 @@
 ; REQUIRES: asserts
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants -agx-sched-core-occupancy-short=0 -debug-only=agx-target-machine -o /dev/null < %s 2>&1 | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants -debug-only=agx-target-machine -o /dev/null < %s 2>&1 | FileCheck %s --check-prefix=SHORT
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants -agx-sched-core-occupancy-short=0 -debug-only=agx-target-machine -agx-sched-core-occupancy-final=0 -o /dev/null < %s 2>&1 | FileCheck %s --check-prefix=OFF
 
 ; where_rows (MLIR corpus): its first region's free order would leave the core
 ; 82 SIMD-groups of 96, so E799 put it back in its original order; another
@@ -10,10 +8,6 @@
 ; (L15-E804). (Its 23 instructions take E806's short cut by default: not reverted.)
 ; SHORT: agx-occupancy decide: loads 0 instrs 23 groups 96 -> 82 threads 0 core 0
 ; SHORT-NOT: agx-occupancy reverted
-; CHECK: agx-occupancy reverted
-; CHECK: agx-occupancy final: free again, halves {{[0-9]+}} beside {{[0-9]+}}
-; OFF: agx-occupancy reverted
-; OFF-NOT: agx-occupancy final
 target datalayout = "e-m:e-p:64:64-p1:64:64-p3:32:32-p4:64:64-p5:32:32-i1:8-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-v16:16-v32:32-v64:64-v96:32-v128:128-n16:32:64-S32-A5-G1"
 target triple = "agx"
 

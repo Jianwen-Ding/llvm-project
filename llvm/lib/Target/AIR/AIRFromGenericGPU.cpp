@@ -17,6 +17,7 @@
 //     i64 @_Z13get_global_idj(i32 dim)    ; global linear id
 //     i64 @_Z14get_local_sizej(i32 dim)   ; threadgroup size
 //     i64 @_Z14get_num_groupsj(i32 dim)   ; grid size in groups
+//     i64 @_Z15get_global_sizej(i32 dim)  ; grid size in threads
 //     void @_Z7barrierj(i32 flags)        ; gpu.barrier
 //
 // AIR expresses the same quantities through its own intrinsics, which return a
@@ -67,16 +68,17 @@ namespace {
 
 // One OpenCL work-item builtin -> the AIR intrinsic that supplies the same
 // per-dimension [3 x i32] vector. Barrier and global-id are special-cased.
-struct IndexBuiltin {
-  StringRef OCLName;  // mangled OpenCL builtin
-  StringRef AIRName;  // AIR intrinsic returning [3 x i32]
+struct BuiltinMapping {
+  StringRef OCLName; // mangled OpenCL builtin
+  StringRef AIRName; // AIR intrinsic returning [3 x i32] (index) or i32 (scalar)
 };
 
-static const IndexBuiltin IndexBuiltins[] = {
+static const BuiltinMapping IndexBuiltins[] = {
     {"_Z12get_local_idj", "air.thread_position_in_threadgroup"},
     {"_Z12get_group_idj", "air.threadgroup_position_in_grid"},
     {"_Z14get_local_sizej", "air.threads_per_threadgroup"},
     {"_Z14get_num_groupsj", "air.threadgroups_per_grid"},
+    {"_Z15get_global_sizej", "air.threads_per_grid"},
 };
 
 static constexpr StringRef kBarrierOCL = "_Z7barrierj";
@@ -87,17 +89,20 @@ static constexpr StringRef kGlobalIdOCL = "_Z13get_global_idj";
 // AIR names are exactly those Apple's `xcrun metal` emits as kernel-arg
 // system-value attributes for the matching `[[*]]` qualifiers, so AIRSystemValues
 // lowers them to implicit kernel params the GPU JIT accepts.
-struct ScalarBuiltin {
-  StringRef OCLName; // mangled OpenCL builtin
-  StringRef AIRName; // AIR intrinsic returning i32
-};
-
-static const ScalarBuiltin ScalarBuiltins[] = {
+static const BuiltinMapping ScalarBuiltins[] = {
     {"_Z18get_sub_group_sizev", "air.threads_per_simdgroup"},
     {"_Z18get_num_sub_groupsv", "air.simdgroups_per_threadgroup"},
     {"_Z16get_sub_group_idv", "air.simdgroup_index_in_threadgroup"},
     {"_Z22get_sub_group_local_idv", "air.thread_index_in_simdgroup"},
 };
+
+// The AIR intrinsic Table maps the OpenCL builtin to, or an empty name.
+static StringRef airNameFor(ArrayRef<BuiltinMapping> Table, StringRef OCLName) {
+  for (const BuiltinMapping &E : Table)
+    if (E.OCLName == OCLName)
+      return E.AIRName;
+  return StringRef();
+}
 
 // Get (or declare) an AIR intrinsic of type `i32 ()`.
 static FunctionCallee getAIRScalarIntrinsic(Module &M, StringRef Name) {
@@ -166,7 +171,8 @@ private:
     SmallVector<Function *, 2> Kernels;
     for (Function &F : M)
       if (!F.isDeclaration() && F.hasFnAttribute("air-kernel") &&
-          !F.hasFnAttribute("air.thread_group_bound"))
+          !F.hasFnAttribute("air.thread_group_bound") &&
+          !AIRBufferPerArgument)
         Kernels.push_back(&F);
 
     for (Function *F : Kernels) {
@@ -292,21 +298,16 @@ private:
   }
 
   static bool isUncalledRoot(const Function &F) {
-    for (const User *U : F.users())
-      if (const auto *CB = dyn_cast<CallBase>(U))
-        if (CB->getCalledFunction() == &F)
-          return false;
-    return true;
+    return none_of(F.users(), [&](const User *U) {
+      const auto *CB = dyn_cast<CallBase>(U);
+      return CB && CB->getCalledFunction() == &F;
+    });
   }
 
   static bool usesGenericGPUBuiltins(const Function &F) {
-    for (const BasicBlock &BB : F)
-      for (const Instruction &I : BB)
-        if (const auto *CI = dyn_cast<CallInst>(&I))
-          if (const Function *Callee = CI->getCalledFunction())
-            if (isHandledBuiltin(Callee->getName()))
-              return true;
-    return false;
+    return any_of(instructions(F), [](const Instruction &I) {
+      return isCallToHandledBuiltin(I);
+    });
   }
 
   bool markKernels(Module &M) {
@@ -330,17 +331,15 @@ private:
 
   bool lowerBuiltins(Module &M) {
     LLVMContext &Ctx = M.getContext();
-    Type *I64 = Type::getInt64Ty(Ctx);
+    Type *I32 = Type::getInt32Ty(Ctx);
     bool Changed = false;
 
     // Collect call sites first; we erase as we go.
     SmallVector<CallInst *, 16> Calls;
     for (Function &F : M)
       for (Instruction &I : instructions(F))
-        if (auto *CI = dyn_cast<CallInst>(&I))
-          if (Function *Callee = CI->getCalledFunction())
-            if (isHandledBuiltin(Callee->getName()))
-              Calls.push_back(CI);
+        if (isCallToHandledBuiltin(I))
+          Calls.push_back(cast<CallInst>(&I));
 
     for (CallInst *CI : Calls) {
       IRBuilder<> B(CI);
@@ -355,48 +354,32 @@ private:
         // mask and a sync scope; mirror what the Triton path emits
         // (mem_flags=2 = device|threadgroup fence, scope=1 = threadgroup), which
         // is the safe superset for an OpenCL barrier(CLK_LOCAL_MEM_FENCE).
-        Type *I32 = Type::getInt32Ty(Ctx);
         FunctionType *FT = FunctionType::get(Type::getVoidTy(Ctx), {I32, I32},
                                              /*isVarArg=*/false);
-        FunctionCallee Bar = M.getOrInsertFunction("air.wg.barrier", FT);
+        FunctionCallee Bar = M.getOrInsertFunction(kAIRBarrier, FT);
         B.CreateCall(Bar, {B.getInt32(2), B.getInt32(1)});
         CI->eraseFromParent();
         Changed = true;
         continue;
       }
 
-      bool IsScalar = false;
-      for (const auto &E : ScalarBuiltins)
-        if (E.OCLName == Name) {
-          Repl = B.CreateCall(getAIRScalarIntrinsic(M, E.AIRName), {}, "air.sg");
-          IsScalar = true;
-          break;
-        }
-      if (IsScalar) {
-        if (CI->getType() != Repl->getType())
-          Repl = B.CreateZExtOrTrunc(Repl, CI->getType());
-        CI->replaceAllUsesWith(Repl);
-        CI->eraseFromParent();
-        Changed = true;
-        continue;
-      }
+      StringRef ScalarName = airNameFor(ScalarBuiltins, Name);
+      if (!ScalarName.empty()) {
+        Repl = B.CreateCall(getAIRScalarIntrinsic(M, ScalarName), {}, "air.sg");
+      } else {
+        Value *Dim = CI->arg_size() ? CI->getArgOperand(0) : B.getInt32(0);
+        if (Dim->getType() != I32)
+          Dim = B.CreateTrunc(Dim, I32);
 
-      Value *Dim = CI->arg_size() ? CI->getArgOperand(0) : B.getInt32(0);
-      if (Dim->getType() != Type::getInt32Ty(Ctx))
-        Dim = B.CreateTrunc(Dim, Type::getInt32Ty(Ctx));
-
-      if (Name == kGlobalIdOCL) {
         // get_global_id(d) is the GLOBAL thread position, which AIR exposes
         // directly as air.thread_position_in_grid -- no need to synthesize it
         // from tid_in_tg + group*size (that path needs air.threads_per_threadgroup,
         // which AIRSystemValues does not yet lower).
-        Repl = emitIndexForDim(B, M, "air.thread_position_in_grid", Dim);
-      } else {
-        StringRef AIRName;
-        for (const auto &E : IndexBuiltins)
-          if (E.OCLName == Name)
-            AIRName = E.AIRName;
-        Repl = emitIndexForDim(B, M, AIRName, Dim);
+        Repl = emitIndexForDim(B, M,
+                               Name == kGlobalIdOCL
+                                   ? StringRef("air.thread_position_in_grid")
+                                   : airNameFor(IndexBuiltins, Name),
+                               Dim);
       }
 
       // OpenCL builtins return size_t (i64 here); the AIR intrinsics give i32.
@@ -415,20 +398,19 @@ private:
     for (Function *F : Dead)
       F->eraseFromParent();
 
-    (void)I64;
     return Changed;
   }
 
   static bool isHandledBuiltin(StringRef Name) {
-    if (Name == kBarrierOCL || Name == kGlobalIdOCL)
-      return true;
-    for (const auto &E : IndexBuiltins)
-      if (E.OCLName == Name)
-        return true;
-    for (const auto &E : ScalarBuiltins)
-      if (E.OCLName == Name)
-        return true;
-    return false;
+    return Name == kBarrierOCL || Name == kGlobalIdOCL ||
+           !airNameFor(IndexBuiltins, Name).empty() ||
+           !airNameFor(ScalarBuiltins, Name).empty();
+  }
+
+  static bool isCallToHandledBuiltin(const Instruction &I) {
+    const auto *CI = dyn_cast<CallInst>(&I);
+    const Function *Callee = CI ? CI->getCalledFunction() : nullptr;
+    return Callee && isHandledBuiltin(Callee->getName());
   }
 };
 

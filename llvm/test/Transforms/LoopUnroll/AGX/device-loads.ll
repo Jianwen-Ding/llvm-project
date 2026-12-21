@@ -1,5 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll=1 -S < %s | FileCheck %s --check-prefix=OFF
 
 ; A single-block loop that loads device memory, with a constant trip count 4
 ; divides, is unrolled 4 times (its loads in flight together); one of a trip
@@ -11,9 +10,6 @@ define void @sum512(ptr addrspace(1) %p, ptr addrspace(1) %o) {
 ; CHECK-COUNT-4: load float
 ; CHECK-NOT: load float
 ; CHECK: br i1
-; OFF-LABEL: @sum512(
-; OFF-COUNT-1: load float
-; OFF-NOT: load float
 entry:
   br label %loop
 loop:
@@ -32,7 +28,6 @@ exit:
 
 define void @sum510(ptr addrspace(1) %p, ptr addrspace(1) %o) {
 ; CHECK-LABEL: @sum510(
-; OFF-LABEL: @sum510(
 ; CHECK-COUNT-1: load float
 ; CHECK-NOT: load float
 entry:

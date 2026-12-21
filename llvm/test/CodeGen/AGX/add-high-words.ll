@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-add-high-words=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A 64-bit value plus or minus one whose low word is zero: the high words
 ; added or subtracted with a 32-bit iadd / isub, the low word kept (no
@@ -10,8 +9,6 @@
 ; CHECK: iadd r3, u3, u4
 ; CHECK-NOT: iadd r{{[0-9]+}}_r{{[0-9]+}}
 ; CHECK: device_store
-; OFF-LABEL: add_hi:
-; OFF: iadd r{{[0-9]+}}_r{{[0-9]+}}
 define agx_kernel void @add_hi(ptr addrspace(1) %p, i64 %x, i32 %y) {
   %w = zext i32 %y to i64
   %h = shl i64 %w, 32
@@ -24,8 +21,6 @@ define agx_kernel void @add_hi(ptr addrspace(1) %p, i64 %x, i32 %y) {
 ; CHECK-NOT: isub r{{[0-9]+}}_r{{[0-9]+}}
 ; CHECK: isub r3, u3, r{{[0-9]+}}
 ; CHECK: device_store
-; OFF-LABEL: sub_hi:
-; OFF: isub r{{[0-9]+}}_r{{[0-9]+}}
 define agx_kernel void @sub_hi(ptr addrspace(1) %p, i64 %x, i32 %y) {
   %w = zext i32 %y to i64
   %h = shl i64 %w, 40

@@ -1,4 +1,6 @@
-; RUN: llc -mtriple=agx -mcpu=agx-g14c < %s | FileCheck %s
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-loop-loads-ahead=0 < %s | FileCheck %s
+; (-agx-loop-loads-ahead=0: the order the scheduler chooses itself, which
+; AGXClusterLoopLoads's loads ahead of the loop's work would otherwise set.)
 ;
 ; L15-E498's loads-first order of a reverted region is not kept where its
 ; registers (with 16 halves of margin for register allocation) would lower

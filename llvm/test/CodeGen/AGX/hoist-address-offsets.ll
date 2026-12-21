@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-hoist-address-offsets=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; agx-bench embedding: a float4 row copied as two i64 (out and table may
 ; overlap, so the copy stays two). The second half's address,
@@ -14,9 +13,6 @@
 ; CHECK:      device_store 0, i32, xy, {{.*}}, r{{[0-9]+}}_r{{[0-9]+}}, [[I]], signed, lsl 2
 ; CHECK-NOT:  iadd r{{[0-9]+}}_r{{[0-9]+}}
 ; CHECK:      jmp_exec_any
-; OFF-LABEL:  embedding:
-; OFF:        Loop Header
-; OFF:        iadd r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}.sx, lsl 4
 
 target triple = "agx-apple-macosx"
 

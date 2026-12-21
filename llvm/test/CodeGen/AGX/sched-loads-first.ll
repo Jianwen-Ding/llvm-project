@@ -1,20 +1,17 @@
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-sched-keep-occupancy-need=0 -agx-sched-loads-first-min-groups=0 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-sched-keep-occupancy-need=0 -agx-sched-original-order-loads-first=0 < %s | FileCheck %s --check-prefix=OFF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-sched-keep-occupancy-need=0 -agx-sched-loads-first-limit=0 < %s | FileCheck %s --check-prefix=DEF
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-sched-keep-occupancy-need=0 < %s | FileCheck %s --check-prefix=LIM
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s --check-prefix=NEED
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants < %s | FileCheck %s --check-prefix=UNIF
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-loop-loads-ahead=0 -O3 -agx-sched-keep-occupancy-need=0 < %s | FileCheck %s --check-prefix=LIM
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-loop-loads-ahead=0 -O3 < %s | FileCheck %s --check-prefix=NEED
+; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-loop-loads-ahead=0 -O3 -agx-uniform-constants < %s | FileCheck %s --check-prefix=UNIF
+; (-agx-loop-loads-ahead=0: the order the scheduler chooses itself, which
+; AGXClusterLoopLoads's loads ahead of the loop's work would otherwise set.)
 ;
 ; MLIR's attention decode (mlir/utils/agx-kernels/bench/attn_decode_f16):
 ; its loop's free schedule needs registers that cut its resident groups, so
 ; the region keeps its original order (L15-E239), but with its ready device
 ; loads first (no barrier or threadgroup access in it), whose registers still
 ; let its threadgroups of 32 in: the keys' and values' loads ahead of each
-; key's work instead of waited for one by one (L15-E498). (75 and 51 since
-; L15-E513's shared fma, 77 and 53 before.) Since L15-E530 that order is
-; dropped where it leaves the core fewer than 28 SIMD-groups: this loop's 26
-; (40 in the plain order) hid less latency than they saved. (OFF 50 since
-; L15-E681's selects on b - a.)
+; key's work instead of waited for one by one (L15-E498). Since L15-E530
+; that order is dropped where it leaves the core fewer than 28 SIMD-groups:
+; this loop's 26 (40 in the plain order) hid less latency than they saved.
 ;
 ; Since L15-E753 (-agx-sched-keep-occupancy-need) the per-key loop of 64 loads
 ; and no stores keeps its free order, its 40 -> 28 groups a third and its
@@ -23,11 +20,8 @@
 ; agx-build-fatbin.py build it, the same 51 registers either way (52 since
 ; L15-E754, UNIF). Since L15-E754 the dropped loads-first order is tried
 ; again with at most 12 loads ahead of their readers, which this loop's 28
-; groups allow (LIM, 1.0% faster than DEF in agx_cost).
+; groups allow (LIM, 1.0% faster in agx_cost than the plain order).
 
-; CHECK: general purpose registers: 75 x 32-bit
-; OFF: general purpose registers: 50 x 32-bit
-; DEF: general purpose registers: 52 x 32-bit
 ; NEED: general purpose registers: 68 x 32-bit
 ; LIM: general purpose registers: 58 x 32-bit
 ; UNIF: general purpose registers: 52 x 32-bit

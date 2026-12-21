@@ -21,6 +21,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "MetalLib.h"
+#include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSet.h"
@@ -30,6 +31,7 @@
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
@@ -38,6 +40,7 @@
 #include "llvm/Object/ELFObjectFile.h"
 #include "llvm/Object/ObjectFile.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Passes/StandardInstrumentations.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Format.h"
@@ -58,6 +61,25 @@
 #include <mutex>
 
 using namespace llvm;
+
+namespace {
+/// The analysis managers of one pass pipeline.
+struct AnalysisManagers {
+  LoopAnalysisManager LAM;
+  FunctionAnalysisManager FAM;
+  CGSCCAnalysisManager CGAM;
+  ModuleAnalysisManager MAM;
+  /// Registers PB's analyses (after any the caller registered itself) and
+  /// the proxies between the managers.
+  void registerWith(PassBuilder &PB) {
+    PB.registerModuleAnalyses(MAM);
+    PB.registerCGSCCAnalyses(CGAM);
+    PB.registerFunctionAnalyses(FAM);
+    PB.registerLoopAnalyses(LAM);
+    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+  }
+};
+} // namespace
 
 static cl::OptionCategory Cat("llvm-air2agx options");
 
@@ -195,6 +217,39 @@ struct CollectingHandler : DiagnosticHandler {
 };
 
 } // namespace
+
+static cl::opt<cl::boolOrDefault> EmulateF64(
+    "emulate-f64",
+    cl::desc("Run the AIR target's air-emulate-f64 on each AIR module first "
+             "(default: when it has doubles or constrained floating point "
+             "intrinsics)"));
+
+// Whether M has what portable AIR lacks: doubles or constrained intrinsics.
+static bool needsF64Emulation(Module &M) {
+  auto IsF64 = [](Type *T) {
+    while (T->isArrayTy() || T->isVectorTy())
+      T = T->isArrayTy() ? T->getArrayElementType()
+                         : cast<VectorType>(T)->getElementType();
+    return T->isDoubleTy();
+  };
+  for (GlobalVariable &G : M.globals())
+    if (IsF64(G.getValueType()))
+      return true;
+  for (Function &F : M) {
+    if (F.getIntrinsicID() != Intrinsic::not_intrinsic &&
+        F.getName().starts_with("llvm.experimental.constrained."))
+      return true;
+    if (IsF64(F.getReturnType()) ||
+        any_of(F.args(), [&](Argument &A) { return IsF64(A.getType()); }))
+      return true;
+    for (Instruction &I : instructions(F))
+      if (IsF64(I.getType()) || any_of(I.operands(), [&](Use &U) {
+            return IsF64(U->getType());
+          }))
+        return true;
+  }
+  return false;
+}
 
 static double msSince(std::chrono::steady_clock::time_point T) {
   return std::chrono::duration<double, std::milli>(
@@ -427,6 +482,33 @@ static void runJob(Job &J) {
   }
 
   bool IsAIR = M->getNamedMetadata("air.kernel") != nullptr;
+  // AIR from a front end that writes it directly (a PTX front end's) may have
+  // doubles and constrained floating point intrinsics (directed rounding):
+  // the AIR target's air-emulate-f64 makes it portable AIR (soft-f64 calls,
+  // which agx-lower-air turns back into AGX's double operations).
+  if (IsAIR && EmulateF64 != cl::boolOrDefault::BOU_FALSE &&
+      (EmulateF64 == cl::boolOrDefault::BOU_TRUE || needsF64Emulation(*M))) {
+    Triple AIRTriple(Triple::normalize("air64-apple-macosx"));
+    std::string AIRErr;
+    const Target *AT = TargetRegistry::lookupTarget(AIRTriple, AIRErr);
+    std::unique_ptr<TargetMachine> ATM(
+        AT ? AT->createTargetMachine(AIRTriple, "", "", TargetOptions(),
+                                     std::nullopt)
+           : nullptr);
+    if (!ATM) {
+      Fail("the AIR target is needed to emulate double precision: " + AIRErr);
+      return;
+    }
+    AnalysisManagers AM;
+    PassBuilder PB(Ctx, ATM.get());
+    AM.registerWith(PB);
+    ModulePassManager MPM;
+    if (auto E = PB.parsePassPipeline(MPM, "air-emulate-f64")) {
+      Fail("air-emulate-f64: " + toString(std::move(E)));
+      return;
+    }
+    MPM.run(*M, AM.MAM);
+  }
   M->setTargetTriple(TT);
   if (!IsAIR)
     M->setDataLayout(TM->createDataLayout());
@@ -447,27 +529,25 @@ static void runJob(Job &J) {
   // then the optimization pipeline.
   auto OptStart = std::chrono::steady_clock::now();
   {
-    LoopAnalysisManager LAM;
-    FunctionAnalysisManager FAM;
-    CGSCCAnalysisManager CGAM;
-    ModuleAnalysisManager MAM;
+    AnalysisManagers AM;
     PipelineTuningOptions PTO;
-    PassBuilder PB(Ctx, TM.get(), PTO);
+    // -print-after-all, -print-changed, ... (as in opt): per-pass translation
+    // validation (zluda_metal/tests/alive/opt_check.py --per-pass) reads them
+    PassInstrumentationCallbacks PIC;
+    StandardInstrumentations SI(Ctx, /*DebugLogging=*/false);
+    SI.registerCallbacks(PIC, &AM.MAM);
+    PassBuilder PB(Ctx, TM.get(), PTO, std::nullopt, &PIC);
     TargetLibraryInfoImpl TLII(TT);
-    FAM.registerPass([&] { return TargetLibraryAnalysis(TLII); });
-    FAM.registerPass([&] { return PB.buildDefaultAAPipeline(); });
-    PB.registerModuleAnalyses(MAM);
-    PB.registerCGSCCAnalyses(CGAM);
-    PB.registerFunctionAnalyses(FAM);
-    PB.registerLoopAnalyses(LAM);
-    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+    AM.FAM.registerPass([&] { return TargetLibraryAnalysis(TLII); });
+    AM.FAM.registerPass([&] { return PB.buildDefaultAAPipeline(); });
+    AM.registerWith(PB);
     OptimizationLevel L = optimizationLevel();
     ModulePassManager MPM = L == OptimizationLevel::O0
                                 ? PB.buildO0DefaultPipeline(L)
                                 : PB.buildPerModuleDefaultPipeline(L);
     if (!NoVerify)
       MPM.addPass(VerifierPass());
-    MPM.run(*M, MAM);
+    MPM.run(*M, AM.MAM);
   }
   J.OptMs = msSince(OptStart);
   if (J.Failed)

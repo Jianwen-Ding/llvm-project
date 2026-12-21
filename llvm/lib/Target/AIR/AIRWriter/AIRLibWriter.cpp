@@ -27,6 +27,9 @@
 #include "PointeeTypeMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/DataLayout.h"
+#include "llvm/IR/DiagnosticInfo.h"
+#include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
@@ -37,6 +40,49 @@ using namespace llvm;
 
 namespace llvm {
 namespace metal {
+
+static void emitTGBytesRemark(Module &M) {
+  Function *F = nullptr;
+  for (Function &Fn : M)
+    if (!Fn.isDeclaration()) {
+      F = &Fn;
+      break;
+    }
+  if (!F || F->empty())
+    return;
+  const DataLayout &DL = M.getDataLayout();
+  uint64_t Total = 0;
+  uint64_t SmemHigh = 0, SmemAlign = 0;
+  for (const GlobalVariable &GV : M.globals()) {
+    if (GV.getAddressSpace() != 3 || GV.isDeclaration())
+      continue;
+    StringRef Name = GV.getName();
+    if (Name.starts_with("global_smem")) {
+      uint64_t Off = 0;
+      if (size_t P = Name.find("__off"); P != StringRef::npos)
+        Name.substr(P + 5).consumeInteger(10, Off);
+      SmemHigh =
+          std::max(SmemHigh, Off + DL.getTypeAllocSize(GV.getValueType()));
+      SmemAlign = std::max(SmemAlign, GV.getAlign().valueOrOne().value());
+      continue;
+    }
+    Total = alignTo(Total, GV.getAlign().valueOrOne()) +
+            DL.getTypeAllocSize(GV.getValueType());
+  }
+  if (SmemHigh)
+    Total = alignTo(Total, SmemAlign) + SmemHigh;
+  OptimizationRemark R("metal-tg", "TGBytes", DebugLoc(), &F->getEntryBlock());
+  R << "threadgroup memory total "
+    << DiagnosticInfoOptimizationBase::Argument("TGBytes", Total);
+  F->getContext().diagnose(R);
+}
+
+PointeeTypeMap prepareModuleForAIRWrite(Module &M) {
+  lowerConstantExprs(M);
+  PointeeTypeMap PTM = buildPointeeTypeMap(M);
+  emitTGBytesRemark(M);
+  return PTM;
+}
 
 // ── Helpers ──────────────────────────────────────────────────────────────
 

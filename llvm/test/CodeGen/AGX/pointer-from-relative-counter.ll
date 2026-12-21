@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-relative-counters=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; x's pointer, stepped by 128 bytes beside a counter j from a runtime start
 ; by 32 whose range is not known (a kernel argument here): j less its start
@@ -14,9 +13,6 @@
 ; CHECK: device_load {{.*}}, [[I:r[0-9]+]], unsigned
 ; CHECK-NEXT: iadd [[I]], [[I]], 32
 ; CHECK: jmp_exec_any
-; OFF-LABEL: from_arg:
-; OFF: Loop Header
-; OFF: iadd r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}, 128
 
 ; From the lane (the int8 GEMV of agx-bench), whose bound the special
 ; register ranges give before AGXNarrowInductions: j is never negative, so it

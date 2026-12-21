@@ -28,6 +28,12 @@ add_llvm_target(AGXCodeGen
   AGXAsmPrinter.cpp
   AGXCmpXchgLoops.cpp
   AGXCodeGenPrepare.cpp
+  AGXCodeGenPrepareDivision.cpp
+  AGXCodeGenPrepareFloat.cpp
+  AGXCodeGenPrepareLanes.cpp
+  AGXCodeGenPrepareMemory.cpp
+  AGXCodeGenPrepareMinMax.cpp
+  AGXCodeGenPrepareNarrowing.cpp
   AGXMathExpansion.cpp
   AGXMemCluster.cpp
   AGXUniformConstants.cpp
@@ -39,10 +45,16 @@ add_llvm_target(AGXCodeGen
   AGXHoistReloads.cpp
   AGXLoadLanesLive.cpp
   AGXHoistFromElseFlow.cpp
-  AGXSinkRemat.cpp
   AGXFrameLowering.cpp
   AGXHoistGuardedLoads.cpp
   AGXAliasVersioning.cpp
+  AGXStrideLoopVersioning.cpp
+  AGXWrapExitLoops.cpp
+  AGXClusterLoopLoads.cpp
+  AGXPipelineLoopLoads.cpp
+  AGXRerollDoubleLoops.cpp
+  AGXAtomicLoadVersioning.cpp
+  AGXBatchGuardedLoads.cpp
   AGXWideIndexVersioning.cpp
   AGXWordCounterVersioning.cpp
   AGXSplitWideAccumulators.cpp

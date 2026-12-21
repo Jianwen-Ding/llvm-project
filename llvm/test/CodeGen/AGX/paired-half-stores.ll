@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-paired-half-stores=false < %s | FileCheck %s --check-prefix=OFF
 
 ; A 4-byte aligned store of 16-bit pairs is one 32-bit store per pair whose
 ; halves are the elements, computed into a register's halves.
@@ -8,9 +7,6 @@
 ; CHECK: fmul16 [[R:r[0-9]+]]l,
 ; CHECK-NEXT: fmul16 [[R]]h,
 ; CHECK-NEXT: device_store 0, i32, x, [[R]], u2_u3, 0, signed
-; OFF-LABEL: f16x2:
-; OFF: device_store 0, i16, x
-; OFF: device_store 0, i16, x
 define void @f16x2(ptr addrspace(1) %p, ptr addrspace(1) %o) {
   %a = load <2 x half>, ptr addrspace(1) %p, align 4
   %q = getelementptr i8, ptr addrspace(1) %p, i64 4

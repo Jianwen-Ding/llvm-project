@@ -4,7 +4,7 @@
 ; rebaseLoopIndices (L15-E398) rewrites as (b + x)[i] once for both. It
 ; collected each access's gep, so this one twice, and the second visit read
 ; the gep the first had erased (L15-E769: a crash, seen first in
-; stencil_row under -agx-addressing-modes=0, where another rewrite had
+; stencil_row with the generic addressing modes, where another rewrite had
 ; merged two loads' addresses).
 
 ; CHECK-LABEL: inplace_offset:

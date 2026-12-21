@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-far-offset-indices=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; Rows of a 2-D buffer at a thread's column, 65536 elements apart: past the
 ; 16-bit immediate index, so the base, uniform, and a 32-bit index register
@@ -12,8 +11,6 @@
 ; CHECK: device_store 0, i32, x, {{r[0-9]+}}, u2_u3, {{r[0-9]+}}, unsigned
 ; CHECK: device_store 0, i32, x, {{r[0-9]+}}, u2_u3, {{r[0-9]+}}, unsigned
 ; CHECK: device_store 0, i32, x, {{r[0-9]+}}, u2_u3, {{r[0-9]+}}, unsigned
-; OFF-LABEL: rows:
-; OFF: iadd {{r[0-9]+}}_{{r[0-9]+}}
 define agx_kernel void @rows(ptr addrspace(1) %in, ptr addrspace(1) %out) #0 {
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
   %z = zext i32 %t to i64

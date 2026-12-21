@@ -66,28 +66,30 @@ public:
 
 } // namespace
 
-char AGXInsertWaits::ID = 0;
+AGX_DEFINE_PASS(AGXInsertWaits, DEBUG_TYPE, "AGX Insert Waits", FunctionPass,
+                createAGXInsertWaitsPass)
 
-INITIALIZE_PASS(AGXInsertWaits, DEBUG_TYPE, "AGX Insert Waits", false, false)
-
-FunctionPass *llvm::createAGXInsertWaitsPass() { return new AGXInsertWaits(); }
-
-static cl::opt<bool> AGXCrossBlockWaits(
-    "agx-cross-block-waits", cl::init(true), cl::Hidden,
-    cl::desc("Keep load results pending into later blocks reached only from "
-             "earlier ones instead of waiting at every block end"));
-
+/// Most load requests kept outstanding before a wait.
 /// (B34 measured 16 independent loads in flight behind one wait; a request
 /// beyond what the hardware tracks would stall its issue, not change a
 /// result: L15-E437, from 8)
-static cl::opt<unsigned> MaxPending(
-    "agx-max-pending-loads", cl::init(16), cl::Hidden,
-    cl::desc("Most load requests kept outstanding before a wait"));
+static constexpr unsigned MaxPending = 16;
+
+static cl::opt<unsigned> ScatteredWeight(
+    "agx-scattered-load-weight", cl::init(2), cl::Hidden,
+    cl::desc("Requests a scattered device load (MOScattered) counts for "
+             "against MaxPending"));
 
 static bool isBarrier(const MachineInstr &MI) {
   return MI.getOpcode() == AGX::THREADGROUP_BARRIER ||
          MI.getOpcode() == AGX::BLOCK_BARRIER ||
          MI.getOpcode() == AGX::MEMORY_BARRIER;
+}
+
+/// Whether every pending result is waited for before \p MI: a barrier, a
+/// call, or the end of a block that passes none on (not \p Carries).
+static bool endsRequests(const MachineInstr &MI, bool Carries) {
+  return isBarrier(MI) || MI.isCall() || (MI.isTerminator() && !Carries);
 }
 
 /// Whether \p MO is an implicit operand that only keeps the rest of a register
@@ -122,7 +124,7 @@ firstUses(MachineBasicBlock &MBB, const TargetRegisterInfo &TRI,
     unsigned Use = Instrs.size();
     for (unsigned J = I + 1; J < Instrs.size() && Use == Instrs.size(); ++J) {
       const MachineInstr &UI = *Instrs[J];
-      if (isBarrier(UI) || UI.isCall() || (UI.isTerminator() && !Carries)) {
+      if (endsRequests(UI, Carries)) {
         Use = J;
         break;
       }
@@ -153,7 +155,7 @@ bool AGXInsertWaits::runOnMachineFunction(MachineFunction &MF) {
   for (const MachineBasicBlock &MBB : MF)
     Index[&MBB] = Index.size();
   auto Forward = [&](const MachineBasicBlock &S) {
-    return AGXCrossBlockWaits && !S.pred_empty() &&
+    return !S.pred_empty() &&
            llvm::all_of(S.predecessors(), [&](const MachineBasicBlock *P) {
              return Index.lookup(P) < Index.lookup(&S);
            });
@@ -224,7 +226,7 @@ bool AGXInsertWaits::runOnMachineFunction(MachineFunction &MF) {
       return false;
     };
     auto Ends = [&](const MachineInstr &MI) {
-      return isBarrier(MI) || MI.isCall() || (MI.isTerminator() && !Carry);
+      return endsRequests(MI, Carry);
     };
 
     // The predecessors' pending results, needed at their first touch here.
@@ -285,7 +287,17 @@ bool AGXInsertWaits::runOnMachineFunction(MachineFunction &MF) {
           G = Groups[1].Needed > Groups[0].Needed ? 1 : 0;
         MI.getOperand(GIdx).setImm(G);
       }
-      if (Groups[0].Count + Groups[1].Count >= MaxPending) {
+      // (a load whose lanes are each in their own sector counts twice:
+      // AGXISelLowering's MOScattered)
+      unsigned Weight =
+          ScatteredWeight > 1 &&
+                  any_of(MI.memoperands(),
+                         [](const MachineMemOperand *MMO) {
+                           return MMO->getFlags() & AGX::MOScattered;
+                         })
+              ? ScatteredWeight
+              : 1;
+      if (Groups[0].Count + Groups[1].Count + Weight > MaxPending) {
         // Make room: wait for the group needed first.
         unsigned E = Groups[1].Count && (!Groups[0].Count ||
                                          Groups[1].Needed < Groups[0].Needed)
@@ -297,7 +309,7 @@ bool AGXInsertWaits::runOnMachineFunction(MachineFunction &MF) {
         if (!isPartialWriteBookkeeping(MI, MO, TRI))
           for (MCRegUnit U : TRI.regunits(MO.getReg().asMCReg()))
             Groups[G].Pending.set(static_cast<unsigned>(U));
-      ++Groups[G].Count;
+      Groups[G].Count += Weight;
       Groups[G].Needed = std::min(Groups[G].Needed, Use);
       Changed = true;
     }

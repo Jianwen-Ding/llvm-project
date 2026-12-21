@@ -102,20 +102,27 @@ static cl::opt<bool> DeclareTreeGPRs(
     cl::desc("Kernels with calls declare what their call tree uses, not every "
              "register a function may use"));
 
+/// One more than the highest 32-bit general purpose register \p MF uses
+/// (r0l is always used for the execution mask); with \p SkipRegMasks, not
+/// counting what the masks of its calls clobber.
+static unsigned countUsedGPRs(const MachineFunction &MF, bool SkipRegMasks) {
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  unsigned Count = 1;
+  for (unsigned I = 0; I < 128; ++I)
+    if (MRI.isPhysRegUsed(AGX::GPR32RegClass.getRegister(I), SkipRegMasks))
+      Count = I + 1;
+  return Count;
+}
+
 /// The number of 32-bit general purpose registers used, counting from r0.
 static unsigned getGPRCount(const MachineFunction &MF) {
-  const MachineRegisterInfo &MRI = MF.getRegInfo();
   // A kernel's threads hold the registers of what it calls too, which a
   // register mask that preserves some does not show.
   for (const MachineBasicBlock &MBB : MF)
     for (const MachineInstr &MI : MBB)
       if (MI.getOpcode() == AGX::AGX_CALL)
         return MF.getSubtarget<AGXSubtarget>().getMaxGPRsOfAllFunctions();
-  unsigned Count = 1; // r0l is always used for the execution mask.
-  for (unsigned I = 0; I < 128; ++I)
-    if (MRI.isPhysRegUsed(AGX::GPR32RegClass.getRegister(I)))
-      Count = I + 1;
-  return Count;
+  return countUsedGPRs(MF, /*SkipRegMasks=*/false);
 }
 
 void AGXAsmPrinter::emitFunctionBodyStart() {
@@ -154,6 +161,31 @@ void AGXAsmPrinter::emitGlobalVariable(const GlobalVariable *GV) {
   AsmPrinter::emitGlobalVariable(GV);
 }
 
+/// What the code of \p MF itself uses. The masks of its calls are left out: they
+/// say what may change, not what is used.
+static unsigned getOwnGPRCount(const MachineFunction &MF) {
+  return countUsedGPRs(MF, /*SkipRegMasks=*/true);
+}
+
+/// The registers \p F and all it reaches through calls use.
+unsigned AGXAsmPrinter::getTreeGPRs(const Function *F) const {
+  SmallPtrSet<const Function *, 32> Seen;
+  SmallVector<const Function *, 32> Work = {F};
+  unsigned GPRs = 1;
+  while (!Work.empty()) {
+    const Function *G = Work.pop_back_val();
+    if (!Seen.insert(G).second)
+      continue;
+    auto It = RegisterUses.find(G);
+    // Not in this module, or a call to no known function: anything.
+    if (It == RegisterUses.end() || It->second.Unknown)
+      return MaxGPRsOfAllFunctions;
+    GPRs = std::max(GPRs, It->second.GPRs);
+    Work.append(It->second.Callees.begin(), It->second.Callees.end());
+  }
+  return GPRs;
+}
+
 /// The .agx.kernels record of the current kernel. Each record is a sequence
 /// of little-endian 32-bit words:
 ///
@@ -190,42 +222,18 @@ void AGXAsmPrinter::emitGlobalVariable(const GlobalVariable *GV) {
 ///     "agx-hidden"="address32-base", the base the 32-bit addresses of a
 ///     module of PTX's .address_size 32 are offsets from, which the driver
 ///     sets below its data allocations.
+///     10, N, then N pairs (half, kind): the launch's geometry values
+///     (llvm.agx.launch.grid), which the driver puts in the 32-bit uniform
+///     from half: kinds 0, 1, 2 the grid size in threads (x, y, z), kinds 3,
+///     4, 5 the dispatch's threadgroup size.
 ///
 /// Argument values are packed little-endian from their first half in 32-bit
 /// words (16-bit arguments in one half).
-/// What the code of \p MF itself uses. The masks of its calls are left out: they
-/// say what may change, not what is used.
-static unsigned getOwnGPRCount(const MachineFunction &MF) {
-  const MachineRegisterInfo &MRI = MF.getRegInfo();
-  unsigned Count = 1;
-  for (unsigned I = 0; I < 128; ++I)
-    if (MRI.isPhysRegUsed(AGX::GPR32RegClass.getRegister(I),
-                          /*SkipRegMaskTest=*/true))
-      Count = I + 1;
-  return Count;
-}
-
-/// The registers \p F and all it reaches through calls use.
-unsigned AGXAsmPrinter::getTreeGPRs(const Function *F) const {
-  SmallPtrSet<const Function *, 32> Seen;
-  SmallVector<const Function *, 32> Work = {F};
-  unsigned GPRs = 1;
-  while (!Work.empty()) {
-    const Function *G = Work.pop_back_val();
-    if (!Seen.insert(G).second)
-      continue;
-    auto It = RegisterUses.find(G);
-    // Not in this module, or a call to no known function: anything.
-    if (It == RegisterUses.end() || It->second.Unknown)
-      return MaxGPRsOfAllFunctions;
-    GPRs = std::max(GPRs, It->second.GPRs);
-    Work.append(It->second.Callees.begin(), It->second.Callees.end());
-  }
-  return GPRs;
-}
-
 void AGXAsmPrinter::recordKernel() {
   const Function &F = MF->getFunction();
+  auto ParamAttr = [&](const Argument &A, StringRef Kind) {
+    return F.getAttributes().getParamAttr(A.getArgNo(), Kind);
+  };
   {
     RegisterUse &Use = RegisterUses[&F];
     Use.GPRs = getOwnGPRCount(*MF);
@@ -274,8 +282,8 @@ void AGXAsmPrinter::recordKernel() {
     }
   } else {
     for (const Argument &A : F.args()) {
-      if (F.getAttributes().getParamAttr(A.getArgNo(), "agx-checked").isValid() ||
-          F.getAttributes().getParamAttr(A.getArgNo(), "agx-hidden").isValid())
+      if (ParamAttr(A, "agx-checked").isValid() ||
+          ParamAttr(A, "agx-hidden").isValid())
         continue;
       Type *T = A.getType()->isPointerTy() ? A.getParamByRefType() : nullptr;
       Args.append({T ? 1u : 0u,
@@ -295,8 +303,7 @@ void AGXAsmPrinter::recordKernel() {
     // then per slot: argument, offset, low bound half, high bound half.
     DenseMap<StringRef, unsigned> Hidden;
     for (const Argument &A : F.args()) {
-      Attribute Role =
-          F.getAttributes().getParamAttr(A.getArgNo(), "agx-checked");
+      Attribute Role = ParamAttr(A, "agx-checked");
       if (Role.isValid())
         Hidden[Role.getValueAsString()] = Half(A.getArgNo());
     }
@@ -331,7 +338,7 @@ void AGXAsmPrinter::recordKernel() {
   }
   R.append(TableExt);
   for (const Argument &A : F.args()) {
-    Attribute Role = F.getAttributes().getParamAttr(A.getArgNo(), "agx-hidden");
+    Attribute Role = ParamAttr(A, "agx-hidden");
     if (Role.isValid() && Role.getValueAsString() == "threadgroup-bytes")
       R.append({4, Half(A.getArgNo())});
   }
@@ -348,7 +355,7 @@ void AGXAsmPrinter::recordKernel() {
       R.append({V.Half, Half(V.Arg) + 2 * V.Word, V.Kind});
   }
   for (const Argument &A : F.args()) {
-    Attribute Role = F.getAttributes().getParamAttr(A.getArgNo(), "agx-hidden");
+    Attribute Role = ParamAttr(A, "agx-hidden");
     if (!Role.isValid())
       continue;
     StringRef V = Role.getValueAsString();
@@ -357,6 +364,11 @@ void AGXAsmPrinter::recordKernel() {
       R.append({8, Half(A.getArgNo()), Size});
     else if (V == "address32-base")
       R.append({9, Half(A.getArgNo())});
+  }
+  if (!MFI->LaunchGrids.empty()) {
+    R.append({10, uint32_t(MFI->LaunchGrids.size())});
+    for (const auto &V : MFI->LaunchGrids)
+      R.append({V.Half, V.Kind});
   }
   Kernels.push_back({std::string(getSymbol(&F)->getName()), std::move(R)});
   KernelFunctions.push_back(&F);

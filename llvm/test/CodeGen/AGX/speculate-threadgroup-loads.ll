@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare -agx-speculate-threadgroup-loads=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; v = l < nw ? sm[l] : 0 with l = tid & 31 within sm's 32 floats: the load
 ; runs for every thread and v is a select (L15-E416). At an index that may
@@ -14,8 +13,6 @@ declare i32 @llvm.agx.threads.per.threadgroup.x()
 ; CHECK: load float, ptr addrspace(3)
 ; CHECK-NEXT: select i1
 ; CHECK-NOT: br i1
-; OFF-LABEL: @bounded(
-; OFF: br i1
 define agx_kernel void @bounded(ptr addrspace(1) %p) {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.threadgroup.x()

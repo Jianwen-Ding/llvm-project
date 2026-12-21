@@ -7,7 +7,7 @@ selects on comparisons of the thread index, integer add / xor / and / or / sub, 
 results too) and xor butterflies of every integer reduction op in any distance order; a branch on a data-dependent
 condition holding SIMD-group and quad reductions, exclusive prefixes (quad: add, the simulator's only one) and
 ballots of the active threads; then a last value used only under `lane == c`, which the optimizer sinks into that
-branch. With an llc that sets -agx-simd-reductions it also checks the butterflies as reductions (L15-E381).
+branch.
 The model computes each SIMD-group's 32 lanes with the backend's own lane rules (LanePermutation::source; up and
 down keep a thread's own value where the source is outside). This covers the shuffle recognitions (lane
 permutations, own-value shifts, quad xors, shuffle selects, scans) and their placement (EXPERIMENTS.md L15-E365,

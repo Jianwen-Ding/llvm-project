@@ -44,7 +44,6 @@
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
-#include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/LCSSA.h"
@@ -56,12 +55,6 @@ using namespace llvm;
 using namespace llvm::PatternMatch;
 
 #define DEBUG_TYPE "agx-wide-index-versioning"
-
-static cl::opt<bool> EnableWideIndexVersioning(
-    "agx-loop-wide-products", cl::init(true), cl::Hidden,
-    cl::desc("Version innermost loops on a loop-invariant 32-bit value "
-             "scaled by a constant fitting in 32 bits, the copy's 64-bit "
-             "products of it 32 x 32-bit multiplications"));
 
 namespace {
 
@@ -144,40 +137,8 @@ static bool isUniform(Value *V, unsigned Depth = 0) {
                 [&](Value *Op) { return isUniform(Op, Depth + 1); });
 }
 
-/// Versions L on Unsafe: the original L runs where it is false, a copy as L
-/// was where it is true. L is in simplify form, with one exit block, in
-/// LCSSA form.
-static void versionOn(Loop *L, Value *Unsafe, LoopInfo &LI,
-                      DominatorTree &DT) {
-  BasicBlock *CheckBB = L->getLoopPreheader();
-  BasicBlock *PH = SplitBlock(CheckBB, CheckBB->getTerminator(), &DT, &LI,
-                              nullptr, L->getHeader()->getName() + ".wide.ph");
-  ValueToValueMapTy VMap;
-  SmallVector<BasicBlock *, 8> Blocks;
-  Loop *Orig = cloneLoopWithPreheader(PH, CheckBB, L, VMap, ".wide.orig", &LI,
-                                      &DT, Blocks);
-  remapInstructionsInBlocks(Blocks, VMap);
-  Instruction *Term = CheckBB->getTerminator();
-  IRBuilder<>(Term).CreateCondBr(Unsafe, Orig->getLoopPreheader(),
-                                 L->getLoopPreheader());
-  Term->eraseFromParent();
-  BasicBlock *Exit = L->getExitBlock();
-  DT.changeImmediateDominator(Exit, CheckBB);
-  // (LCSSA: the exit block's phis take the copy's values too)
-  BasicBlock *Exiting = L->getExitingBlock();
-  auto *OrigExiting = cast<BasicBlock>(VMap[Exiting]);
-  for (PHINode &PN : Exit->phis()) {
-    Value *V = PN.getIncomingValueForBlock(Exiting);
-    Value *Mapped = VMap.lookup(V);
-    PN.addIncoming(Mapped ? Mapped : V, OrigExiting);
-  }
-  formDedicatedExitBlocks(Orig, &DT, &LI, nullptr, true);
-  formDedicatedExitBlocks(L, &DT, &LI, nullptr, true);
-}
-
 bool AGXWideIndexVersioning::runOnFunction(Function &F) {
-  if (!EnableWideIndexVersioning || skipFunction(F) ||
-      F.getCallingConv() != CallingConv::AGX_KERNEL)
+  if (skipFunction(F) || F.getCallingConv() != CallingConv::AGX_KERNEL)
     return false;
   auto &DT = getAnalysis<DominatorTreeWrapperPass>().getDomTree();
   auto &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
@@ -233,7 +194,8 @@ bool AGXWideIndexVersioning::runOnFunction(Function &F) {
       if (!L->isLoopSimplifyForm())
         continue;
     }
-    if (!L->getUniqueExitBlock() || !L->getExitingBlock() || !L->getExitBlock())
+    // (one exit edge: getExitBlock, so one exit block too)
+    if (!L->getExitingBlock() || !L->getExitBlock())
       continue;
     Changed |= formLCSSARecursively(*L, DT, &LI, &SE);
     // y * scale fits in 32 bits: y in [ceil(-2^31 / scale),
@@ -248,7 +210,7 @@ bool AGXWideIndexVersioning::runOnFunction(Function &F) {
       Value *Out = B.CreateICmpUGT(Off, B.getInt32(uint32_t(Hi - Lo)));
       Unsafe = Unsafe ? B.CreateOr(Unsafe, Out) : Out;
     }
-    versionOn(L, Unsafe, LI, DT);
+    AGX::versionLoopOn(L, Unsafe, ".wide", LI, DT);
     // in the copy for values that fit: each scaled value a 32-bit product
     // (no signed wrap) sign-extended
     B.SetInsertPoint(L->getLoopPreheader()->getTerminator());

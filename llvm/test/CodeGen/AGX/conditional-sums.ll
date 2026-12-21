@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare -agx-conditional-sums=0 < %s | FileCheck %s --check-prefix=OFF
 ;
 ; A running value's select(c, p + v, p) as p + select(c, v, -0), and
 ; p * select(c, v, 1) for a product (either side): p is a phi of the selects
@@ -14,9 +13,6 @@
 ; CHECK-NEXT: %s2 = fadd float %s, [[V]]
 ; CHECK-NEXT: [[W:%[0-9]+]] = select i1 %g, float 1.000000e+00, float %v
 ; CHECK-NEXT: %p2 = fmul float %p, [[W]]
-; OFF-LABEL: @sum(
-; OFF:      %s2 = select i1 %g, float %s1, float %s
-; OFF:      %p2 = select i1 %g, float %p, float %p1
 define agx_kernel void @sum(ptr addrspace(1) %x, ptr addrspace(1) %out, float %t) {
 entry:
   br label %loop

@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-sincos-shared-odd=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; sincos (L15-E502): cos is sin a quadrant ahead, and q + 1 is odd where q is
 ; not, so cos's polynomial select uses sin's test of q with its operands
@@ -10,10 +9,6 @@
 ; CHECK-NOT: and {{r[0-9]+}}, {{r[0-9]+}}, 1{{$}}
 ; CHECK: device_store
 
-; OFF-LABEL: sincos:
-; OFF: and {{r[0-9]+}}, {{r[0-9]+}}, 1{{$}}
-; OFF: and {{r[0-9]+}}, {{r[0-9]+}}, 1{{$}}
-; OFF: device_store
 
 declare i32 @llvm.agx.thread.position.in.grid.x()
 declare { float, float } @llvm.sincos.f32(float)

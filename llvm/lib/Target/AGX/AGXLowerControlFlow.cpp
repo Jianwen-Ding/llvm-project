@@ -38,6 +38,7 @@
 #include "AGXInstrInfo.h"
 #include "AGXSubtarget.h"
 #include "MCTargetDesc/AGXMCTargetDesc.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -62,38 +63,14 @@ public:
 
 } // namespace
 
-char AGXLowerControlFlow::ID = 0;
-
-INITIALIZE_PASS(AGXLowerControlFlow, DEBUG_TYPE, "AGX Lower Control Flow",
-                false, false)
-
-FunctionPass *llvm::createAGXLowerControlFlowPass() {
-  return new AGXLowerControlFlow();
-}
-
-static cl::opt<bool> MergeBarrierFences(
-    "agx-merge-barrier-fences",
-    cl::desc("Remove a threadgroup-scope fence right after a threadgroup "
-             "barrier that one right before it already orders"),
-    cl::init(true), cl::Hidden);
+AGX_DEFINE_PASS(AGXLowerControlFlow, DEBUG_TYPE, "AGX Lower Control Flow",
+                FunctionPass, createAGXLowerControlFlowPass)
 
 static cl::opt<bool> RegisterOnlyBetweenFences(
     "agx-merge-barrier-fences-across-alu",
     cl::desc("Also remove the fence after a threadgroup barrier when "
              "register-only instructions separate it, the barrier and the "
              "fence before, and a fence right after the same fence"),
-    cl::init(true), cl::Hidden);
-
-static cl::opt<bool> AGXSkipLoads(
-    "agx-unskipped-loads",
-    cl::desc("Let an if or else body run with an empty execution mask also "
-             "when it has plain loads"),
-    cl::init(true), cl::Hidden);
-
-static cl::opt<bool> AGXSkipDeviceStores(
-    "agx-unskipped-device-stores",
-    cl::desc("Let an if or else body run with an empty execution mask also "
-             "when it has plain device stores"),
     cl::init(true), cl::Hidden);
 
 static cl::opt<unsigned> MaxUnskippedInstrs(
@@ -116,6 +93,32 @@ static MachineInstrBuilder buildExecOp(MachineBasicBlock &MBB,
                                        const AGXInstrInfo &TII, unsigned Opc,
                                        unsigned CC) {
   return BuildMI(MBB, I, DL, TII.get(Opc)).addImm(0).addImm(CC);
+}
+
+/// The execution mask instruction Opc on the float compare 0.0 == 0.0, which
+/// holds for every thread.
+static void buildExecAlways(MachineBasicBlock &MBB,
+                            MachineBasicBlock::iterator I, const DebugLoc &DL,
+                            const AGXInstrInfo &TII, unsigned Opc) {
+  buildExecOp(MBB, I, DL, TII, Opc, FCondEQ)
+      .addImm(0)
+      .addImm(FPImmZero)
+      .addImm(0)
+      .addImm(FPImmZero)
+      .addImm(1);
+}
+
+/// The execution mask instruction Opc on the integer compare of Src with 0.
+static void buildExecOnZero(MachineBasicBlock &MBB,
+                            MachineBasicBlock::iterator I, const DebugLoc &DL,
+                            const AGXInstrInfo &TII, unsigned Opc, unsigned CC,
+                            const MachineOperand &Src) {
+  buildExecOp(MBB, I, DL, TII, Opc, CC)
+      .addImm(0)
+      .add(Src)
+      .addImm(0)
+      .addImm(0)
+      .addImm(1);
 }
 
 static bool isShuffle(unsigned Opc) {
@@ -192,11 +195,10 @@ static bool isShortALURun(MachineBasicBlock &MBB, MachineBasicBlock *Target) {
       // A plain load (not an atomic or volatile access) touches nothing
       // with an empty mask either (L15-E432), nor does a plain device store
       // (L15-E433; B31 measured it, unlike a threadgroup store's).
-      bool Load = AGXSkipLoads && MI.mayLoad() && !MI.mayStore() &&
-                  !MI.hasOrderedMemoryRef();
+      bool Load = MI.mayLoad() && !MI.mayStore() && !MI.hasOrderedMemoryRef();
       bool Store =
-          AGXSkipDeviceStores && MI.mayStore() && !MI.mayLoad() &&
-          !MI.hasOrderedMemoryRef() && !MI.memoperands_empty() &&
+          MI.mayStore() && !MI.mayLoad() && !MI.hasOrderedMemoryRef() &&
+          !MI.memoperands_empty() &&
           llvm::all_of(MI.memoperands(), [](const MachineMemOperand *M) {
             return M->getAddrSpace() == AGX::DEVICE_ADDRESS;
           });
@@ -314,18 +316,23 @@ static bool computeIndexIntoR0H(MachineInstr &MI, MachineOperand &Index,
     return false;
   unsigned Opc = D->getOpcode(), NewOpc;
   switch (Opc) {
-  case AGX::BITOP_I32: NewOpc = AGX::BITOP_I16; break;
-  case AGX::BITOP_I16: NewOpc = AGX::BITOP_I16; break;
-  case AGX::IADD_I32: NewOpc = AGX::IADD_I16; break;
-  case AGX::IADD_I16: NewOpc = AGX::IADD_I16; break;
-  case AGX::ISUB_I32: NewOpc = AGX::ISUB_I16; break;
-  case AGX::ISUB_I16: NewOpc = AGX::ISUB_I16; break;
+  case AGX::BITOP_I32:
+  case AGX::BITOP_I16:
+    NewOpc = AGX::BITOP_I16;
+    break;
+  case AGX::IADD_I32:
+  case AGX::IADD_I16:
+    NewOpc = AGX::IADD_I16;
+    break;
+  case AGX::ISUB_I32:
+  case AGX::ISUB_I16:
+    NewOpc = AGX::ISUB_I16;
+    break;
   default:
     return false;
   }
   MCRegister Dst = D->getOperand(0).getReg().asMCReg();
-  bool Wide = Opc == AGX::BITOP_I32 || Opc == AGX::IADD_I32 ||
-              Opc == AGX::ISUB_I32;
+  bool Wide = Opc != NewOpc;
   if (Wide ? (!W || Dst != W) : Dst != I)
     return false;
   // The shuffled value must not be the destination, which the shuffle then
@@ -379,15 +386,8 @@ static bool lowerShuffleIndex(MachineInstr &MI, const AGXInstrInfo &TII) {
     return false;
   MachineBasicBlock &MBB = *MI.getParent();
   const DebugLoc &DL = MI.getDebugLoc();
-  if (computeIndexIntoR0H(MI, Index, TII)) {
-    Index.setReg(AGX::R0H);
-    Index.setIsKill();
-    BuildMI(MBB, std::next(MI.getIterator()), DL, TII.get(AGX::MOV_IMM16),
-            AGX::R0H)
-        .addImm(0);
-    return true;
-  }
-  TII.copyPhysReg(MBB, MI, DL, AGX::R0H, Index.getReg(), Index.isKill());
+  if (!computeIndexIntoR0H(MI, Index, TII))
+    TII.copyPhysReg(MBB, MI, DL, AGX::R0H, Index.getReg(), Index.isKill());
   Index.setReg(AGX::R0H);
   Index.setIsKill();
   BuildMI(MBB, std::next(MI.getIterator()), DL, TII.get(AGX::MOV_IMM16),
@@ -571,11 +571,8 @@ static void removeRedundantIndexResets(MachineFunction &MF) {
       if (!Reset)
         continue;
       if (AGXInstrInfo::isExecMaskOp(MI) || MI.isTerminator() || MI.isCall() ||
-          MI.modifiesRegister(AGX::R0L, TRI)) {
-        Reset = nullptr;
-        continue;
-      }
-      if (MI.readsRegister(AGX::R0H, TRI)) {
+          MI.modifiesRegister(AGX::R0L, TRI) ||
+          MI.readsRegister(AGX::R0H, TRI)) {
         Reset = nullptr;
         continue;
       }
@@ -586,12 +583,6 @@ static void removeRedundantIndexResets(MachineFunction &MF) {
     }
   }
 }
-
-static cl::opt<bool> ShareLoopLevels(
-    "agx-share-loop-levels", cl::init(true), cl::Hidden,
-    cl::desc("A loop whose exit pop is followed at once by another pop runs "
-             "at the level of the construct around it, without its own push "
-             "and pop"));
 
 /// The loop entry push (if_fcmp r0l, eq, 0.0, 0.0, 1) and the exit pop of a
 /// loop whose exit pop is followed at once by another pop (of the construct
@@ -635,9 +626,8 @@ static void eraseOne(MachineBasicBlock &MBB, unsigned Opc) {
 }
 
 static bool shareLoopLevels(MachineFunction &MF) {
-  if (!ShareLoopLevels || MF.getFrameInfo().hasCalls())
+  if (MF.getFrameInfo().hasCalls())
     return false;
-  auto count = countOpcode;
   bool Changed = false;
   for (MachineBasicBlock &L : MF) {
     MachineInstr *Latch = nullptr;
@@ -670,24 +660,15 @@ static bool shareLoopLevels(MachineFunction &MF) {
     for (MachineBasicBlock *P : Header->predecessors())
       if (P != &L)
         Pre = P;
-    if (!Pre || Pre == &L || count(*Pre, AGX::AGX_LOOP_BEGIN) != 1)
+    if (!Pre || countOpcode(*Pre, AGX::AGX_LOOP_BEGIN) != 1 ||
+        !popFollowedByPop(*Exit))
       continue;
-    if (!popFollowedByPop(*Exit))
-      continue;
-    for (MachineInstr &MI : make_early_inc_range(*Pre))
-      if (MI.getOpcode() == AGX::AGX_LOOP_BEGIN)
-        MI.eraseFromParent();
+    eraseOne(*Pre, AGX::AGX_LOOP_BEGIN);
     eraseOne(*Exit, AGX::AGX_END_CF);
     Changed = true;
   }
   return Changed;
 }
-
-static cl::opt<bool> ShareIfLevels(
-    "agx-share-if-levels", cl::init(true), cl::Hidden,
-    cl::desc("An if without an else whose pop is followed at once by another "
-             "pop deactivates its threads by a while at the level of the "
-             "construct around it, without its own pop"));
 
 /// The ifs without an else whose pop is followed at once by another pop (of
 /// the construct the if ends): their compare is a while (n = 1), which
@@ -702,7 +683,7 @@ static cl::opt<bool> ShareIfLevels(
 /// ending together shares one level.
 static void shareIfLevels(MachineFunction &MF,
                           SmallPtrSetImpl<MachineInstr *> &Shared) {
-  if (!ShareIfLevels || MF.getFrameInfo().hasCalls())
+  if (MF.getFrameInfo().hasCalls())
     return;
   for (MachineBasicBlock &MBB : llvm::reverse(MF)) {
     MachineInstr *If = nullptr;
@@ -745,25 +726,15 @@ bool AGXLowerControlFlow::runOnMachineFunction(MachineFunction &MF) {
       const DebugLoc &DL = MI.getDebugLoc();
       switch (MI.getOpcode()) {
       case AGX::AGX_IF: {
-        buildExecOp(MBB, I, DL, TII,
-                    SharedIfs.count(&MI) ? AGX::WHILE_ICMP : AGX::IF_ICMP,
-                    ICondNE)
-            .addImm(0)
-            .add(MI.getOperand(0))
-            .addImm(0)
-            .addImm(0)
-            .addImm(1);
+        buildExecOnZero(MBB, I, DL, TII,
+                        SharedIfs.count(&MI) ? AGX::WHILE_ICMP : AGX::IF_ICMP,
+                        ICondNE, MI.getOperand(0));
         buildSkip(MBB, I, DL, TII, MI.getOperand(1).getMBB());
         break;
       }
       case AGX::AGX_ELSE: {
         SmallVector<MachineInstr *, 8> Body = flowBody(MBB, MI);
-        buildExecOp(MBB, I, DL, TII, AGX::ELSE_FCMP, FCondEQ)
-            .addImm(0)
-            .addImm(FPImmZero)
-            .addImm(0)
-            .addImm(FPImmZero)
-            .addImm(1);
+        buildExecAlways(MBB, I, DL, TII, AGX::ELSE_FCMP);
         // The flow block before the else runs with the threads of the then
         // side only, but its code (copies and spill code of the register
         // allocator, which sees the threads of both sides pass through it)
@@ -780,12 +751,8 @@ bool AGXLowerControlFlow::runOnMachineFunction(MachineFunction &MF) {
       }
       case AGX::AGX_LOOP:
         // Threads stay in the loop while brk is zero.
-        buildExecOp(MBB, I, DL, TII, AGX::WHILE_ICMP, ICondUEQ)
-            .addImm(0)
-            .add(MI.getOperand(0))
-            .addImm(0)
-            .addImm(0)
-            .addImm(1);
+        buildExecOnZero(MBB, I, DL, TII, AGX::WHILE_ICMP, ICondUEQ,
+                        MI.getOperand(0));
         BuildMI(MBB, I, DL, TII.get(AGX::JMP_EXEC_ANY))
             .addMBB(MI.getOperand(1).getMBB());
         break;
@@ -824,12 +791,7 @@ bool AGXLowerControlFlow::runOnMachineFunction(MachineFunction &MF) {
         break;
       }
       case AGX::AGX_LOOP_BEGIN:
-        buildExecOp(MBB, I, DL, TII, AGX::IF_FCMP, FCondEQ)
-            .addImm(0)
-            .addImm(FPImmZero)
-            .addImm(0)
-            .addImm(FPImmZero)
-            .addImm(1);
+        buildExecAlways(MBB, I, DL, TII, AGX::IF_FCMP);
         break;
       case AGX::AGX_END_CF: {
         // The construct reconverges at the start of the block. Scheduling
@@ -864,8 +826,7 @@ bool AGXLowerControlFlow::runOnMachineFunction(MachineFunction &MF) {
   if (HasShuffleIndex)
     removeRedundantIndexResets(MF);
   removeRepeatedBarriers(MF);
-  if (MergeBarrierFences)
-    removeFencesAfterBarriers(MF);
+  removeFencesAfterBarriers(MF);
   removeTrailingFences(MF);
 
   MachineBasicBlock &Entry = MF.front();

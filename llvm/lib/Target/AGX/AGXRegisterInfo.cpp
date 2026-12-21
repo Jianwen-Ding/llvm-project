@@ -131,12 +131,6 @@ unsigned AGXRegisterInfo::getRegPressureSetLimit(const MachineFunction &MF,
   return Limit;
 }
 
-static cl::opt<bool> AGXCrossHalfHints(
-    "agx-cross-half-hints", cl::init(true), cl::Hidden,
-    cl::desc("Allocate a 16-bit destination of an instruction with two or "
-             "more register sources outside the registers whose other half "
-             "it reads, and those sources outside its register"));
-
 /// An instruction that writes one 16-bit half and reads the other half of
 /// the same register among two or more register sources waits for its
 /// destination's earlier write (AGX Performance Simulator, cost.rs, measured
@@ -149,7 +143,7 @@ bool AGXRegisterInfo::getRegAllocationHints(
     const VirtRegMap *VRM, const LiveRegMatrix *Matrix) const {
   bool Hard = TargetRegisterInfo::getRegAllocationHints(VirtReg, Order, Hints,
                                                         MF, VRM, Matrix);
-  if (!AGXCrossHalfHints || Hard || !VRM)
+  if (Hard || !VRM)
     return Hard;
   const MachineRegisterInfo &MRI = MF.getRegInfo();
   const TargetRegisterClass *RC = MRI.getRegClass(VirtReg);
@@ -166,11 +160,20 @@ bool AGXRegisterInfo::getRegAllocationHints(
       P = getSubReg(P, MO.getSubReg());
     return P;
   };
+  // The 32-bit register a 16-bit register is half Idx of, if any.
+  auto Super32 = [&](MCPhysReg H, unsigned &Idx) -> MCPhysReg {
+    for (unsigned I : {unsigned(AGX::lo16), unsigned(AGX::hi16)})
+      if (MCPhysReg Super = getMatchingSuperReg(H, I, &AGX::GPR32RegClass)) {
+        Idx = I;
+        return Super;
+      }
+    return 0;
+  };
   // The other half of a 16-bit register's 32-bit register.
   auto Sibling = [&](MCPhysReg H) -> MCPhysReg {
-    for (unsigned Idx : {unsigned(AGX::lo16), unsigned(AGX::hi16)})
-      if (MCPhysReg Super = getMatchingSuperReg(H, Idx, &AGX::GPR32RegClass))
-        return getSubReg(Super, Idx == AGX::lo16 ? AGX::hi16 : AGX::lo16);
+    unsigned Idx;
+    if (MCPhysReg Super = Super32(H, Idx))
+      return getSubReg(Super, Idx == AGX::lo16 ? AGX::hi16 : AGX::lo16);
     return 0;
   };
   SmallSet<MCPhysReg, 8> Bad;
@@ -211,15 +214,9 @@ bool AGXRegisterInfo::getRegAllocationHints(
           Bad.insert(O);
       } else if (Is32 && S->getSubReg()) {
         // (its half other than the destination's: the register holding D)
-        if (MCPhysReg Super =
-                getMatchingSuperReg(D, AGX::lo16, &AGX::GPR32RegClass)) {
-          if (S->getSubReg() != AGX::lo16)
-            Bad.insert(Super);
-        } else if (MCPhysReg Super = getMatchingSuperReg(
-                       D, AGX::hi16, &AGX::GPR32RegClass)) {
-          if (S->getSubReg() != AGX::hi16)
-            Bad.insert(Super);
-        }
+        unsigned Idx;
+        if (MCPhysReg Super = Super32(D, Idx); Super && S->getSubReg() != Idx)
+          Bad.insert(Super);
       }
     }
   }
@@ -233,12 +230,9 @@ bool AGXRegisterInfo::getRegAllocationHints(
   auto InUse = [&](MCPhysReg R) {
     if (!Matrix)
       return true;
-    MCPhysReg Super = R;
-    if (AGX::GPR16RegClass.contains(R))
-      for (unsigned Idx : {unsigned(AGX::lo16), unsigned(AGX::hi16)})
-        if (MCPhysReg S = getMatchingSuperReg(R, Idx, &AGX::GPR32RegClass))
-          Super = S;
-    return Matrix->isPhysRegUsed(Super);
+    unsigned Idx;
+    MCPhysReg Super = AGX::GPR16RegClass.contains(R) ? Super32(R, Idx) : 0;
+    return Matrix->isPhysRegUsed(Super ? Super : R);
   };
   SmallSetVector<MCPhysReg, 16> Kept;
   for (MCPhysReg H : Hints)
@@ -355,6 +349,22 @@ bool AGXRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   }
   if (Offset < 0 || Offset > 0x7fff)
     report_fatal_error("AGX stack frame too large");
+  // An ALU source immediate has 8 bits: a larger offset of an iadd's frame
+  // index (finalizeLowering's fold) is moved into the destination first,
+  // when the destination is not the other source.
+  if (MI.getOpcode() == AGX::IADD_I32 && Offset > 255) {
+    Register Dst = MI.getOperand(0).getReg();
+    unsigned Other = FIOperandNum == 2 ? 4 : 2;
+    if (MI.getOperand(Other).isReg() && MI.getOperand(Other).getReg() == Dst)
+      report_fatal_error("AGX: a frame offset above 255 in an iadd that "
+                         "overwrites its other source");
+    const TargetInstrInfo *TII = MF.getSubtarget().getInstrInfo();
+    BuildMI(*MI.getParent(), II, MI.getDebugLoc(), TII->get(AGX::FRAME_ADDR),
+            Dst)
+        .addImm(Offset);
+    FIOp.ChangeToRegister(Dst, /*isDef=*/false);
+    return false;
+  }
   FIOp.ChangeToImmediate(Offset, /*TargetFlags=*/0);
   return false;
 }

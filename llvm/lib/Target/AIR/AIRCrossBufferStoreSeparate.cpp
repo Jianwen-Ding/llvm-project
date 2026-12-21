@@ -395,20 +395,5 @@ static bool runImpl(Module &M) {
 
 } // namespace
 
-PreservedAnalyses
-AIRCrossBufferStoreSeparatePass::run(Module &M, ModuleAnalysisManager &AM) {
-  return runImpl(M) ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
-
-bool AIRCrossBufferStoreSeparateLegacy::runOnModule(Module &M) {
-  return runImpl(M);
-}
-
-char AIRCrossBufferStoreSeparateLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRCrossBufferStoreSeparateLegacy, DEBUG_TYPE,
-                "AIR Cross-Buffer Store Separate", false, false)
-
-ModulePass *llvm::createAIRCrossBufferStoreSeparateLegacyPass() {
-  return new AIRCrossBufferStoreSeparateLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRCrossBufferStoreSeparate, runImpl,
+                       "AIR Cross-Buffer Store Separate")

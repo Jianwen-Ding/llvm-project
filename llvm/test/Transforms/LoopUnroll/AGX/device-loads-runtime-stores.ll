@@ -1,14 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-stores=0 -S < %s | FileCheck %s --check-prefix=OFF
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-stores-narrow=0 -S < %s | FileCheck %s --check-prefix=WORDS
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-columns=0 -S < %s | FileCheck %s --check-prefix=NOCOL
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-tanh-stores=0 -S < %s | FileCheck %s --check-prefix=NOTANH
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-div-stores=0 -S < %s | FileCheck %s --check-prefix=NODIV
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-math-stores=0 -S < %s | FileCheck %s --check-prefix=NOMATH
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-narrow-stores=0 -S < %s | FileCheck %s --check-prefix=FOUR
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-column-stores=0 -S < %s | FileCheck %s --check-prefix=COL4
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-own-rows=0 -S < %s | FileCheck %s --check-prefix=OWN4
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-in-place-factor=0 -S < %s | FileCheck %s --check-prefix=PLACE16
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-runtime-heavy-factor=1 -S < %s | FileCheck %s --check-prefix=ONE
 
 ; A row loop of a runtime length that stores (L15-E565): its contiguous word
@@ -18,10 +8,6 @@
 ; CHECK-LABEL: @scale(
 ; CHECK-COUNT-4: store float
 ; CHECK: .epil
-; OFF-LABEL: @scale(
-; OFF: store float
-; OFF-NOT: store float
-; OFF: ret void
 define void @scale(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %y, i64 %n) {
 entry:
   %e = icmp eq i64 %n, 0
@@ -49,10 +35,6 @@ exit:
 ; CHECK-COUNT-16: store float
 ; CHECK-NOT: store float
 ; CHECK: .epil
-; OWN4-LABEL: @ownrow(
-; OWN4-COUNT-4: store float
-; OWN4-NOT: store float
-; OWN4: .epil
 define void @ownrow(ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %n) {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
@@ -82,10 +64,6 @@ exit:
 ; CHECK-COUNT-64: store float
 ; CHECK-NOT: store float
 ; CHECK: .epil
-; PLACE16-LABEL: @inplace(
-; PLACE16-COUNT-16: store float
-; PLACE16-NOT: store float
-; PLACE16: .epil
 define void @inplace(ptr addrspace(1) %x, ptr addrspace(1) %y, i32 %n) {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
@@ -140,14 +118,6 @@ exit:
 ; CHECK-COUNT-16: store i8
 ; CHECK-NOT: store i8
 ; CHECK: .epil
-; FOUR-LABEL: @quant(
-; FOUR-COUNT-4: store i8
-; FOUR-NOT: store i8
-; FOUR: .epil
-; WORDS-LABEL: @quant(
-; WORDS: store i8
-; WORDS-NOT: store i8
-; WORDS: ret void
 define void @quant(ptr addrspace(1) %x, ptr addrspace(1) %q, i64 %n) {
 entry:
   %e = icmp eq i64 %n, 0
@@ -180,14 +150,6 @@ declare float @llvm.minimum.f32(float, float)
 ; CHECK-COUNT-32: store float
 ; CHECK-NOT: store float
 ; CHECK: .epil
-; COL4-LABEL: @column(
-; COL4-COUNT-4: store float
-; COL4-NOT: store float
-; COL4: .epil
-; NOCOL-LABEL: @column(
-; NOCOL: store float
-; NOCOL-NOT: store float
-; NOCOL: ret void
 ; CHECK-LABEL: @gridstride(
 ; CHECK: store float
 ; CHECK-NOT: store float
@@ -247,10 +209,6 @@ exit:
 ; ONE-COUNT-4: call float @llvm.tanh.f32
 ; ONE-NOT: call float @llvm.tanh.f32
 ; ONE: .epil
-; NOTANH-LABEL: @gelu(
-; NOTANH: call float @llvm.tanh.f32
-; NOTANH-NOT: call float @llvm.tanh.f32
-; NOTANH: ret void
 define void @gelu(ptr addrspace(1) %x, ptr addrspace(1) %y, i64 %n) {
 entry:
   %e = icmp eq i64 %n, 0
@@ -281,10 +239,6 @@ declare float @llvm.tanh.f32(float)
 ; ONE-COUNT-4: fdiv float
 ; ONE-NOT: fdiv float
 ; ONE: .epil
-; NODIV-LABEL: @silu(
-; NODIV: fdiv float
-; NODIV-NOT: fdiv float
-; NODIV: ret void
 define void @silu(ptr addrspace(1) %x, ptr addrspace(1) %y, i64 %n) {
 entry:
   %e = icmp eq i64 %n, 0
@@ -317,10 +271,6 @@ declare float @llvm.exp.f32(float)
 ; ONE-COUNT-4: call float @llvm.sin.f32
 ; ONE-NOT: call float @llvm.sin.f32
 ; ONE: .epil
-; NOMATH-LABEL: @sine(
-; NOMATH: call float @llvm.sin.f32
-; NOMATH-NOT: call float @llvm.sin.f32
-; NOMATH: ret void
 define void @sine(ptr addrspace(1) %x, ptr addrspace(1) %y, i64 %n) {
 entry:
   %e = icmp eq i64 %n, 0

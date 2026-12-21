@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-exp-magic-round=0 -agx-sincos-magic-round=0 < %s | FileCheck %s --check-prefix=OFF
 ;
 ; The precise exponential's n = round(x / ln 2) is t + 1.5 2^23 - 1.5 2^23 on
 ; the FP pipe, not a rint and a convert on the shared units; the scale's
@@ -14,9 +13,6 @@
 ; CHECK-NOT: convert
 ; CHECK: imadd {{r[0-9]+}}, [[M]], {{r[0-9]+}}, {{r[0-9]+}}
 ; CHECK: stop
-; OFF-LABEL: e:
-; OFF: rint
-; OFF: convert f_to_s32
 define agx_kernel void @e(ptr addrspace(1) %p) {
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
   %q = getelementptr float, ptr addrspace(1) %p, i32 %t
@@ -36,9 +32,6 @@ define agx_kernel void @e(ptr addrspace(1) %p) {
 ; CHECK-NOT: convert
 ; CHECK: and {{r[0-9]+}}, [[M]], 1
 ; CHECK: stop
-; OFF-LABEL: sin_q:
-; OFF: rint
-; OFF: convert f_to_s32
 define agx_kernel void @sin_q(ptr addrspace(1) %p) {
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
   %q = getelementptr float, ptr addrspace(1) %p, i32 %t
@@ -90,13 +83,10 @@ define agx_kernel void @below_max(ptr addrspace(1) %p) {
 ; a denormal operand): the argument clamped at the +0 bound -87.3365479,
 ; where the scaled bits are a denormal, and no +0 select (L15-E479). Stored
 ; directly (below_max above) the select stays.
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-exp-flushed-underflow=0 < %s | FileCheck %s --check-prefix=SEL
 ; CHECK-LABEL: below_max_sum:
 ; CHECK: mov_imm {{r[0-9]+}}, -1028740016
 ; CHECK-NOT: icmpsel slt
 ; CHECK: stop
-; SEL-LABEL: below_max_sum:
-; SEL: icmpsel slt
 define agx_kernel void @below_max_sum(ptr addrspace(1) %p, float %s) {
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
   %q = getelementptr float, ptr addrspace(1) %p, i32 %t

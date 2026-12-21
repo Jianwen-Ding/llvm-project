@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-byte-floats-alu=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-field-base-16=0 < %s | FileCheck %s --check-prefix=NOBASE
 
 ; A signed byte's float in a loop (L15-E533): its 16-bit lane xor 0x6480 is
@@ -15,8 +14,6 @@
 ; CHECK: fmadd32
 ; CHECK-NOT: convert
 ; CHECK: device_store
-; OFF-LABEL: k:
-; OFF: convert s8_to_f
 
 declare i32 @llvm.agx.thread.position.in.grid.x()
 define agx_kernel void @k(ptr addrspace(1) %a, ptr addrspace(1) %w, ptr addrspace(1) %o, ptr addrspace(1) %h) {
@@ -66,11 +63,12 @@ define agx_kernel void @alone(ptr addrspace(1) %a, ptr addrspace(1) %o) {
 ; A value below 1024 by its known bits plus a constant (q4 weights' nibble
 ; less 8, L15-E534): the half U | 0x6400 is 1024 + U, less 1024 - K it is
 ; U + K exactly. The high nibble's U | 0x6400 is one bfeil with 0x6400 as
-; its base (L15-E630).
+; its base (L15-E630), and the low nibble's x & 0xF too.
 ; CHECK-LABEL: nibbles:
 ; CHECK-NOT: convert
 ; CHECK-DAG: bfeil {{r[0-9]+[lh]}}, {{r[0-9]+[lh]}}, {{r[0-9]+[lh]}}, 4, mask 0xF
-; CHECK-DAG: or {{r[0-9]+[lh]}}, {{r[0-9]+[lh]}}, {{r[0-9]+[lh]}}
+; CHECK-DAG: bfeil {{r[0-9]+[lh]}}, {{r[0-9]+[lh]}}, {{r[0-9]+[lh]}}, 0, mask 0xF
+; CHECK-NOT: or {{r[0-9]+[lh]}}
 ; CHECK: fadd16
 ; CHECK: device_store
 ; NOBASE-LABEL: nibbles:

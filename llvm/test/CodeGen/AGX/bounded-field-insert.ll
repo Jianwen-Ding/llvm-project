@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-bounded-field-insert=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; i * 1024 + j with j's upper_bound 1024 (MLIR's, as the kernel's
 ; agx-upper-bounds attribute): one bfi of i into j, not a bfi and an add.
@@ -10,9 +9,6 @@
 ; CHECK: bfi [[K:r[0-9]+]], [[J]], [[I]], 10, mask 0x3FFFFF
 ; CHECK-NOT: iadd
 ; CHECK: device_store {{.*}}, [[K]], unsigned
-; OFF-LABEL: rows:
-; OFF: bfi {{r[0-9]+}}, 0, {{r[0-9]+}}, 10
-; OFF: iadd
 define agx_kernel void @rows(ptr addrspace(1) %p) #0 {
   %i = call i32 @llvm.agx.thread.position.in.grid.y()
   %j = call i32 @llvm.agx.thread.position.in.grid.x()

@@ -9,6 +9,7 @@
 #include "AIRScalarArgsToConstantBuffers.h"
 #include "AIR.h"
 #include "AIRAddressSpaces.h"
+#include "AIRKernelParams.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -17,6 +18,7 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/InitializePasses.h"
+#include "llvm/Transforms/Utils/MoveFunctionBody.h"
 
 using namespace llvm;
 
@@ -83,13 +85,9 @@ static bool rewriteKernel(Function &F) {
 
   auto *NewFTy =
       FunctionType::get(OldFTy->getReturnType(), Params, OldFTy->isVarArg());
-  Function *NewF =
-      Function::Create(NewFTy, F.getLinkage(), F.getAddressSpace(), "", &M);
-  NewF->copyAttributesFrom(&F);
+  Function *NewF = moveBodyToNewSignature(F, NewFTy);
   NewF->setAttributes(AttributeList::get(Ctx, OldAttrs.getFnAttrs(),
                                          OldAttrs.getRetAttrs(), ParamAttrs));
-  NewF->copyMetadata(&F, 0);
-  NewF->splice(NewF->begin(), &F);
 
   IRBuilder<> B(&*NewF->getEntryBlock().getFirstInsertionPt());
   for (auto [Old, New] : zip(F.args(), NewF->args())) {
@@ -108,9 +106,7 @@ static bool rewriteKernel(Function &F) {
 
   // Keep metadata that names the kernel pointing at the new function.
   ValueAsMetadata::handleRAUW(&F, NewF);
-  std::string Name = F.getName().str();
   F.eraseFromParent();
-  NewF->setName(Name);
   return true;
 }
 
@@ -121,9 +117,7 @@ static bool scalarArgsToConstantBuffers(Module &M,
     return false;
   // Kernels are the functions marked "air-kernel" when the module marks any,
   // otherwise those nothing calls (as air-system-values decides).
-  bool HaveKernelAttr = any_of(M, [](const Function &F) {
-    return !F.isDeclaration() && F.hasFnAttribute("air-kernel");
-  });
+  bool HaveKernelAttr = moduleMarksKernels(M);
   SmallVector<Function *, 4> Kernels;
   for (Function &F : M) {
     if (F.isDeclaration())

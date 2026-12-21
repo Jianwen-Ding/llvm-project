@@ -1,6 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-argmax=0 -S < %s | FileCheck %s --check-prefix=FOUR
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-carried-select=0 -S < %s | FileCheck %s --check-prefix=NOSEL
 
 ; An arg-max over a thread's row (a running maximum chosen by a select on a
 ; compare against it, its index by the same compare) is unrolled 32 times
@@ -10,20 +8,12 @@
 ; CHECK-COUNT-32: fcmp ogt float
 ; CHECK-NOT: fcmp ogt float
 ; CHECK: br i1
-; FOUR-LABEL: @argmax(
-; FOUR-COUNT-4: fcmp ogt float
-; FOUR-NOT: fcmp ogt float
-; FOUR: br i1
 ; A conditional count and sum (the values kept by selects on one compare
 ; against a threshold) likewise (L15-E555).
 ; CHECK-LABEL: @count_above(
 ; CHECK-COUNT-32: fcmp ogt float
 ; CHECK-NOT: fcmp ogt float
 ; CHECK: br i1
-; NOSEL-LABEL: @count_above(
-; NOSEL-COUNT-4: fcmp ogt float
-; NOSEL-NOT: fcmp ogt float
-; NOSEL: br i1
 ; CHECK-LABEL: @rowsum(
 ; CHECK-COUNT-4: fadd float
 ; CHECK-NOT: fadd float

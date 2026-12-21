@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-chain-constant-adds=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; Wide constants added to one base, k + c, k + 2c, k + 3c (philox's key
 ; schedule): each sum after the first is the previous plus c's register, and
@@ -15,9 +14,6 @@ declare i32 @llvm.agx.thread.position.in.grid.x()
 ; CHECK: iadd {{r[0-9]+}}, [[K2]], [[C]]
 ; CHECK-NOT: mov_imm
 ; CHECK: stop
-; OFF-LABEL: keys:
-; OFF: mov_imm {{r[0-9]+}}, 1013904242
-; OFF: mov_imm {{r[0-9]+}}, -626627285
 define agx_kernel void @keys(ptr addrspace(1) %p, i32 %k) {
   %t = call i32 @llvm.agx.thread.position.in.grid.x()
   %k1 = add i32 %k, -1640531527

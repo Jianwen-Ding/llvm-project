@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-exp-in-place-stores=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; e^(x - m), m an earlier loop's maximum of the values x's loop loads again
 ; (L15-E270), where x's loop also stores to the address it loaded x from: a
@@ -18,11 +17,6 @@
 ; CHECK-NOT:   {{fcmpsel (gte|lte), r[0-9]+, r[0-9]+, r[0-9]+, r[0-9]+, r[0-9]+}}
 ; CHECK:       device_store
 ; CHECK:       jmp_exec_any
-; OFF-LABEL:   inplace:
-; OFF:         Loop Header
-; OFF:         Loop Header
-; OFF:         {{fcmpsel (gte|lte), r[0-9]+, r[0-9]+, r[0-9]+, r[0-9]+, r[0-9]+}}
-; OFF:         device_store
 ; CHECK-LABEL: next:
 ; CHECK:       Loop Header
 ; CHECK:       Loop Header

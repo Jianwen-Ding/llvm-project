@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-quad-shifts=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; gpu.shuffle down / up by k within segments of 4 lanes (convert-gpu-to-air:
 ; a SIMD-group shift and a select of the own value where the source lane is
@@ -14,8 +13,6 @@
 ; CHECK-DAG: quad_shuffle_down {{r[0-9]+}}, {{r[0-9]+}}, 1
 ; CHECK-DAG: quad_shuffle_up {{r[0-9]+}}, {{r[0-9]+}}, 3
 ; CHECK-NOT: simd_shuffle
-; OFF-LABEL: four:
-; OFF-NOT: quad_shuffle
 define agx_kernel void @four(ptr addrspace(1) %p, ptr addrspace(1) %o) {
   %lane = call i32 @llvm.agx.thread.index.in.simdgroup()
   %t = call i32 @llvm.agx.thread.position.in.grid.x()

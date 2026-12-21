@@ -139,6 +139,25 @@ static unsigned minTrailingZeros(Value *V, unsigned Depth = 0) {
   return 0;
 }
 
+// Whether byte index Idx is provably a multiple of Size.
+static bool isProvablyMultipleOf(Value *Idx, unsigned Size,
+                                 const DataLayout &DL) {
+  Idx = stripIdentityIntOps(Idx);
+  if (auto *CI = dyn_cast<ConstantInt>(Idx))
+    return CI->getZExtValue() % Size == 0;
+  unsigned TZ = std::max(minTrailingZeros(Idx),
+                         computeKnownBits(Idx, DL).countMinTrailingZeros());
+  return (1u << TZ) >= Size;
+}
+
+// ByteIdx / ElemSize, folded when ByteIdx is constant.
+static Value *byteToElemIndex(IRBuilder<> &B, Value *ByteIdx,
+                              unsigned ElemSize) {
+  if (auto *CI = dyn_cast<ConstantInt>(ByteIdx))
+    return ConstantInt::get(CI->getType(), CI->getZExtValue() / ElemSize);
+  return B.CreateUDiv(ByteIdx, ConstantInt::get(ByteIdx->getType(), ElemSize));
+}
+
 static void collectTGByteGlobals(Module &M,
                                  SmallVectorImpl<GlobalVariable *> &Out) {
   for (auto &GV : M.globals()) {
@@ -392,15 +411,10 @@ static bool narrowVectorI1Loads(Function &F) {
     if (!VT || !VT->getElementType()->isIntegerTy(1))
       continue;
     // Every use must be a constant-index extractelement.
-    bool OnlyConstExtract = !LI->use_empty();
-    for (User *U : LI->users()) {
-      auto *EE = dyn_cast<ExtractElementInst>(U);
-      if (!EE || !isa<ConstantInt>(EE->getIndexOperand())) {
-        OnlyConstExtract = false;
-        break;
-      }
-    }
-    if (OnlyConstExtract)
+    if (!LI->use_empty() && all_of(LI->users(), [](User *U) {
+          auto *EE = dyn_cast<ExtractElementInst>(U);
+          return EE && isa<ConstantInt>(EE->getIndexOperand());
+        }))
       Targets.push_back(LI);
   }
   Type *I8 = Type::getInt8Ty(F.getContext());
@@ -434,40 +448,27 @@ static bool narrowVectorI1Loads(Function &F) {
   return Changed;
 }
 
-static bool narrowVectorI1Loads(Module &M) {
-  bool Changed = false;
-  for (Function &F : M)
-    if (!F.isDeclaration())
-      Changed |= narrowVectorI1Loads(F);
-  return Changed;
-}
-
-static bool foldExtractInsert(Function &F) {
-  bool Changed = false;
-  for (auto &BB : F) {
-    for (auto It = BB.begin(); It != BB.end();) {
-      Instruction &I = *It++;
-      if (auto *EE = dyn_cast<ExtractElementInst>(&I)) {
-        if (auto *IE = dyn_cast<InsertElementInst>(EE->getVectorOperand())) {
-          auto *VT = dyn_cast<FixedVectorType>(IE->getType());
-          if (VT && VT->getNumElements() == 1) {
-            EE->replaceAllUsesWith(IE->getOperand(1));
-            EE->eraseFromParent();
-            if (IE->use_empty())
-              IE->eraseFromParent();
-            Changed = true;
-          }
-        }
-      }
-    }
-  }
-  return Changed;
-}
-
+// Folds extractelement(insertelement <1 x T>) to the inserted scalar.
 static bool foldExtractInsert(Module &M) {
   bool Changed = false;
-  for (auto &F : M)
-    Changed |= foldExtractInsert(F);
+  for (Function &F : M)
+    for (BasicBlock &BB : F)
+      for (Instruction &I : make_early_inc_range(BB)) {
+        auto *EE = dyn_cast<ExtractElementInst>(&I);
+        if (!EE)
+          continue;
+        auto *IE = dyn_cast<InsertElementInst>(EE->getVectorOperand());
+        if (!IE)
+          continue;
+        auto *VT = dyn_cast<FixedVectorType>(IE->getType());
+        if (!VT || VT->getNumElements() != 1)
+          continue;
+        EE->replaceAllUsesWith(IE->getOperand(1));
+        EE->eraseFromParent();
+        if (IE->use_empty())
+          IE->eraseFromParent();
+        Changed = true;
+      }
   return Changed;
 }
 
@@ -483,12 +484,21 @@ static bool foldExtractInsert(Module &M) {
 namespace {
 
 // Shared by MergeMMA, Retype, and Strategy C. Rewrites GEPs on OldGV to use
-// NewGV with element type ElemTy.
+// NewGV, whose elements are ElemSize bytes.
 static bool rewriteByteGEPs(GlobalVariable *OldGV, GlobalVariable *NewGV,
-                            ArrayType *OldAT, ArrayType *NewAT, Type *ElemTy,
+                            ArrayType *OldAT, ArrayType *NewAT,
                             unsigned ElemSize, LLVMContext &Ctx,
                             uint64_t ExtraElemOffset = 0) {
   bool Changed = false;
+  Constant *Zero64 = ConstantInt::get(Type::getInt64Ty(Ctx), 0);
+  // NewGV, or its element ExtraElemOffset when the arena is shifted.
+  auto shiftedBase = [&](Instruction *InsertPt) -> Value * {
+    if (ExtraElemOffset == 0)
+      return NewGV;
+    return IRBuilder<>(InsertPt).CreateInBoundsGEP(
+        NewAT, NewGV,
+        {Zero64, ConstantInt::get(Type::getInt64Ty(Ctx), ExtraElemOffset)});
+  };
   // When the byte arena is concatenated after the MMA scratch, every element
   // index must be shifted by ExtraElemOffset so the arena lands at its slot in
   // the merged buffer.  addOff folds the shift in (constant-folded when the
@@ -513,52 +523,19 @@ static bool rewriteByteGEPs(GlobalVariable *OldGV, GlobalVariable *NewGV,
     IRBuilder<> B(GEP);
     Type *SrcTy = GEP->getSourceElementType();
 
-    if (SrcTy == OldAT) {
-      Value *ByteIdx = GEP->getNumIndices() >= 2
-                           ? GEP->getOperand(2)
-                           : ConstantInt::get(Type::getInt64Ty(Ctx), 0);
-      Value *ElemIdx;
-      if (auto *CI = dyn_cast<ConstantInt>(ByteIdx))
-        ElemIdx =
-            ConstantInt::get(CI->getType(), CI->getZExtValue() / ElemSize);
-      else
-        ElemIdx = B.CreateUDiv(ByteIdx,
-                               ConstantInt::get(ByteIdx->getType(), ElemSize));
-      ElemIdx = addOff(B, ElemIdx);
+    if (SrcTy == OldAT || SrcTy->isIntegerTy(8)) {
+      Value *ByteIdx = SrcTy != OldAT            ? GEP->getOperand(1)
+                       : GEP->getNumIndices() >= 2 ? GEP->getOperand(2)
+                                                   : Zero64;
+      Value *ElemIdx = addOff(B, byteToElemIndex(B, ByteIdx, ElemSize));
       auto *NewGEP = GetElementPtrInst::CreateInBounds(
-          NewAT, NewGV, {ConstantInt::get(Type::getInt64Ty(Ctx), 0), ElemIdx},
-          GEP->getName());
-      NewGEP->insertBefore(B.GetInsertPoint());
-      GEP->replaceAllUsesWith(NewGEP);
-      GEP->eraseFromParent();
-    } else if (SrcTy->isIntegerTy(8)) {
-      Value *ByteIdx = GEP->getOperand(1);
-      Value *ElemIdx;
-      if (auto *CI = dyn_cast<ConstantInt>(ByteIdx))
-        ElemIdx =
-            ConstantInt::get(CI->getType(), CI->getZExtValue() / ElemSize);
-      else
-        ElemIdx = B.CreateUDiv(ByteIdx,
-                               ConstantInt::get(ByteIdx->getType(), ElemSize));
-      ElemIdx = addOff(B, ElemIdx);
-      auto *NewGEP = GetElementPtrInst::CreateInBounds(
-          NewAT, NewGV, {ConstantInt::get(Type::getInt64Ty(Ctx), 0), ElemIdx},
-          GEP->getName());
+          NewAT, NewGV, {Zero64, ElemIdx}, GEP->getName());
       NewGEP->insertBefore(B.GetInsertPoint());
       GEP->replaceAllUsesWith(NewGEP);
       GEP->eraseFromParent();
     } else {
       // Direct base use (no GEP offset): point at element ExtraElemOffset.
-      if (ExtraElemOffset == 0) {
-        GEP->setOperand(0, NewGV);
-      } else {
-        IRBuilder<> B2(GEP);
-        Value *Base = B2.CreateInBoundsGEP(
-            NewAT, NewGV,
-            {ConstantInt::get(Type::getInt64Ty(Ctx), 0),
-             ConstantInt::get(Type::getInt64Ty(Ctx), ExtraElemOffset)});
-        GEP->setOperand(0, Base);
-      }
+      GEP->setOperand(0, shiftedBase(GEP));
     }
     Changed = true;
   }
@@ -572,14 +549,7 @@ static bool rewriteByteGEPs(GlobalVariable *OldGV, GlobalVariable *NewGV,
     DirectUsers.push_back(I);
   }
   for (auto *I : DirectUsers) {
-    Value *Base = NewGV;
-    if (ExtraElemOffset != 0) {
-      IRBuilder<> B2(I);
-      Base = B2.CreateInBoundsGEP(
-          NewAT, NewGV,
-          {ConstantInt::get(Type::getInt64Ty(Ctx), 0),
-           ConstantInt::get(Type::getInt64Ty(Ctx), ExtraElemOffset)});
-    }
+    Value *Base = shiftedBase(I);
     for (unsigned Op = 0; Op < I->getNumOperands(); Op++)
       if (I->getOperand(Op) == OldGV)
         I->setOperand(Op, Base);
@@ -588,21 +558,84 @@ static bool rewriteByteGEPs(GlobalVariable *OldGV, GlobalVariable *NewGV,
   return Changed;
 }
 
+// Splits byte global GV at the sorted, deduped constant byte Offsets: one
+// [N x i8] global per offset (running to the end of GV) plus a base global of
+// BaseBytes bytes that takes over GV's offset-0 and dynamic GEPs. Parts
+// receives the base followed by the splits in ascending offset order. Returns
+// whether any GEP was redirected.
+static bool splitByteGlobalAtOffsets(Module &M, GlobalVariable *GV,
+                                     ArrayRef<int64_t> Offsets,
+                                     int64_t BaseBytes,
+                                     SmallVectorImpl<GlobalVariable *> &Parts) {
+  bool Changed = false;
+  auto &DL = M.getDataLayout();
+  Type *I8 = Type::getInt8Ty(M.getContext());
+  auto *OldAT = cast<ArrayType>(GV->getValueType());
+  uint64_t TotalBytes = OldAT->getNumElements();
+
+  DenseMap<int64_t, GlobalVariable *> SplitMap;
+  SmallVector<GlobalVariable *, 8> Splits;
+  for (int64_t Off : Offsets) {
+    uint64_t RegionSize = TotalBytes - Off;
+    if (RegionSize == 0)
+      continue;
+    auto *SplitAT = ArrayType::get(I8, RegionSize);
+    auto *SplitGV = new GlobalVariable(
+        M, SplitAT, false, GV->getLinkage(), UndefValue::get(SplitAT),
+        GV->getName() + "__off" + Twine(Off), GV,
+        GlobalVariable::NotThreadLocal, ASThreadgroup);
+    SplitGV->setAlignment(GV->getAlign());
+    SplitMap[Off] = SplitGV;
+    Splits.push_back(SplitGV);
+  }
+
+  auto *NewAT = ArrayType::get(I8, BaseBytes);
+  auto *NewGV = new GlobalVariable(
+      M, NewAT, false, GV->getLinkage(), UndefValue::get(NewAT),
+      GV->getName().str(), GV, GlobalVariable::NotThreadLocal, ASThreadgroup);
+  NewGV->setAlignment(GV->getAlign());
+
+  SmallVector<GetElementPtrInst *, 8> Users;
+  for (auto *U : GV->users())
+    if (auto *GEP = dyn_cast<GetElementPtrInst>(U))
+      Users.push_back(GEP);
+
+  for (auto *GEP : Users) {
+    if (GEP->getPointerOperand() != GV)
+      continue;
+    APInt Off(64, 0);
+    if (GEP->accumulateConstantOffset(DL, Off) && !Off.isZero()) {
+      GlobalVariable *SplitGV = SplitMap.lookup(Off.getSExtValue());
+      if (!SplitGV)
+        continue;
+      GEP->replaceAllUsesWith(SplitGV);
+      GEP->eraseFromParent();
+    } else {
+      GEP->setOperand(0, NewGV);
+      if (GEP->getSourceElementType() == OldAT)
+        GEP->setSourceElementType(NewAT);
+    }
+    Changed = true;
+  }
+
+  if (GV->use_empty())
+    GV->eraseFromParent();
+  Parts.push_back(NewGV);
+  Parts.append(Splits.begin(), Splits.end());
+  return Changed;
+}
+
 // 14a: Split mixed-type byte globals at constant offsets.
 static bool
 splitMixedByteGlobals(Module &M,
                       SmallVectorImpl<GlobalVariable *> &ByteGlobals) {
   bool Changed = false;
-  auto &Ctx = M.getContext();
   auto &DL = M.getDataLayout();
 
   for (size_t Gi = 0; Gi < ByteGlobals.size(); Gi++) {
     auto *GV = ByteGlobals[Gi];
     expandConstantExprUsers(GV);
-    auto *OldAT = cast<ArrayType>(GV->getValueType());
-    uint64_t TotalBytes = OldAT->getNumElements();
 
-    SmallPtrSet<Type *, 4> AllScalarTypes;
     // Distinct *byte sizes* among the accesses. Same-size scalar types
     // (e.g. i16 / half / bfloat, or i32 / float) are type-pun views of the same
     // physical slots — the mid-end freely bitcasts between them — so they must
@@ -625,36 +658,25 @@ splitMixedByteGlobals(Module &M,
     // its slots, not truncated at the first split offset. Triton emits these as
     // byte (i8) GEPs feeding a typed load/store, so the access WIDTH lives on
     // the memory op, not the GEP source element type.
-    auto flagWideBaseAccess = [&](Type *AccessTy, int64_t BaseOff,
-                                  bool UnderDynamic) {
-      if (BaseOff == 0 && UnderDynamic &&
-          (AccessTy->isIntegerTy() || AccessTy->isFloatingPointTy()) &&
-          DL.getTypeAllocSize(AccessTy) > 1)
+    auto noteAccess = [&](Type *T, int64_t BaseOff, bool UnderDynamic) {
+      if (auto *VT = dyn_cast<FixedVectorType>(T))
+        T = VT->getElementType();
+      if (!T->isIntegerTy() && !T->isFloatingPointTy())
+        return;
+      uint64_t Size = DL.getTypeAllocSize(T);
+      AllScalarSizes.insert(Size);
+      if (BaseOff == 0 && UnderDynamic && Size > 1)
         WideRuntimeBaseBuffer = true;
     };
     std::function<void(Value *, int64_t, bool)> CollectTypes =
         [&](Value *V, int64_t BaseOff, bool UnderDynamic) {
           for (auto *U : V->users()) {
             if (auto *SI = dyn_cast<StoreInst>(U)) {
-              if (SI->getPointerOperand() == V) {
-                Type *T = SI->getValueOperand()->getType();
-                if (auto *VT = dyn_cast<FixedVectorType>(T))
-                  T = VT->getElementType();
-                if (T->isIntegerTy() || T->isFloatingPointTy()) {
-                  AllScalarTypes.insert(T);
-                  AllScalarSizes.insert(DL.getTypeAllocSize(T));
-                  flagWideBaseAccess(T, BaseOff, UnderDynamic);
-                }
-              }
+              if (SI->getPointerOperand() == V)
+                noteAccess(SI->getValueOperand()->getType(), BaseOff,
+                           UnderDynamic);
             } else if (auto *LI = dyn_cast<LoadInst>(U)) {
-              Type *T = LI->getType();
-              if (auto *VT = dyn_cast<FixedVectorType>(T))
-                T = VT->getElementType();
-              if (T->isIntegerTy() || T->isFloatingPointTy()) {
-                AllScalarTypes.insert(T);
-                AllScalarSizes.insert(DL.getTypeAllocSize(T));
-                flagWideBaseAccess(T, BaseOff, UnderDynamic);
-              }
+              noteAccess(LI->getType(), BaseOff, UnderDynamic);
             } else if (auto *GEP = dyn_cast<GetElementPtrInst>(U)) {
               APInt Off(64, 0);
               if (GEP->accumulateConstantOffset(DL, Off)) {
@@ -709,65 +731,10 @@ splitMixedByteGlobals(Module &M,
     int64_t BaseRegionEnd =
         WideRuntimeBaseBuffer ? ConstOffsets.back() : ConstOffsets.front();
 
-    DenseMap<int64_t, GlobalVariable *> SplitMap;
-    for (int64_t Off : ConstOffsets) {
-      uint64_t RegionSize = TotalBytes - Off;
-      if (RegionSize == 0)
-        continue;
-      auto *SplitAT = ArrayType::get(Type::getInt8Ty(Ctx), RegionSize);
-      auto *SplitGV = new GlobalVariable(
-          M, SplitAT, false, GV->getLinkage(), UndefValue::get(SplitAT),
-          GV->getName() + "__off" + Twine(Off), GV,
-          GlobalVariable::NotThreadLocal, ASThreadgroup);
-      SplitGV->setAlignment(GV->getAlign());
-      SplitMap[Off] = SplitGV;
-    }
-
-    auto *NewAT = ArrayType::get(Type::getInt8Ty(Ctx), BaseRegionEnd);
-    auto *NewGV = new GlobalVariable(
-        M, NewAT, false, GV->getLinkage(), UndefValue::get(NewAT),
-        GV->getName().str(), GV, GlobalVariable::NotThreadLocal, ASThreadgroup);
-    NewGV->setAlignment(GV->getAlign());
-
-    SmallVector<GetElementPtrInst *, 8> Users;
-    for (auto *U : GV->users())
-      if (auto *GEP = dyn_cast<GetElementPtrInst>(U))
-        Users.push_back(GEP);
-
-    for (auto *GEP : Users) {
-      if (GEP->getPointerOperand() != GV)
-        continue;
-      APInt Off(64, 0);
-      if (GEP->accumulateConstantOffset(DL, Off)) {
-        int64_t ByteOff = Off.getSExtValue();
-        if (ByteOff == 0) {
-          GEP->setOperand(0, NewGV);
-          if (GEP->getSourceElementType() == OldAT)
-            GEP->setSourceElementType(NewAT);
-        } else {
-          auto Sit = SplitMap.find(ByteOff);
-          if (Sit == SplitMap.end())
-            continue;
-          GEP->replaceAllUsesWith(Sit->second);
-          GEP->eraseFromParent();
-        }
-      } else {
-        GEP->setOperand(0, NewGV);
-        if (GEP->getSourceElementType() == OldAT)
-          GEP->setSourceElementType(NewAT);
-      }
-      Changed = true;
-    }
-
-    if (GV->use_empty())
-      GV->eraseFromParent();
-    ByteGlobals[Gi] = NewGV;
-    SmallVector<int64_t, 8> SplitKeys;
-    for (auto &Kv : SplitMap)
-      SplitKeys.push_back(Kv.first);
-    llvm::sort(SplitKeys);
-    for (int64_t K : SplitKeys)
-      ByteGlobals.push_back(SplitMap[K]);
+    SmallVector<GlobalVariable *, 8> Parts;
+    splitByteGlobalAtOffsets(M, GV, ConstOffsets, BaseRegionEnd, Parts);
+    ByteGlobals[Gi] = Parts.front();
+    ByteGlobals.append(Parts.begin() + 1, Parts.end());
     Changed = true;
   }
   return Changed;
@@ -1018,8 +985,8 @@ static bool mergeByteMMA(Module &M,
   // Rewrite the byte arena's accesses onto the merged buffer, shifted by
   // ByteOffset elements (0 in the overlap case, MMAElemCount in the concat case
   // so the arena sits right after the MMA scratch).
-  Changed |= rewriteByteGEPs(ByteGV, MergedGV, ByteAT, MergedAT, MergeElemTy,
-                             MergeElemSize, Ctx, ByteOffset);
+  Changed |= rewriteByteGEPs(ByteGV, MergedGV, ByteAT, MergedAT, MergeElemSize,
+                             Ctx, ByteOffset);
 
   if (ByteGV->use_empty())
     ByteGV->eraseFromParent();
@@ -1121,39 +1088,29 @@ static bool retypeByteGlobals(Module &M) {
     auto isAlignedByteGEP = [&](GetElementPtrInst *GEP) -> bool {
       if (ElemSize == 1)
         return true;
-      if (GEP->getNumIndices() != 1)
-        return false;
-      Value *Idx = stripIdentityIntOps(GEP->getOperand(1));
-      if (auto *CI = dyn_cast<ConstantInt>(Idx))
-        return CI->getZExtValue() % ElemSize == 0;
-      unsigned TZ = std::max(minTrailingZeros(Idx),
-                             computeKnownBits(Idx, DL).countMinTrailingZeros());
-      return (1u << TZ) >= ElemSize;
+      return GEP->getNumIndices() == 1 &&
+             isProvablyMultipleOf(GEP->getOperand(1), ElemSize, DL);
     };
 
     // If any byte GEP into GV has a dynamic index whose alignment to ElemSize
     // can't be proved, retyping would collapse distinct lanes onto the same
     // wide element (e.g. chained reductions). Fall back to the mixed-access
     // bitcast path: keep [N x i8], insert per-site bitcasts.
-    {
-      bool AnyUnaligned = false;
-      std::function<bool(Value *)> Walk = [&](Value *V) -> bool {
-        for (User *U : V->users()) {
-          if (auto *GEP = dyn_cast<GetElementPtrInst>(U)) {
-            if (GEP->getSourceElementType()->isIntegerTy(8) &&
-                !isAlignedByteGEP(GEP))
-              return true;
-            if (Walk(GEP))
-              return true;
-          }
+    std::function<bool(Value *)> AnyUnaligned = [&](Value *V) -> bool {
+      for (User *U : V->users()) {
+        if (auto *GEP = dyn_cast<GetElementPtrInst>(U)) {
+          if (GEP->getSourceElementType()->isIntegerTy(8) &&
+              !isAlignedByteGEP(GEP))
+            return true;
+          if (AnyUnaligned(GEP))
+            return true;
         }
-        return false;
-      };
-      AnyUnaligned = Walk(GV);
-      if (AnyUnaligned) {
-        Changed |= insertIdentityBitcastsAtNonByteAccesses(GV);
-        continue;
       }
+      return false;
+    };
+    if (AnyUnaligned(GV)) {
+      Changed |= insertIdentityBitcastsAtNonByteAccesses(GV);
+      continue;
     }
 
     auto *NewAT = ArrayType::get(ElemTy, NumElems);
@@ -1163,7 +1120,7 @@ static bool retypeByteGlobals(Module &M) {
                            GlobalVariable::NotThreadLocal, ASThreadgroup);
     NewGV->setAlignment(GV->getAlign());
 
-    Changed |= rewriteByteGEPs(GV, NewGV, OldAT, NewAT, ElemTy, ElemSize, Ctx);
+    Changed |= rewriteByteGEPs(GV, NewGV, OldAT, NewAT, ElemSize, Ctx);
 
     // Dead constant-expression GEPs into the old byte global keep use_empty()
     // false even though nothing reads through them; without pruning, the raw
@@ -1184,24 +1141,18 @@ static bool retypeByteGlobals(Module &M) {
     for (auto *GEP : ResidualI8) {
       IRBuilder<> B(GEP);
       Value *ByteIdx = GEP->getOperand(1);
+      Value *NewGEP;
       if (isAlignedByteGEP(GEP)) {
-        Value *NewIdx;
-        if (auto *CI = dyn_cast<ConstantInt>(ByteIdx))
-          NewIdx =
-              ConstantInt::get(CI->getType(), CI->getZExtValue() / ElemSize);
-        else
-          NewIdx = B.CreateUDiv(ByteIdx,
-                                ConstantInt::get(ByteIdx->getType(), ElemSize));
-        auto *NewGEP = B.CreateInBoundsGEP(ElemTy, GEP->getPointerOperand(),
-                                           NewIdx, GEP->getName());
-        GEP->replaceAllUsesWith(NewGEP);
+        Value *NewIdx = byteToElemIndex(B, ByteIdx, ElemSize);
+        NewGEP = B.CreateInBoundsGEP(ElemTy, GEP->getPointerOperand(), NewIdx,
+                                     GEP->getName());
       } else {
         // Keep i8 stride: GEP from an i8* alias of NewGV. The alias lets the
         // writer keep the global typed while preserving byte-granular access.
-        auto *NewGEP = B.CreateInBoundsGEP(Type::getInt8Ty(Ctx), NewGV, ByteIdx,
-                                           GEP->getName());
-        GEP->replaceAllUsesWith(NewGEP);
+        NewGEP = B.CreateInBoundsGEP(Type::getInt8Ty(Ctx), NewGV, ByteIdx,
+                                     GEP->getName());
       }
+      GEP->replaceAllUsesWith(NewGEP);
       GEP->eraseFromParent();
       Changed = true;
     }
@@ -1213,8 +1164,6 @@ static bool retypeByteGlobals(Module &M) {
 
   for (auto *GV : Remaining) {
     expandConstantExprUsers(GV);
-    auto *OldAT = cast<ArrayType>(GV->getValueType());
-    uint64_t TotalBytes = OldAT->getNumElements();
 
     SmallVector<int64_t, 4> Offsets;
     bool HasDynamic = false;
@@ -1250,64 +1199,9 @@ static bool retypeByteGlobals(Module &M) {
     if (!offsetsAreBufferBoundaries(Offsets) || accessCrossesOffsets(GV, Offsets, DL))
       continue;
 
-    DenseMap<int64_t, GlobalVariable *> SplitMap;
-    for (int64_t Off : Offsets) {
-      uint64_t RegionSize = TotalBytes - Off;
-      if (RegionSize == 0)
-        continue;
-      auto *SplitAT = ArrayType::get(Type::getInt8Ty(Ctx), RegionSize);
-      auto *SplitGV = new GlobalVariable(
-          M, SplitAT, false, GV->getLinkage(), UndefValue::get(SplitAT),
-          GV->getName() + "__off" + Twine(Off), GV,
-          GlobalVariable::NotThreadLocal, ASThreadgroup);
-      SplitGV->setAlignment(GV->getAlign());
-      SplitMap[Off] = SplitGV;
-    }
-
-    auto *NewAT = ArrayType::get(Type::getInt8Ty(Ctx), Offsets[0]);
-    auto *NewGV = new GlobalVariable(
-        M, NewAT, false, GV->getLinkage(), UndefValue::get(NewAT),
-        GV->getName().str(), GV, GlobalVariable::NotThreadLocal, ASThreadgroup);
-    NewGV->setAlignment(GV->getAlign());
-
-    SmallVector<GetElementPtrInst *, 8> Users;
-    for (auto *U : GV->users())
-      if (auto *GEP = dyn_cast<GetElementPtrInst>(U))
-        Users.push_back(GEP);
-
-    for (auto *GEP : Users) {
-      if (GEP->getPointerOperand() != GV)
-        continue;
-      APInt Off(64, 0);
-      if (!GEP->accumulateConstantOffset(DL, Off))
-        continue;
-      int64_t ByteOff = Off.getSExtValue();
-      if (ByteOff == 0) {
-        GEP->setOperand(0, NewGV);
-        if (GEP->getSourceElementType() == OldAT)
-          GEP->setSourceElementType(NewAT);
-        Changed = true;
-      } else {
-        auto Sit = SplitMap.find(ByteOff);
-        if (Sit == SplitMap.end())
-          continue;
-        GEP->replaceAllUsesWith(Sit->second);
-        GEP->eraseFromParent();
-        Changed = true;
-      }
-    }
-
-    if (GV->use_empty())
-      GV->eraseFromParent();
-
+    // (HasDynamic is false: every user is a constant-offset GEP.)
     SmallVector<GlobalVariable *, 4> ToRetype;
-    ToRetype.push_back(NewGV);
-    SmallVector<int64_t, 8> SplitKeys;
-    for (auto &Kv : SplitMap)
-      SplitKeys.push_back(Kv.first);
-    llvm::sort(SplitKeys);
-    for (int64_t K : SplitKeys)
-      ToRetype.push_back(SplitMap[K]);
+    Changed |= splitByteGlobalAtOffsets(M, GV, Offsets, Offsets[0], ToRetype);
     for (auto *SplitGV : ToRetype) {
       Type *ElemTy = inferElementType(SplitGV);
       if (!ElemTy)
@@ -1328,8 +1222,8 @@ static bool retypeByteGlobals(Module &M) {
           GlobalVariable::NotThreadLocal, ASThreadgroup);
       TypedGV->setAlignment(SplitGV->getAlign());
 
-      Changed |= rewriteByteGEPs(SplitGV, TypedGV, SplitOldAT, TypedAT, ElemTy,
-                                 ESize, Ctx);
+      Changed |=
+          rewriteByteGEPs(SplitGV, TypedGV, SplitOldAT, TypedAT, ESize, Ctx);
       // (one array: see the retyping above)
       SplitGV->removeDeadConstantUsers();
       SplitGV->replaceAllUsesWith(TypedGV);
@@ -1368,8 +1262,6 @@ static bool insertPreambleGEPs(Module &M) {
     DenseMap<GlobalVariable *, Value *> PreambleMap;
     for (auto *GV : AllTGGlobals) {
       if (!UsedGlobals.count(GV))
-        continue;
-      if (!isa<ArrayType>(GV->getValueType()))
         continue;
 
       bool NeedsPreamble = false;
@@ -1419,19 +1311,13 @@ static bool insertPreambleGEPs(Module &M) {
           // bfloat/half-source GEP off any typed base (case-5b), and
           // float-source GEP off a bfloat/half typed base (case-5a).
           Value *NewOp = Pit->second;
+          Type *GVElem = cast<ArrayType>(GV->getValueType())->getElementType();
+          bool NeedsBitcast = false;
           if (auto *GEP = dyn_cast<GetElementPtrInst>(&I); GEP && i == 0) {
             Type *SrcTy = GEP->getSourceElementType();
-            auto *AT = cast<ArrayType>(GV->getValueType());
-            Type *GVElem = AT->getElementType();
-            bool NeedsBitcast = SrcTy->isBFloatTy() || SrcTy->isHalfTy() ||
-                                (SrcTy->isFloatTy() &&
-                                 (GVElem->isBFloatTy() || GVElem->isHalfTy()));
-            if (NeedsBitcast) {
-              auto *BC =
-                  CastInst::Create(Instruction::BitCast, NewOp,
-                                   NewOp->getType(), "", I.getIterator());
-              NewOp = BC;
-            }
+            NeedsBitcast = SrcTy->isBFloatTy() || SrcTy->isHalfTy() ||
+                           (SrcTy->isFloatTy() &&
+                            (GVElem->isBFloatTy() || GVElem->isHalfTy()));
           } else if (auto *CI = dyn_cast<CallInst>(&I)) {
             // The TG global (here its float-typed base) is fed straight into an
             // MMA load/store intrinsic whose pointer pointee is half/bfloat
@@ -1442,8 +1328,6 @@ static bool insertPreambleGEPs(Module &M) {
             // failure). Insert an identity bitcast so the MMA argument is a
             // distinct Value the PTM can retag in isolation, leaving the float
             // base untouched.
-            Type *GVElem =
-                cast<ArrayType>(GV->getValueType())->getElementType();
             Function *Callee = CI->getCalledFunction();
             if (Callee &&
                 Callee->getName().starts_with("air.simdgroup_matrix_8x8_")) {
@@ -1451,16 +1335,13 @@ static bool insertPreambleGEPs(Module &M) {
               bool MMAIsHalf = Name.contains("p3f16") || Name.contains("p1f16");
               bool MMAIsBF16 =
                   Name.contains("p3bf16") || Name.contains("p1bf16");
-              bool TypeDiffers = (MMAIsHalf && !GVElem->isHalfTy()) ||
-                                 (MMAIsBF16 && !GVElem->isBFloatTy());
-              if (TypeDiffers) {
-                auto *BC =
-                    CastInst::Create(Instruction::BitCast, NewOp,
-                                     NewOp->getType(), "", I.getIterator());
-                NewOp = BC;
-              }
+              NeedsBitcast = (MMAIsHalf && !GVElem->isHalfTy()) ||
+                             (MMAIsBF16 && !GVElem->isBFloatTy());
             }
           }
+          if (NeedsBitcast)
+            NewOp = CastInst::Create(Instruction::BitCast, NewOp,
+                                     NewOp->getType(), "", I.getIterator());
           I.setOperand(i, NewOp);
           Changed = true;
         }
@@ -1561,20 +1442,8 @@ static bool fixResidualI8GEPs(Module &M) {
         if (ScalarSize == 0)
           continue;
 
-        // Index must be provably a multiple of the scalar element size.
-        Value *ByteIdx = GEP->getOperand(1);
-        Value *AlignIdx = stripIdentityIntOps(ByteIdx);
-        bool Aligned = false;
-        if (auto *CI = dyn_cast<ConstantInt>(AlignIdx))
-          Aligned = CI->getZExtValue() % ScalarSize == 0;
-        else {
-          unsigned TZ =
-              std::max(minTrailingZeros(AlignIdx),
-                       computeKnownBits(AlignIdx, DL).countMinTrailingZeros());
-          Aligned = (1u << TZ) >= ScalarSize;
-        }
-        if (!Aligned)
-          continue;
+        // (The index must be a multiple of the scalar element size: checked
+        // against ElemSize below.)
         ElemTy = ScalarTy;
         ElemSize = ScalarSize;
       }
@@ -1586,30 +1455,11 @@ static bool fixResidualI8GEPs(Module &M) {
       // offsets, e.g. half data staged in a float-typed TG scratch). Leave
       // unaligned byte GEPs alone — the writer's identity-bitcast retype
       // keeps their records consistent.
-      {
-        Value *AlignIdx = stripIdentityIntOps(GEP->getOperand(1));
-        bool Aligned = false;
-        if (auto *CI = dyn_cast<ConstantInt>(AlignIdx))
-          Aligned = CI->getZExtValue() % ElemSize == 0;
-        else {
-          unsigned TZ =
-              std::max(minTrailingZeros(AlignIdx),
-                       computeKnownBits(AlignIdx, DL).countMinTrailingZeros());
-          Aligned = (1u << TZ) >= ElemSize;
-        }
-        if (!Aligned)
-          continue;
-      }
+      if (!isProvablyMultipleOf(GEP->getOperand(1), ElemSize, DL))
+        continue;
 
       IRBuilder<> B(GEP);
-      Value *ByteIdx = GEP->getOperand(1);
-      Value *ElemIdx;
-      if (auto *CI = dyn_cast<ConstantInt>(ByteIdx))
-        ElemIdx =
-            ConstantInt::get(CI->getType(), CI->getZExtValue() / ElemSize);
-      else
-        ElemIdx = B.CreateUDiv(ByteIdx,
-                               ConstantInt::get(ByteIdx->getType(), ElemSize));
+      Value *ElemIdx = byteToElemIndex(B, GEP->getOperand(1), ElemSize);
       // When the new element type does not match the producing GEP's own
       // element type (access-driven anchor over an i8 base), retype the base
       // through an identity bitcast so the writer's usage inference gives it
@@ -1754,14 +1604,10 @@ static bool fixMismatchedTGGEPs(Module &M) {
 
 static bool rewriteTGGlobalGEPs(Module &M) {
   // Cheap early-out: nothing to do unless there is an array-typed TG global.
-  bool HasArrayTG = false;
-  for (auto &GV : M.globals())
-    if (GV.getAddressSpace() == ASThreadgroup &&
-        isa<ArrayType>(GV.getValueType())) {
-      HasArrayTG = true;
-      break;
-    }
-  if (!HasArrayTG)
+  if (none_of(M.globals(), [](const GlobalVariable &GV) {
+        return GV.getAddressSpace() == ASThreadgroup &&
+               isa<ArrayType>(GV.getValueType());
+      }))
     return false;
 
   bool Changed = false;
@@ -1803,6 +1649,16 @@ static bool rewriteTGGlobalGEPs(Module &M) {
 
 // ── i1 GEP normalization ────────────────────────────────────────────────────
 
+// i1 -> i8 and [N x i1] -> [N x i8]; null for any other type.
+static Type *widenI1MemoryType(Type *T, Type *I8) {
+  if (T->isIntegerTy(1))
+    return I8;
+  if (auto *AT = dyn_cast<ArrayType>(T))
+    if (AT->getElementType()->isIntegerTy(1))
+      return ArrayType::get(I8, AT->getNumElements());
+  return nullptr;
+}
+
 static bool normalizeI1Pointers(Module &M) {
   bool Changed = false;
   Type *I8 = Type::getInt8Ty(M.getContext());
@@ -1814,20 +1670,11 @@ static bool normalizeI1Pointers(Module &M) {
   // Retype `[N x i1]`/`i1` globals to i8 (collect first; erasing while
   // iterating M.globals() is invalid).
   SmallVector<GlobalVariable *, 4> I1Globals;
-  for (GlobalVariable &GV : M.globals()) {
-    Type *VT = GV.getValueType();
-    if (VT->isIntegerTy(1))
+  for (GlobalVariable &GV : M.globals())
+    if (widenI1MemoryType(GV.getValueType(), I8))
       I1Globals.push_back(&GV);
-    else if (auto *AT = dyn_cast<ArrayType>(VT))
-      if (AT->getElementType()->isIntegerTy(1))
-        I1Globals.push_back(&GV);
-  }
   for (GlobalVariable *GV : I1Globals) {
-    Type *VT = GV->getValueType();
-    Type *NewVT =
-        VT->isIntegerTy(1)
-            ? I8
-            : ArrayType::get(I8, cast<ArrayType>(VT)->getNumElements());
+    Type *NewVT = widenI1MemoryType(GV->getValueType(), I8);
     auto *NewGV = new GlobalVariable(
         M, NewVT, GV->isConstant(), GV->getLinkage(),
         GV->hasInitializer() ? UndefValue::get(NewVT) : nullptr, "", GV,
@@ -1844,12 +1691,8 @@ static bool normalizeI1Pointers(Module &M) {
       for (Instruction &I : llvm::make_early_inc_range(BB)) {
         // alloca i1 -> i8, like its accesses below: Metal rejects the module if they disagree.
         if (auto *A = dyn_cast<AllocaInst>(&I)) {
-          Type *T = A->getAllocatedType();
-          if (T->isIntegerTy(1)) {
-            A->setAllocatedType(I8);
-            Changed = true;
-          } else if (auto *AT = dyn_cast<ArrayType>(T); AT && AT->getElementType()->isIntegerTy(1)) {
-            A->setAllocatedType(ArrayType::get(I8, AT->getNumElements()));
+          if (Type *Wide = widenI1MemoryType(A->getAllocatedType(), I8)) {
+            A->setAllocatedType(Wide);
             Changed = true;
           }
           continue;
@@ -2173,10 +2016,8 @@ static bool decomposeStructPhis(Module &M,
 // ── Pointer-phi to i64 lowering ─────────────────────────────────────────────
 
 static bool hasUndefIncoming(PHINode *PN) {
-  for (unsigned i = 0; i < PN->getNumIncomingValues(); i++)
-    if (isa<UndefValue>(PN->getIncomingValue(i)))
-      return true;
-  return false;
+  return any_of(PN->incoming_values(),
+                [](Value *V) { return isa<UndefValue>(V); });
 }
 
 static void convertPtrPhiToI64(PHINode *PN, Type *I64) {
@@ -2191,9 +2032,7 @@ static void convertPtrPhiToI64(PHINode *PN, Type *I64) {
     BasicBlock *InBB = PN->getIncomingBlock(i);
 
     Value *AsInt;
-    if (isa<UndefValue>(InVal)) {
-      AsInt = ConstantInt::get(I64, 0);
-    } else if (isa<ConstantPointerNull>(InVal)) {
+    if (isa<UndefValue>(InVal) || isa<ConstantPointerNull>(InVal)) {
       AsInt = ConstantInt::get(I64, 0);
     } else {
       IRBuilder<> PredB(InBB->getTerminator());
@@ -2318,23 +2157,12 @@ static bool airPrepare(Module &M) {
   Changed |= foldConditionalConstants(M);
   Changed |= decomposeStructPhis(M, DecomposedFns);
   Changed |= rewriteTGGlobalGEPs(M);
-  Changed |= narrowVectorI1Loads(M);
+  for (Function &F : M)
+    Changed |= narrowVectorI1Loads(F);
   Changed |= normalizeI1Pointers(M);
   Changed |= ptrPhiToI64(M, DecomposedFns);
   Changed |= atomicTypedPointerFixup(M);
   return Changed;
 }
 
-PreservedAnalyses AIRPreparePass::run(Module &M, ModuleAnalysisManager &AM) {
-  return airPrepare(M) ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
-
-bool AIRPrepareLegacy::runOnModule(Module &M) { return airPrepare(M); }
-
-char AIRPrepareLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRPrepareLegacy, DEBUG_TYPE, "AIR Prepare", false, false)
-
-ModulePass *llvm::createAIRPrepareLegacyPass() {
-  return new AIRPrepareLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRPrepare, airPrepare, "AIR Prepare")

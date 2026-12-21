@@ -1,6 +1,5 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -o /dev/null -print-after=agx-codegenprepare < %s 2>&1 | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -verify-machineinstrs < %s -o /dev/null
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -agx-int-to-bf16-rtz=0 -o /dev/null -print-after=agx-codegenprepare < %s 2>&1 | FileCheck %s --check-prefix=STICKY
 
 ; An integer of more than 24 bits converts to bfloat with one rounding: |x|
 ; rounded to odd at 24 significant bits (the lower bits cleared, a sticky bit
@@ -17,12 +16,6 @@
 ; CHECK: icmp ne i32 [[B]], %x
 ; CHECK: add i32 {{.*}}, 32767
 ; CHECK-NOT: fneg
-; STICKY-LABEL: @s32(
-; STICKY: [[A:%.*]] = call i32 @llvm.abs.i32(i32 %x, i1 false)
-; STICKY: call i32 @llvm.ctlz.i32(i32 [[A]], i1 false)
-; STICKY: [[F:%.*]] = uitofp i32 {{.*}} to float
-; STICKY: [[R:%.*]] = fptrunc float [[F]] to bfloat
-; STICKY: fneg bfloat [[R]]
 define agx_kernel void @s32(ptr addrspace(1) %p, i32 %x) {
   %r = sitofp i32 %x to bfloat
   store bfloat %r, ptr addrspace(1) %p

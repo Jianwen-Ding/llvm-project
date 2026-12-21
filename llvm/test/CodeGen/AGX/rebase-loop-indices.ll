@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-rebase-loop-indices=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; MLIR's FIR filter (bench fir_taps): x[i + k] and w[k] over the taps k <
 ; min(K, 64), i a bounded thread position. As (x + 4 i)[k], both loads take
@@ -15,11 +14,6 @@ declare float @llvm.fma.f32(float, float, float)
 ; CHECK:       iadd
 ; CHECK-NOT:   iadd
 ; CHECK:       while_icmp
-; OFF-LABEL:   fir:
-; OFF:         Loop Header
-; OFF:         iadd
-; OFF:         iadd
-; OFF:         while_icmp
 define agx_kernel void @fir(ptr addrspace(1) %x, ptr addrspace(1) %w, ptr addrspace(1) %y, i64 %kk) #0 {
 entry:
   %i = tail call i32 @llvm.agx.thread.position.in.grid.x()

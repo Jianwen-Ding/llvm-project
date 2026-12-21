@@ -29,26 +29,35 @@ using namespace llvm;
 namespace llvm {
 namespace metal {
 
+// The getelementptrs of F that Pred holds for, in order.
+template <typename PredT>
+static SmallVector<GetElementPtrInst *, 8> collectGEPs(Function &F,
+                                                       PredT Pred) {
+  SmallVector<GetElementPtrInst *, 8> Out;
+  for (auto &BB : F)
+    for (auto &I : BB)
+      if (auto *GEP = dyn_cast<GetElementPtrInst>(&I))
+        if (Pred(GEP))
+          Out.push_back(GEP);
+  return Out;
+}
+
 void normalizeGEPs(Module &M, PointeeTypeMap &PTM) {
   auto &Ctx = M.getContext();
   Type *FloatTy = Type::getFloatTy(Ctx);
   const DataLayout &DL = M.getDataLayout();
 
-  bool HasMMA = false;
-  for (auto &F : M)
-    if (F.getName().starts_with("air.simdgroup_matrix_8x8_"))
-      HasMMA = true;
+  bool HasMMA = any_of(M, [](const Function &F) {
+    return F.getName().starts_with("air.simdgroup_matrix_8x8_");
+  });
 
   for (auto &F : M) {
     if (F.isDeclaration())
       continue;
-    SmallVector<GetElementPtrInst *, 8> ToFix;
-    for (auto &BB : F)
-      for (auto &I : BB)
-        if (auto *GEP = dyn_cast<GetElementPtrInst>(&I))
-          if (isa<FixedVectorType>(GEP->getSourceElementType()) &&
-              GEP->getNumIndices() == 2)
-            ToFix.push_back(GEP);
+    auto ToFix = collectGEPs(F, [](GetElementPtrInst *GEP) {
+      return isa<FixedVectorType>(GEP->getSourceElementType()) &&
+             GEP->getNumIndices() == 2;
+    });
     for (auto *GEP : ToFix) {
       auto *VT = cast<FixedVectorType>(GEP->getSourceElementType());
       IRBuilder<> B(GEP);
@@ -106,38 +115,24 @@ void normalizeGEPs(Module &M, PointeeTypeMap &PTM) {
     if (F.isDeclaration())
       continue;
 
-    {
-      SmallVector<GetElementPtrInst *, 8> ToFix;
-      for (auto &BB : F)
-        for (auto &I : BB)
-          if (auto *GEP = dyn_cast<GetElementPtrInst>(&I))
-            if (isMMAMismatch(GEP))
-              ToFix.push_back(GEP);
-      for (auto *GEP : ToFix) {
-        Type *SrcTy = GEP->getSourceElementType();
-        Value *Ptr = GEP->getPointerOperand();
-        bool SameSize = SrcTy->getPrimitiveSizeInBits() == 32 ||
-                        (SrcTy->isArrayTy() && DL.getTypeAllocSize(SrcTy) == 4);
-        if (SameSize) {
-          GEP->setSourceElementType(FloatTy);
-          GEP->setResultElementType(FloatTy);
-          continue;
-        }
-
-        GEP->setOperand(0, retypePointerVia(Ptr, SrcTy, GEP, PTM));
+    for (auto *GEP : collectGEPs(F, isMMAMismatch)) {
+      Type *SrcTy = GEP->getSourceElementType();
+      Value *Ptr = GEP->getPointerOperand();
+      bool SameSize = SrcTy->getPrimitiveSizeInBits() == 32 ||
+                      (SrcTy->isArrayTy() && DL.getTypeAllocSize(SrcTy) == 4);
+      if (SameSize) {
+        GEP->setSourceElementType(FloatTy);
+        GEP->setResultElementType(FloatTy);
+        continue;
       }
+
+      GEP->setOperand(0, retypePointerVia(Ptr, SrcTy, GEP, PTM));
     }
 
     bool Changed = true;
     while (Changed) {
       Changed = false;
-      SmallVector<GetElementPtrInst *, 8> ToFix;
-      for (auto &BB : F)
-        for (auto &I : BB)
-          if (auto *GEP = dyn_cast<GetElementPtrInst>(&I))
-            if (isByteArray(GEP))
-              ToFix.push_back(GEP);
-      for (auto *GEP : ToFix) {
+      for (auto *GEP : collectGEPs(F, isByteArray)) {
         Type *SrcTy = GEP->getSourceElementType();
         Type *Pointee = effectivePointee(GEP->getPointerOperand(), PTM);
         bool PointeeOK = Pointee->isSized() && !Pointee->isAggregateType() &&
@@ -172,15 +167,8 @@ void normalizeGEPs(Module &M, PointeeTypeMap &PTM) {
       }
     }
 
-    {
-      SmallVector<GetElementPtrInst *, 8> GEPs;
-      for (auto &BB : F)
-        for (auto &I : BB)
-          if (auto *GEP = dyn_cast<GetElementPtrInst>(&I))
-            GEPs.push_back(GEP);
-      for (auto *GEP : GEPs)
-        reconcileGEPBaseType(GEP, PTM);
-    }
+    for (auto *GEP : collectGEPs(F, [](GetElementPtrInst *) { return true; }))
+      reconcileGEPBaseType(GEP, PTM);
   }
 }
 
@@ -193,47 +181,27 @@ void normalizeArrayGlobalGEPs(Module &M) {
     SmallVector<Instruction *, 4> DirectAccess;
     for (auto &BB : F)
       for (auto &I : BB) {
-        Value *Ptr = nullptr;
-        if (auto *LI = dyn_cast<LoadInst>(&I))
-          Ptr = LI->getPointerOperand();
-        else if (auto *SI = dyn_cast<StoreInst>(&I))
-          Ptr = SI->getPointerOperand();
-        if (!Ptr)
-          continue;
-        auto *GV = dyn_cast<GlobalVariable>(Ptr);
-        if (!GV || !isa<ArrayType>(GV->getValueType()))
-          continue;
-        DirectAccess.push_back(&I);
+        auto *GV =
+            dyn_cast_or_null<GlobalVariable>(getLoadStorePointerOperand(&I));
+        if (GV && isa<ArrayType>(GV->getValueType()))
+          DirectAccess.push_back(&I);
       }
     for (Instruction *I : DirectAccess) {
-      auto *GV = cast<GlobalVariable>(
-          isa<LoadInst>(I) ? cast<LoadInst>(I)->getPointerOperand()
-                           : cast<StoreInst>(I)->getPointerOperand());
+      auto *GV = cast<GlobalVariable>(getLoadStorePointerOperand(I));
       auto *Base = GetElementPtrInst::CreateInBounds(
           GV->getValueType(), GV,
           {ConstantInt::get(I64Ty, 0), ConstantInt::get(I64Ty, 0)});
       Base->insertBefore(I->getIterator());
-      if (isa<LoadInst>(I))
-        cast<LoadInst>(I)->setOperand(0, Base);
-      else
-        cast<StoreInst>(I)->setOperand(1, Base);
+      I->setOperand(isa<LoadInst>(I) ? LoadInst::getPointerOperandIndex()
+                                     : StoreInst::getPointerOperandIndex(),
+                    Base);
     }
-    SmallVector<GetElementPtrInst *, 8> ToFix;
-    for (auto &BB : F)
-      for (auto &I : BB)
-        if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
-          if (GEP->getNumIndices() != 1)
-            continue;
-          auto *GV = dyn_cast<GlobalVariable>(GEP->getPointerOperand());
-          if (!GV)
-            continue;
-          auto *AT = dyn_cast<ArrayType>(GV->getValueType());
-          if (!AT)
-            continue;
-          if (GEP->getSourceElementType() == AT)
-            continue;
-          ToFix.push_back(GEP);
-        }
+    auto ToFix = collectGEPs(F, [](GetElementPtrInst *GEP) {
+      auto *GV = dyn_cast<GlobalVariable>(GEP->getPointerOperand());
+      return GEP->getNumIndices() == 1 && GV &&
+             isa<ArrayType>(GV->getValueType()) &&
+             GEP->getSourceElementType() != GV->getValueType();
+    });
 
     for (auto *GEP : ToFix) {
       auto *GV = cast<GlobalVariable>(GEP->getPointerOperand());

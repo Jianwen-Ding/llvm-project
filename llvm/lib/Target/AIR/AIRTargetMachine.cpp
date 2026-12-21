@@ -64,6 +64,18 @@
 
 using namespace llvm;
 
+// Metal's kernel ABI instead of the Triton host's: no argument buffer and no
+// _scalar_buf (each pointer its own buffer, each scalar a constant buffer),
+// and without the device-load workaround only Apple's driver needs. The
+// metal-cpp runtime on Asahi Linux (metal-cpp/asahi) binds kernels this way.
+cl::opt<bool> llvm::AIRBufferPerArgument(
+    "air-buffer-per-argument",
+    cl::desc("Bind each kernel pointer and scalar at its own [[buffer(n)]] "
+             "and keep threadgroup pointer parameters as dynamic threadgroup "
+             "memory (Metal's convention) instead of packing them"),
+    cl::init(false));
+
+
 cl::opt<bool> llvm::AIRLookupTables(
     "air-lookup-tables", cl::init(true), cl::Hidden,
     cl::desc("Let SimplifyCFG turn switches into lookup tables in AIR "
@@ -134,6 +146,15 @@ protected:
   }
 };
 
+
+
+static cl::opt<bool> AIRPrelowered(
+    "air-prelowered",
+    cl::desc("The module is Metal AIR already (a front end's own lowering): "
+             "run only the legalizations Metal needs (switch, fneg, bfloat "
+             "functions, doubles), then write it"),
+    cl::init(false));
+
 class AIRPassConfig : public TargetPassConfig {
 public:
   AIRPassConfig(AIRTargetMachine &TM, PassManagerBase &PM)
@@ -146,6 +167,22 @@ public:
   FunctionPass *createTargetRegisterAllocator(bool) override { return nullptr; }
 
   void addCodeGenPrepare() override {
+    if (AIRPrelowered) {
+      // A front end's own Metal AIR (kernel ABI, metadata and AIR functions
+      // already in place): only what Metal's reader and compiler cannot take.
+      addPass(createLowerSwitchPass());
+      addPass(createAIRLowerFNegLegacyPass());
+      // bfloat functions and compares in f32 (Metal's compiler does not
+      // finish compiling them on the M2 Max)
+      addPass(createAIRBFloat16CastDecomposeLegacyPass());
+      // doubles as soft-f64 (Apple GPUs have none)
+      addPass(createAIREmulateF64LegacyPass());
+      // SIMD-group calls under divergent control flow kept from being
+      // if-converted by Metal's compiler (they would run with every thread
+      // active): activemask, ballot, elect
+      addPass(createAIRSimdDivergenceGuardLegacyPass());
+      return;
+    }
     // IR-to-AIR conformance passes, in order.
     // AIR bitcode has no switch encoding; lower to branch chains first.
     addPass(createLowerSwitchPass());
@@ -171,7 +208,8 @@ public:
     addPass(createAIRScalarStoreGuardLegacyPass());
     addPass(createAIRTGGlobalCoalesceLegacyPass());
     addPass(createAIRTGBarrierInsertLegacyPass());
-    addPass(createAIRDeviceLoadsVolatileLegacyPass());
+    if (!AIRBufferPerArgument)
+      addPass(createAIRDeviceLoadsVolatileLegacyPass());
     addPass(createAIRAsyncEventToAllocaLegacyPass());
     addPass(createAIRNormalizeAllocasLegacyPass());
     addPass(createAIRBFloat16CastDecomposeLegacyPass());
@@ -179,15 +217,22 @@ public:
     // gpu-dialect/IREE path that lacks pre-baked !air.kernel metadata). Must run
     // BEFORE AIRSystemValues so the indirect-buffer metadata is emitted against
     // the packed signature.
-    addPass(createAIRArgumentBufferLegacyPass());
-    // Must run BEFORE AIRSystemValues so that !air.kernel metadata is
-    // emitted against the post-packing signature.
-    addPass(createAIRScalarBufferPackingLegacyPass());
-    // The kernels with an argument buffer keep their scalars out of
-    // _scalar_buf: each takes a constant buffer, after the argument buffer,
-    // so that !air.kernel describes it.
-    addPass(createAIRScalarArgsToConstantBuffersLegacyPass(
-        /*ArgumentBufferKernelsOnly=*/true));
+    if (AIRBufferPerArgument) {
+      // Metal's own convention (a [[buffer(n)]] per pointer, a constant
+      // buffer per scalar, in parameter order), as a Metal host binds them.
+      addPass(createAIRScalarArgsToConstantBuffersLegacyPass(
+          /*ArgumentBufferKernelsOnly=*/false));
+    } else {
+      addPass(createAIRArgumentBufferLegacyPass());
+      // Must run BEFORE AIRSystemValues so that !air.kernel metadata is
+      // emitted against the post-packing signature.
+      addPass(createAIRScalarBufferPackingLegacyPass());
+      // The kernels with an argument buffer keep their scalars out of
+      // _scalar_buf: each takes a constant buffer, after the argument buffer,
+      // so that !air.kernel describes it.
+      addPass(createAIRScalarArgsToConstantBuffersLegacyPass(
+          /*ArgumentBufferKernelsOnly=*/true));
+    }
     addPass(createAIRSystemValuesLegacyPass());
     // Emit Apple-style alias-scope MD + "air-buffer-no-alias" param attrs
     // after the IR shape is final but before final normalisations.
@@ -377,13 +422,5 @@ bool AIRTargetLowering::isLegalAddressingMode(const DataLayout &DL,
   if (AM.BaseGV)
     return !AM.BaseOffs && !AM.HasBaseReg && !AM.Scale;
 
-  switch (AM.Scale) {
-  case 0:
-    break;
-  case 1:
-    break;
-  default:
-    return false;
-  }
-  return true;
+  return AM.Scale == 0 || AM.Scale == 1;
 }

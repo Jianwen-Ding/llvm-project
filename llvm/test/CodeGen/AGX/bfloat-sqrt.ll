@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-bfloat-sqrt-product=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -mattr=+ieee-fp32 < %s | FileCheck %s --check-prefix=OFF
 
 ; A bfloat square root as the float product x rsqrt_special(x) rounded to

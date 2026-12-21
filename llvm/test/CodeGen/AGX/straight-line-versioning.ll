@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-align-versioning < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-align-versioning -agx-straight-line-versioning-min=0 < %s | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s --check-prefix=ASM
 
 ; A kernel of one block (its loops unrolled whole) with many half accesses at
@@ -15,9 +14,6 @@
 ; CHECK: .aligned:
 ; CHECK: load <4 x half>, ptr addrspace(1) %{{.*}}, align 4
 ; CHECK: store <4 x half> %{{.*}}, ptr addrspace(1) %{{.*}}, align 4
-; OFF-LABEL: @rows(
-; OFF-NOT: align.check
-; OFF: ret void
 ; ASM-LABEL: rows:
 ; ASM: device_load {{[01]}}, i32, xy
 ; ASM: device_store 0, i16, xyzw

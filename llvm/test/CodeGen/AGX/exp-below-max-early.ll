@@ -1,5 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes=agx-mark-exps-below-max -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes=agx-mark-exps-below-max -agx-mark-exps-below-max-early=0 -S < %s | FileCheck %s --check-prefix=OFF
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -O3 -S < %s | FileCheck %s --check-prefix=O3
 
 ; A row's softmax sum: e^(x_j - m), m the maximum another loop took of the
@@ -10,8 +9,6 @@
 ; -12.3% tput, L15-E731). Every unrolled copy keeps the mark.
 ; CHECK-LABEL: define agx_kernel void @softmax_sum(
 ; CHECK: call float @llvm.exp.f32(float %d), !agx.exp.below.max
-; OFF-LABEL: define agx_kernel void @softmax_sum(
-; OFF-NOT: agx.exp.below.max
 ; O3-LABEL: define agx_kernel void @softmax_sum(
 ; O3-NOT: call float @llvm.exp.f32({{.*}}){{$}}
 ; O3: call float @llvm.exp.f32({{.*}}), !agx.exp.below.max

@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-ranged-compares=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; Compares that the SIMD lane's range [0, 32) decides fold, and lane + k
 ; against a constant becomes lane against c - k (unsigned where both are
@@ -12,8 +11,6 @@
 ; CHECK: simd_prefix_iadd
 ; CHECK-NOT: simd_shuffle_up
 ; CHECK: stop
-; OFF-LABEL: scan:
-; OFF: simd_shuffle_up
 define agx_kernel void @scan(ptr addrspace(1) %p) {
   %lane = call i32 @llvm.agx.thread.index.in.simdgroup()
   %t = call i32 @llvm.agx.thread.position.in.grid.x()

@@ -1,6 +1,5 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-align-versioning < %s | FileCheck %s
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s --check-prefix=ASM
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-tap-bases-min=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; The PTX front end's integer addresses of a convolution's taps, inttoptr(k_j + p)
 ; with p stepped by the loop and five invariant k_j: loop strength reduction
@@ -25,10 +24,6 @@
 ; ASM:         iadd r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}
 ; ASM-NOT:     iadd r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}
 ; ASM:         jmp_exec_any
-; OFF-LABEL:   taps:
-; OFF:         Loop Header
-; OFF-COUNT-5: iadd r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}, r{{[0-9]+}}_r{{[0-9]+}}
-; OFF-NOT:     Loop Header
 
 target triple = "agx"
 
@@ -85,7 +80,6 @@ exit:
 
 ; CHECK-LABEL: @index(
 ; CHECK-NOT:   onebase
-; OFF-LABEL:   index:
 ; CHECK:       ret void
 define agx_kernel void @index(ptr addrspace(1) %out, i64 %in, i32 %stride, i32 %c, i64 %o0, i64 %o1, i64 %o2, i64 %o3, i64 %o4) {
 entry:

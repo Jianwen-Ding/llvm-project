@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-lower-air < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-lower-air -agx-bounded-position-flags=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A row's base, row << 10 with row below 1024 by its upper_bound, read in a
 ; loop: nuw nsw before the passes that keep the loop's index in 32 bits.
@@ -9,7 +8,6 @@
 ; CHECK: %base = shl nuw nsw i32 %row, 10
 ; CHECK: %once = shl i32 %row, 9
 ; CHECK: %wide = shl i32 %row, 8
-; OFF: %base = shl i32 %row, 10
 define agx_kernel void @rows(ptr addrspace(1) %p, ptr addrspace(1) %q) #0 {
 entry:
   %row = call i32 @llvm.agx.threadgroup.position.in.grid.x()

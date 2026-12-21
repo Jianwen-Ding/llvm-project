@@ -1,6 +1,5 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -stop-after=agx-codegenprepare < %s | FileCheck %s --check-prefix=IR
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-relative-index-selects=0 < %s | FileCheck %s --check-prefix=OFF
 ;
 ; An unrolled argmax: the index chain p = c ? i + k : p (k = 0..3) kept as
 ; d = p - i, whose selects take the constants k, d stepping by -4 once an
@@ -23,10 +22,6 @@
 ; CHECK: fcmpsel gt, {{r[0-9]+}}, {{r[0-9]+}}, {{r[0-9]+}}, 3,
 ; CHECK: isub {{r[0-9]+}}, {{r[0-9]+}}, 4
 ; CHECK: jmp_exec_any
-; OFF-LABEL: argmax_rows:
-; OFF: Loop Header
-; OFF: or {{r[0-9]+}}, {{r[0-9]+}}, 3
-; OFF: jmp_exec_any
 define agx_kernel void @argmax_rows(ptr addrspace(1) %x, ptr addrspace(1) %o) {
 entry:
   %t = tail call i32 @llvm.agx.thread.position.in.grid.x()

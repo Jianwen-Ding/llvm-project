@@ -1,5 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-store=0 -agx-device-unroll-strided=0 -S < %s | FileCheck %s --check-prefix=FOUR
 
 ; A device-load loop (device-loads.ll) that also stores to device memory (a
 ; row copy) is unrolled 16 times, and one whose loads all step more than 64
@@ -12,9 +11,6 @@ define void @copy512(ptr addrspace(1) %p, ptr addrspace(1) %q) {
 ; CHECK-COUNT-16: load <4 x float>
 ; CHECK-NOT: load <4 x float>
 ; CHECK: br i1
-; FOUR-LABEL: @copy512(
-; FOUR-COUNT-4: load <4 x float>
-; FOUR-NOT: load <4 x float>
 entry:
   br label %loop
 loop:
@@ -35,9 +31,6 @@ define void @colsum256(ptr addrspace(1) %p, ptr addrspace(1) %o, i32 %col) {
 ; CHECK-COUNT-16: load float
 ; CHECK-NOT: load float
 ; CHECK: br i1
-; FOUR-LABEL: @colsum256(
-; FOUR-COUNT-4: load float
-; FOUR-NOT: load float
 entry:
   br label %loop
 loop:
@@ -60,7 +53,6 @@ exit:
 ; Contiguous loads stay at 4.
 define void @rowsum256(ptr addrspace(1) %p, ptr addrspace(1) %o) {
 ; CHECK-LABEL: @rowsum256(
-; FOUR-LABEL: @rowsum256(
 ; CHECK-COUNT-4: load float
 ; CHECK-NOT: load float
 ; CHECK: br i1

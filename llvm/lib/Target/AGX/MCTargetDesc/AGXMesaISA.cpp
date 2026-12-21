@@ -297,14 +297,10 @@ bool AGX::isMesaInstruction(ArrayRef<uint8_t> Bytes, MesaGen Gen,
       return true;
     }
     // Report the first form whose fixed bits match: it has the same opcode.
-    if (!Closest && R != StringRef("fixed bits") &&
-        R != StringRef("generation")) {
+    if (!Closest && R != StringRef("fixed bits")) {
       Closest = Form.Name;
-      ClosestWhy = R;
-    }
-    if (!Closest && R == StringRef("generation")) {
-      Closest = Form.Name;
-      ClosestWhy = "not emitted for this GPU";
+      ClosestWhy =
+          R == StringRef("generation") ? "not emitted for this GPU" : R;
     }
   }
   if (Why) {

@@ -1,7 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-full-trips=0 -S < %s | FileCheck %s --check-prefix=OFF
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-full-max-size=100 -S < %s | FileCheck %s --check-prefix=OFF
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-full-store-rows=0 -S < %s | FileCheck %s --check-prefix=WHOLE
 
 ; A device-load loop of at most 64 trips (32 until L15-E551) is unrolled whole
 ; (L15-E545): a row pass of a SIMD-group's lane (32 trips, a 128-byte stride)
@@ -13,10 +10,6 @@
 ; CHECK-NOT: br i1
 ; CHECK-COUNT-32: call float @llvm.exp.f32
 ; CHECK-NOT: call float @llvm.exp.f32
-; OFF-LABEL: @sum_exp(
-; OFF-COUNT-16: call float @llvm.exp.f32
-; OFF-NOT: call float @llvm.exp.f32
-; OFF: br i1
 
 ; A running maxnum stays a loop (online_softmax_exp2_maxnum lost whole).
 ; CHECK-LABEL: @online_max(
@@ -77,9 +70,6 @@ declare float @llvm.fma.f32(float, float, float)
 ; to free its loads (axpy_c64 112.2 against 83.4).
 ; CHECK-LABEL: @lone_row(
 ; CHECK: br i1
-; WHOLE-LABEL: @lone_row(
-; WHOLE-NOT: br i1
-; WHOLE: ret void
 define void @lone_row(ptr addrspace(1) %x, ptr addrspace(1) %y, i64 %row) {
 entry:
   br label %loop

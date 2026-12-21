@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-pair-half-bitops=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; Two bytes loaded into the halves of a register, each made a float by the
 ; xor with 0x6480 (L15-E533): one 32-bit xor with 0x64806480 for both
@@ -9,9 +8,6 @@
 ; CHECK: xor {{r[0-9]+}}, {{r[0-9]+}}, {{r[0-9]+}}
 ; CHECK-NOT: xor
 ; CHECK: device_store
-; OFF-LABEL: pair:
-; OFF: xor {{r[0-9]+}}l,
-; OFF: xor {{r[0-9]+}}h,
 define agx_kernel void @pair(ptr addrspace(1) %q, ptr addrspace(1) %x, ptr addrspace(1) %o) {
 entry:
   %t = call i32 @llvm.agx.thread.position.in.grid.x()

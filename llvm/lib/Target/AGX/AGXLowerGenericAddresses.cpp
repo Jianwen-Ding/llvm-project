@@ -79,14 +79,9 @@ private:
 
 } // namespace
 
-char AGXLowerGenericAddresses::ID = 0;
-
-INITIALIZE_PASS(AGXLowerGenericAddresses, DEBUG_TYPE,
-                "AGX Lower Generic Addresses", false, false)
-
-FunctionPass *llvm::createAGXLowerGenericAddressesPass() {
-  return new AGXLowerGenericAddresses();
-}
+AGX_DEFINE_PASS(AGXLowerGenericAddresses, DEBUG_TYPE,
+                "AGX Lower Generic Addresses", FunctionPass,
+                createAGXLowerGenericAddressesPass)
 
 static constexpr unsigned Generic = AGX::GENERIC_ADDRESS;
 
@@ -148,17 +143,10 @@ static Value *genericPointer(Instruction &I) {
   return P && P->getType()->getPointerAddressSpace() == Generic ? P : nullptr;
 }
 
-static cl::opt<bool> AGXGenericDeviceProvenance(
-    "agx-generic-device-provenance", cl::init(true), cl::Hidden,
-    cl::desc("Test a generic access only for the memories its pointer can "
-             "name (from where it comes from and, for called functions, what "
-             "their callers pass), and not at all when that is one memory"));
-
-static cl::opt<unsigned> AGXGenericGroupMax(
-    "agx-generic-group-max", cl::init(64), cl::Hidden,
-    cl::desc("Most instructions from the first to the last of a run of generic "
-             "accesses whose pointers name the same memory that share one tag "
-             "test (the run is copied for each memory; 0: a test per access)"));
+/// Most instructions from the first to the last of a run of generic accesses
+/// whose pointers name the same memory that share one tag test (the run is
+/// copied for each memory).
+static constexpr unsigned GenericGroupMax = 64;
 
 static cl::opt<bool> AGXGenericProvenanceReport(
     "agx-generic-provenance-report", cl::init(false), cl::Hidden,
@@ -547,8 +535,7 @@ bool AGXLowerGenericAddresses::runOnFunction(Function &F) {
   // (at the first function, before any function's casts are lowered)
   if (agxExperimentalLeafCallsEnabled() && !Scanned) {
     scanModule(*F.getParent());
-    if (AGXGenericDeviceProvenance)
-      computeParamKinds(*F.getParent());
+    computeParamKinds(*F.getParent());
   }
   bool Called = agxExperimentalLeafCallsEnabled() &&
                 F.getCallingConv() != CallingConv::AGX_KERNEL;
@@ -607,45 +594,42 @@ bool AGXLowerGenericAddresses::runOnFunction(Function &F) {
   // time (tagKey), to test once for all of them.
   DenseMap<const Instruction *, unsigned> AccessKinds;
   SmallVector<SmallVector<Instruction *, 8>, 8> Groups;
-  if (AGXGenericDeviceProvenance) {
-    AddressKinds Kinds(ParamKinds);
-    for (Instruction &I : instructions(F))
-      if (Value *P = genericPointer(I))
-        AccessKinds[&I] = Kinds.of(P);
-    if (AGXGenericGroupMax)
-      for (BasicBlock &BB : F) {
-        SmallVector<Instruction *, 8> Run;
-        TagKey RunKey;
-        unsigned Since = 0;
-        auto End = [&]() {
-          if (Run.size() > 1)
-            Groups.push_back(Run);
-          Run.clear();
-        };
-        for (Instruction &I : BB) {
-          if (!Run.empty() && ++Since > AGXGenericGroupMax)
-            End();
-          if (Value *P = genericPointer(I)) {
-            unsigned K = AccessKinds.lookup(&I);
-            if (SpacesOf(&I, K).size() > 1) {
-              TagKey Key = tagKey(P, K, Kinds);
-              if (Run.empty() || !(Key == RunKey)) {
-                End();
-                RunKey = std::move(Key);
-                Since = 0;
-              }
-              Run.push_back(&I);
-              continue;
-            }
-          }
-          // (what cannot be copied into the branches of the test)
-          auto *CB = dyn_cast<CallBase>(&I);
-          if (I.isTerminator() || isa<PHINode, AllocaInst>(I) ||
-              I.getType()->isTokenTy() || (CB && CB->isConvergent()))
-            End();
-        }
+  AddressKinds Kinds(ParamKinds);
+  for (Instruction &I : instructions(F))
+    if (Value *P = genericPointer(I))
+      AccessKinds[&I] = Kinds.of(P);
+  for (BasicBlock &BB : F) {
+    SmallVector<Instruction *, 8> Run;
+    TagKey RunKey;
+    unsigned Since = 0;
+    auto End = [&]() {
+      if (Run.size() > 1)
+        Groups.push_back(Run);
+      Run.clear();
+    };
+    for (Instruction &I : BB) {
+      if (!Run.empty() && ++Since > GenericGroupMax)
         End();
+      if (Value *P = genericPointer(I)) {
+        unsigned K = AccessKinds.lookup(&I);
+        if (SpacesOf(&I, K).size() > 1) {
+          TagKey Key = tagKey(P, K, Kinds);
+          if (Run.empty() || !(Key == RunKey)) {
+            End();
+            RunKey = std::move(Key);
+            Since = 0;
+          }
+          Run.push_back(&I);
+          continue;
+        }
       }
+      // (what cannot be copied into the branches of the test)
+      auto *CB = dyn_cast<CallBase>(&I);
+      if (I.isTerminator() || isa<PHINode, AllocaInst>(I) ||
+          I.getType()->isTokenTy() || (CB && CB->isConvergent()))
+        End();
+    }
+    End();
   }
 
   LLVMContext &Ctx = F.getContext();
@@ -668,14 +652,29 @@ bool AGXLowerGenericAddresses::runOnFunction(Function &F) {
     C->eraseFromParent();
   }
 
+  // The pointer to memory AS that a generic pointer's Bits name.
+  auto PointerIn = [&](IRBuilder<> &B, Value *Bits, unsigned AS) {
+    return AS == AGX::DEVICE_ADDRESS
+               ? B.CreateIntToPtr(Bits, DevicePtr)
+               : B.CreateIntToPtr(B.CreateTrunc(Bits, I32),
+                                  PointerType::get(Ctx, AS));
+  };
   // An access of a known memory: its pointer in that address space.
   auto Retarget = [&](Instruction &A, unsigned AS) {
     IRBuilder<> B(&A);
     Value *Bits = B.CreatePtrToInt(genericPointer(A), I64);
-    setPointer(A, AS == AGX::DEVICE_ADDRESS
-                      ? B.CreateIntToPtr(Bits, DevicePtr)
-                      : B.CreateIntToPtr(B.CreateTrunc(Bits, I32),
-                                         PointerType::get(Ctx, AS)));
+    setPointer(A, PointerIn(B, Bits, AS));
+  };
+  // The tags are the top two bits of the high word, cheaper to test than
+  // the 64-bit value: 2 or 3 is threadgroup, 1 private, 0 device.
+  auto TagBits = [&](IRBuilder<> &B, Value *Bits) {
+    return B.CreateLShr(B.CreateTrunc(B.CreateLShr(Bits, 32), I32), 30);
+  };
+  // Whether tag bits Top are those of AS, threadgroup or private memory.
+  auto HasTagOf = [&](IRBuilder<> &B, Value *Top, unsigned AS) {
+    return AS == AGX::THREADGROUP_ADDRESS
+               ? B.CreateICmpUGE(Top, ConstantInt::get(I32, 2))
+               : B.CreateICmpEQ(Top, ConstantInt::get(I32, 1));
   };
   // Branch from the end of Head to Arms[N] when the tag of Bits is that of
   // Spaces[N] (the last one, device memory, without a test).
@@ -683,15 +682,11 @@ bool AGXLowerGenericAddresses::runOnFunction(Function &F) {
                         ArrayRef<unsigned> Spaces, ArrayRef<BasicBlock *> Arms,
                         BasicBlock *Before) {
     IRBuilder<> B(Head);
-    // The tags are the top two bits of the high word, cheaper to test than
-    // the 64-bit value: 2 or 3 is threadgroup, 1 private, 0 device.
-    Value *Top = B.CreateLShr(B.CreateTrunc(B.CreateLShr(Bits, 32), I32), 30);
+    Value *Top = TagBits(B, Bits);
     BasicBlock *Test = Head;
     for (unsigned N = 0; N + 1 < Spaces.size(); ++N) {
       IRBuilder<> BT(Test);
-      Value *Is = Spaces[N] == AGX::THREADGROUP_ADDRESS
-                      ? BT.CreateICmpUGE(Top, ConstantInt::get(I32, 2))
-                      : BT.CreateICmpEQ(Top, ConstantInt::get(I32, 1));
+      Value *Is = HasTagOf(BT, Top, Spaces[N]);
       BasicBlock *Else = N + 2 == Spaces.size()
                              ? Arms.back()
                              : BasicBlock::Create(Ctx, "generic.test", &F, Before);
@@ -770,24 +765,10 @@ bool AGXLowerGenericAddresses::runOnFunction(Function &F) {
     Value *P = genericPointer(*I);
     auto KI = AccessKinds.find(I);
     unsigned K = KI == AccessKinds.end() ? KAll : KI->second;
-    // Only the memories the pointer may name (PTX leaves atomics on generic
-    // addresses of local memory undefined); device memory when none.
-    SmallVector<unsigned, 3> Spaces;
-    for (unsigned AS : AllSpaces)
-      if ((kindOfSpace(AS) & K) &&
-          !(AS == AGX::PRIVATE_ADDRESS && isa<AtomicRMWInst, AtomicCmpXchgInst>(I)))
-        Spaces.push_back(AS);
-    if (Spaces.empty())
-      Spaces.push_back(AGX::DEVICE_ADDRESS);
+    SmallVector<unsigned, 3> Spaces = SpacesOf(I, K);
     if (Spaces.size() == 1) {
       // one memory: its access, without a test
-      IRBuilder<> B(I);
-      Value *Bits = B.CreatePtrToInt(P, I64);
-      unsigned AS = Spaces[0];
-      setPointer(*I, AS == AGX::DEVICE_ADDRESS
-                         ? B.CreateIntToPtr(Bits, DevicePtr)
-                         : B.CreateIntToPtr(B.CreateTrunc(Bits, I32),
-                                            PointerType::get(Ctx, AS)));
+      Retarget(*I, Spaces[0]);
       continue;
     }
     if (AGXGenericProvenanceReport)
@@ -798,9 +779,7 @@ bool AGXLowerGenericAddresses::runOnFunction(Function &F) {
     Head->getTerminator()->eraseFromParent();
     IRBuilder<> B(Head);
     Value *Bits = B.CreatePtrToInt(P, I64);
-    // The tags are the top two bits of the high word, cheaper to test than
-    // the 64-bit value: 2 or 3 is threadgroup, 1 private, 0 device.
-    Value *Top = B.CreateLShr(B.CreateTrunc(B.CreateLShr(Bits, 32), I32), 30);
+    Value *Top = TagBits(B, Bits);
     PHINode *Phi = nullptr;
     if (!I->getType()->isVoidTy()) {
       Phi = PHINode::Create(I->getType(), Spaces.size(), "", Tail->begin());
@@ -812,11 +791,7 @@ bool AGXLowerGenericAddresses::runOnFunction(Function &F) {
       BasicBlock *BB = BasicBlock::Create(Ctx, "generic.access", &F, Tail);
       IRBuilder<> BA(BB);
       Instruction *A = I->clone();
-      Value *Ptr = AS == AGX::DEVICE_ADDRESS
-                       ? BA.CreateIntToPtr(Bits, DevicePtr)
-                       : BA.CreateIntToPtr(BA.CreateTrunc(Bits, I32),
-                                           PointerType::get(Ctx, AS));
-      setPointer(*A, Ptr);
+      setPointer(*A, PointerIn(BA, Bits, AS));
       BA.Insert(A);
       BA.CreateBr(Tail);
       if (Phi)
@@ -826,9 +801,7 @@ bool AGXLowerGenericAddresses::runOnFunction(Function &F) {
         BT.CreateBr(BB);
         break;
       }
-      Value *Is = AS == AGX::THREADGROUP_ADDRESS
-                      ? BT.CreateICmpUGE(Top, ConstantInt::get(I32, 2))
-                      : BT.CreateICmpEQ(Top, ConstantInt::get(I32, 1));
+      Value *Is = HasTagOf(BT, Top, AS);
       BasicBlock *Else = BasicBlock::Create(Ctx, "generic.test", &F, Tail);
       BT.CreateCondBr(Is, BB, Else);
       Test = Else;

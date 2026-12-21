@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-half-selects=0 < %s | FileCheck %s --check-prefix=OFF
 ;
 ; Selects and compares of halves extended to float (and of float constants
 ; exact in half) are done on the halves, the extension folding into the float
@@ -19,8 +18,6 @@ define agx_kernel void @exp_neg(ptr addrspace(1) %p, ptr addrspace(1) %q) {
 ; CHECK: fmadd32 {{r[0-9]+}}, {{r[0-9]+}}, {{r[0-9]+}}, r1l.neg
 ; CHECK: fcmpsel lt, {{r[0-9]+}}, r1l, r1h,
 ; CHECK: fcmpsel gt, {{r[0-9]+}}, r1l, r1h,
-; OFF-LABEL: exp_neg:
-; OFF: fadd32 r1, r1l, -0.0
   %h = load half, ptr addrspace(1) %p
   %x = fpext half %h to float
   %n = fneg float %x
@@ -81,8 +78,6 @@ define agx_kernel void @stored(ptr addrspace(1) %p, ptr addrspace(1) %q) {
 ; CHECK: mov_imm [[K:r[0-9]+[lh]]], 11878
 ; CHECK: fcmpsel gt, {{r[0-9]+}}, r1l, [[K]],
 ; CHECK: fcmpsel gt, {{r[0-9]+}}, r1l, [[K]],
-; OFF-LABEL: inexact_cmp:
-; OFF: fadd32 {{r[0-9]+}}, r1l, -0.0
 define agx_kernel void @inexact_cmp(ptr addrspace(1) %p, ptr addrspace(1) %q) {
   %h = load half, ptr addrspace(1) %p
   %x = fpext half %h to float

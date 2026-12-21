@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-converted-minmax-num=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; A maximum / minimum whose only use is a float-to-integer conversion is the
 ; maxnum / minnum (a NaN made the conversion poison; a zero's sign converts
@@ -14,9 +13,6 @@
 ; CHECK-NOT: fcmpsel
 ; CHECK: convert
 ; CHECK: stop
-; OFF-LABEL: clamp:
-; OFF-COUNT-2: fcmpsel
-; OFF: convert
 define agx_kernel void @clamp(ptr addrspace(1) %p, float %x) {
   %m = call float @llvm.maximum.f32(float %x, float -128.0)
   %n = call float @llvm.minimum.f32(float %m, float 127.0)
@@ -30,8 +26,6 @@ define agx_kernel void @clamp(ptr addrspace(1) %p, float %x) {
 ; CHECK-NOT: fcmpsel
 ; CHECK: convert
 ; CHECK: stop
-; OFF-LABEL: mlir:
-; OFF: fcmpsel eq
 define agx_kernel void @mlir(ptr addrspace(1) %p, float %x) {
   %m = call float @llvm.maxnum.f32(float %x, float -128.0)
   %c = fcmp uno float %x, 0.0

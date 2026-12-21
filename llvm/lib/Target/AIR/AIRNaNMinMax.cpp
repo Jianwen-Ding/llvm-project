@@ -21,6 +21,16 @@ using namespace llvm;
 
 #define DEBUG_TYPE "air-nan-min-max"
 
+/// The calls of F (not other uses of it, such as an argument of a call).
+static SmallVector<CallInst *, 8> directCalls(Function &F) {
+  SmallVector<CallInst *, 8> Calls;
+  for (User *U : F.users())
+    if (auto *CI = dyn_cast<CallInst>(U))
+      if (CI->getCalledFunction() == &F)
+        Calls.push_back(CI);
+  return Calls;
+}
+
 static bool splitWideVectorMinMax(Module &M) {
   bool Changed = false;
   Intrinsic::ID Ids[] = {Intrinsic::minimum, Intrinsic::maximum,
@@ -41,12 +51,7 @@ static bool splitWideVectorMinMax(Module &M) {
       unsigned Chunk = (N % 4 == 0) ? 4 : ((N % 2 == 0) ? 2 : 1);
       auto *ChunkTy = FixedVectorType::get(EltTy, Chunk);
       Function *Narrow = Intrinsic::getOrInsertDeclaration(&M, ID, {ChunkTy});
-      SmallVector<CallInst *, 8> Calls;
-      for (User *U : F->users())
-        if (auto *CI = dyn_cast<CallInst>(U))
-          if (CI->getCalledFunction() == F)
-            Calls.push_back(CI);
-      for (CallInst *CI : Calls) {
+      for (CallInst *CI : directCalls(*F)) {
         IRBuilder<> B(CI);
         Value *A = CI->getArgOperand(0);
         Value *Bv = CI->getArgOperand(1);
@@ -153,12 +158,7 @@ static bool expandVectorReductions(Module &M) {
       if (F.getIntrinsicID() == ID)
         Decls.push_back(&F);
     for (Function *F : Decls) {
-      SmallVector<CallInst *, 8> Calls;
-      for (User *U : F->users())
-        if (auto *CI = dyn_cast<CallInst>(U))
-          if (CI->getCalledFunction() == F)
-            Calls.push_back(CI);
-      for (CallInst *CI : Calls) {
+      for (CallInst *CI : directCalls(*F)) {
         IRBuilder<> B(CI);
         bool Ordered = ID == Intrinsic::vector_reduce_fadd ||
                        ID == Intrinsic::vector_reduce_fmul;
@@ -190,12 +190,7 @@ static bool promoteBF16MinMax(Module &M) {
     for (Function *F : Decls) {
       Function *F32 =
           Intrinsic::getOrInsertDeclaration(&M, ID, {Type::getFloatTy(Ctx)});
-      SmallVector<CallInst *, 8> Calls;
-      for (User *U : F->users())
-        if (auto *CI = dyn_cast<CallInst>(U))
-          if (CI->getCalledFunction() == F)
-            Calls.push_back(CI);
-      for (CallInst *CI : Calls) {
+      for (CallInst *CI : directCalls(*F)) {
         IRBuilder<> B(CI);
         Value *A = B.CreateFPExt(CI->getArgOperand(0), B.getFloatTy());
         Value *Bv = B.CreateFPExt(CI->getArgOperand(1), B.getFloatTy());
@@ -221,10 +216,7 @@ static bool nanMinMax(Module &M, bool SignedZeros) {
     Intrinsic::ID ID = F.getIntrinsicID();
     if (ID != Intrinsic::minimum && ID != Intrinsic::maximum)
       continue;
-    for (User *U : F.users())
-      if (auto *CI = dyn_cast<CallInst>(U))
-        if (CI->getCalledFunction() == &F)
-          Calls.push_back(CI);
+    append_range(Calls, directCalls(F));
   }
   for (CallInst *CI : Calls) {
     IRBuilder<> B(CI->getNextNode());

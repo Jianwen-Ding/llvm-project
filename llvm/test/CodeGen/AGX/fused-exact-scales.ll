@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-math-fused-exact-scales=0 < %s | FileCheck %s --check-prefix=OFF
 ;
 ; c - 2 y as one fma where the doubling is exact (L15-E638): tanh's
 ; 1 - 2 / (e^2a + 1) from the reciprocal y in [1.5e-8, 0.5], asin's
@@ -10,24 +9,15 @@
 ; CHECK-LABEL: {{^}}t:
 ; CHECK: fmadd32 {{r[0-9]+}}, {{r[0-9]+}}, -2.0, 1.0
 ; CHECK: stop
-; OFF-LABEL: {{^}}t:
-; OFF: fadd32 [[T:r[0-9]+]], [[Y:r[0-9]+]], [[Y]]
-; OFF: fadd32 {{r[0-9]+}}, [[T]].neg, 1.0
 
 ; CHECK-LABEL: {{^}}s:
 ; CHECK: fmadd32 {{r[0-9]+}}, {{r[0-9]+}}.abs, -0.5, 0.5
 ; CHECK: fmadd32 {{r[0-9]+}}, {{r[0-9]+}}, -2.0, {{r[0-9]+}}
 ; CHECK: stop
-; OFF-LABEL: {{^}}s:
-; OFF: fadd32 [[D:r[0-9]+]], {{r[0-9]+}}.abs.neg, 1.0
-; OFF-NEXT: fmul32 {{r[0-9]+}}, [[D]], 0.5
 
 ; CHECK-LABEL: {{^}}c:
 ; CHECK: fmadd32 {{r[0-9]+}}, {{r[0-9]+}}.abs, -0.5, 0.5
 ; CHECK: stop
-; OFF-LABEL: {{^}}c:
-; OFF: fadd32 [[E:r[0-9]+]], {{r[0-9]+}}.abs.neg, 1.0
-; OFF-NEXT: fmul32 {{r[0-9]+}}, [[E]], 0.5
 
 define agx_kernel void @t(ptr addrspace(1) %p) {
   %i = call i32 @llvm.agx.thread.position.in.grid.x()

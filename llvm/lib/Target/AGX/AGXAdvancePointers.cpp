@@ -39,25 +39,14 @@ using namespace llvm;
 
 #define DEBUG_TYPE "agx-advance-pointers"
 
-static cl::opt<bool> AGXPointersAdvanceFirst(
-    "agx-loop-pointers-advance-first", cl::init(true), cl::Hidden,
-    cl::desc("A single-block loop's device pointer stepped by a constant "
-             "after its accesses at immediate offsets: stepped first, the "
-             "offsets less the step"));
-
 static cl::opt<unsigned> AGXPointersAdvanceMin(
     "agx-loop-pointers-advance-min", cl::init(16), cl::Hidden,
-    cl::desc("Accesses a pointer needs for -agx-loop-pointers-advance-first "
+    cl::desc("Accesses a pointer needs to be stepped first "
              "(fewer wait less for the step's register than for its result)"));
-
-static cl::opt<bool> AGXPointersAdvanceLoadsOnly(
-    "agx-loop-pointers-advance-loads-only", cl::init(true), cl::Hidden,
-    cl::desc("-agx-loop-pointers-advance-first only for pointers no store "
-             "reads (a store reads its address late anyway: rowcopy_vec4)"));
 
 static cl::opt<unsigned> AGXPointersAdvanceMinStep(
     "agx-loop-pointers-advance-min-step", cl::init(4096), cl::Hidden,
-    cl::desc("Bytes a pointer must step for -agx-loop-pointers-advance-first "
+    cl::desc("Bytes a pointer must step to be stepped first "
              "(a column's rows apart; a row's few hundred bytes waited for "
              "the step's result longer: rowcopy_vec4, matmul_naive)"));
 
@@ -77,14 +66,8 @@ public:
 
 } // namespace
 
-char AGXAdvancePointersPass::ID = 0;
-
-INITIALIZE_PASS(AGXAdvancePointersPass, DEBUG_TYPE, "AGX Advance Pointers",
-                false, false)
-
-FunctionPass *llvm::createAGXAdvancePointersPass() {
-  return new AGXAdvancePointersPass();
-}
+AGX_DEFINE_PASS(AGXAdvancePointersPass, DEBUG_TYPE, "AGX Advance Pointers",
+                FunctionPass, createAGXAdvancePointersPass)
 
 /// A device access's (format, base, offset) operand indices, if MI is one.
 static std::optional<std::array<unsigned, 3>> accessOperands(
@@ -118,6 +101,8 @@ static std::optional<int64_t> stepOf(const MachineInstr &MI, Register P,
                                      const MachineRegisterInfo &MRI) {
   unsigned Opc = MI.getOpcode();
   bool Sub = Opc == AGX::ISUB_I64 || Opc == AGX::ISUB_I64_I32;
+  // (a 32-bit second operand, zero-extended: src1_mods 0)
+  bool Narrow = Opc == AGX::IADD_I64_I32 || Opc == AGX::ISUB_I64_I32;
   if (!(Sub || Opc == AGX::IADD_I64 || Opc == AGX::IADD_I64_I32) ||
       MI.getNumOperands() < 6)
     return std::nullopt;
@@ -132,15 +117,13 @@ static std::optional<int64_t> stepOf(const MachineInstr &MI, Register P,
   int64_t K;
   if (Src.isImm()) {
     K = Src.getImm();
-    if (Opc == AGX::IADD_I64_I32 || Opc == AGX::ISUB_I64_I32)
+    if (Narrow)
       K = int64_t(uint32_t(K));
   } else if (Src.isReg() && Src.getReg().isVirtual() && !Src.getSubReg()) {
     const MachineInstr *Def = MRI.getVRegDef(Src.getReg());
     if (!Def || Def->getOpcode() != AGX::MOV_IMM32 ||
-        !Def->getOperand(1).isImm() ||
-        !(Opc == AGX::IADD_I64_I32 || Opc == AGX::ISUB_I64_I32))
+        !Def->getOperand(1).isImm() || !Narrow)
       return std::nullopt;
-    // (zero-extended: src1_mods 0)
     K = int64_t(uint32_t(Def->getOperand(1).getImm()));
   } else {
     return std::nullopt;
@@ -153,7 +136,7 @@ static std::optional<int64_t> stepOf(const MachineInstr &MI, Register P,
 }
 
 bool AGXAdvancePointersPass::runOnMachineFunction(MachineFunction &MF) {
-  if (!AGXPointersAdvanceFirst || skipFunction(MF.getFunction()))
+  if (skipFunction(MF.getFunction()))
     return false;
   MachineRegisterInfo &MRI = MF.getRegInfo();
   bool Changed = false;
@@ -186,7 +169,7 @@ bool AGXAdvancePointersPass::runOnMachineFunction(MachineFunction &MF) {
           continue;
         auto Ops = accessOperands(*UI);
         if (!Ops || UI->getParent() != &MBB || U.getSubReg() ||
-            (AGXPointersAdvanceLoadsOnly && !UI->mayLoad()) ||
+            !UI->mayLoad() ||
             UI->getOperandNo(&U) != (*Ops)[1] ||
             !UI->getOperand((*Ops)[2]).isImm() ||
             !UI->getOperand((*Ops)[0]).isImm()) {

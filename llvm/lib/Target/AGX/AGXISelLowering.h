@@ -24,6 +24,9 @@ class AGXSubtarget;
 class AGXTargetLowering final : public TargetLowering {
   const AGXSubtarget &ST;
 
+  std::pair<const TargetRegisterClass *, uint8_t>
+  findRepresentativeClass(const TargetRegisterInfo *TRI,
+                          MVT VT) const override;
   SDValue lowerGlobalAddress(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerINTRINSIC_WO_CHAIN(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerINTRINSIC_VOID(SDValue Op, SelectionDAG &DAG) const;
@@ -85,6 +88,8 @@ public:
   bool allowsMisalignedMemoryAccesses(EVT VT, unsigned AS, Align Alignment,
                                       MachineMemOperand::Flags Flags,
                                       unsigned *Fast) const override;
+  MachineMemOperand::Flags
+  getTargetMMOFlags(const Instruction &I) const override;
 
   // Ordered atomics are monotonic accesses between fences, so that fences
   // carry the measured barrier sequences (see lowerATOMIC_FENCE).

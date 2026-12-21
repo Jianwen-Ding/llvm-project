@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -o /dev/null -print-after=agx-soft-f64 < %s 2>&1 | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g13g -o /dev/null -print-after=agx-soft-f64 -agx-soft-f64-pow2-mul=0 < %s 2>&1 | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g13g -verify-machineinstrs < %s -o /dev/null
 
 ; A double times a constant power of two: the short path adds the constant's
@@ -10,9 +9,6 @@
 ; CHECK: [[B:%.*]] = bitcast double %x to i64
 ; CHECK: add i64 [[B]], -4503599627370496
 ; CHECK: br i1
-; OFF-LABEL: @half(
-; OFF-NOT: add i64 {{%.*}}, -4503599627370496
-; OFF: ret void
 define agx_kernel void @half(ptr addrspace(1) %p, double %x) {
   %r = fmul double %x, 0.5
   store double %r, ptr addrspace(1) %p

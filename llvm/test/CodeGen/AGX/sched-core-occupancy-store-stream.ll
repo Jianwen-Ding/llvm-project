@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-uniform-constants -agx-sched-core-occupancy-store-cut=0 < %s | FileCheck %s --check-prefix=FREE
 ;
 ; MLIR's col_softmax_norm (a thread per column of 256: its sum, then each value
 ; times the sum's reciprocal stored back; mlir-opt, opt -O3): the second
@@ -14,10 +13,6 @@
 ; CHECK: wait 0
 ; CHECK-NEXT: fmul32
 ; CHECK-NEXT: device_store
-; FREE-LABEL: .LBB0_4:
-; FREE: wait 0
-; FREE-NEXT: fmul32
-; FREE-NEXT: wait 1
 
 target datalayout = "e-m:e-p:64:64-p1:64:64-p3:32:32-p4:64:64-p5:32:32-i1:8-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-v16:16-v32:32-v64:64-v96:32-v128:128-n16:32:64-S32-A5-G1"
 target triple = "agx"

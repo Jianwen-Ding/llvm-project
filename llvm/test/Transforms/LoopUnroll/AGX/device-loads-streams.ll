@@ -1,8 +1,4 @@
 ; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -S < %s | FileCheck %s
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-streams=0 -agx-device-unroll-streams-word=0 -S < %s | FileCheck %s --check-prefix=FOUR
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-streams-word=0 -S < %s | FileCheck %s --check-prefix=EIGHT
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-streams-vectors=0 -S < %s | FileCheck %s --check-prefix=SCALARS
-; RUN: opt -mtriple=agx -mcpu=agx-g14c -passes='loop-unroll' -agx-device-unroll-streams-dword=0 -S < %s | FileCheck %s --check-prefix=DW8
 
 ; A device-load loop (device-loads.ll) whose loads step through two or more
 ; pointer bases, without stores (a dot product's row and vector), is
@@ -16,12 +12,6 @@ define void @dot256(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %
 ; CHECK-COUNT-16: load <4 x float>
 ; CHECK-NOT: load <4 x float>
 ; CHECK: br i1
-; EIGHT-LABEL: @dot256(
-; EIGHT-COUNT-16: load <4 x float>
-; EIGHT-NOT: load <4 x float>
-; FOUR-LABEL: @dot256(
-; FOUR-COUNT-8: load <4 x float>
-; FOUR-NOT: load <4 x float>
 entry:
   br label %loop
 loop:
@@ -43,10 +33,6 @@ exit:
 
 define void @sum256(ptr addrspace(1) %a, ptr addrspace(1) %o) {
 ; CHECK-LABEL: @sum256(
-; EIGHT-LABEL: @sum256(
-; EIGHT-COUNT-4: load <4 x float>
-; FOUR-LABEL: @sum256(
-; FOUR-COUNT-4: load <4 x float>
 ; CHECK-COUNT-4: load <4 x float>
 ; CHECK-NOT: load <4 x float>
 ; CHECK: br i1
@@ -72,9 +58,6 @@ define void @dotf512(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) 
 ; CHECK-COUNT-8: load float
 ; CHECK-NOT: load float
 ; CHECK: br i1
-; SCALARS-LABEL: @dotf512(
-; SCALARS-COUNT-32: load float
-; SCALARS-NOT: load float
 entry:
   br label %loop
 loop:
@@ -98,12 +81,6 @@ define void @doti8x4(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) 
 ; CHECK-COUNT-32: load <4 x i8>
 ; CHECK-NOT: load <4 x i8>
 ; CHECK: br i1
-; EIGHT-LABEL: @doti8x4(
-; EIGHT-COUNT-16: load <4 x i8>
-; EIGHT-NOT: load <4 x i8>
-; FOUR-LABEL: @doti8x4(
-; FOUR-COUNT-8: load <4 x i8>
-; FOUR-NOT: load <4 x i8>
 entry:
   br label %loop
 loop:
@@ -132,9 +109,6 @@ define void @doth4(ptr addrspace(1) %a, ptr addrspace(1) %b, ptr addrspace(1) %o
 ; CHECK-COUNT-32: load <4 x half>
 ; CHECK-NOT: load <4 x half>
 ; CHECK: br i1
-; DW8-LABEL: @doth4(
-; DW8-COUNT-16: load <4 x half>
-; DW8-NOT: load <4 x half>
 entry:
   br label %loop
 loop:

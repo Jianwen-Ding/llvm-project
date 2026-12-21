@@ -1,5 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-loop-word-indices-light-offsets=1 < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -O3 -agx-loop-word-indices-light-offsets=1 -agx-sched-core-occupancy-per-load=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; MLIR's bswap_rows (a byte swap of each word of a row, the loop unrolled
 ; with four 16-byte loads): the machine scheduler hoists the loads ahead of
@@ -11,7 +10,6 @@
 ; the loop's addresses take no 64-bit adds, 16 registers, 44 without E681.)
 
 ; CHECK: general purpose registers: 30 x 32-bit
-; OFF: general purpose registers: 43 x 32-bit
 
 target datalayout = "e-m:e-p:64:64-p1:64:64-p3:32:32-p4:64:64-p5:32:32-i1:8-i8:8-i16:16-i32:32-i64:64-f16:16-f32:32-f64:64-v16:16-v32:32-v64:64-v96:32-v128:128-n16:32:64-S32-A5-G1"
 target triple = "agx"
