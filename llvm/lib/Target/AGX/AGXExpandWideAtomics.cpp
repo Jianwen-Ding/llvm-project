@@ -470,10 +470,10 @@ static void expandCASBatch(Instruction &I) {
                         32);
     Value *CX0 = B.CreateAtomicCmpXchg(Ptr, L0, New0, A, Ord,
                                        AtomicOrdering::Monotonic, SSID);
+    Old0 = fromInt(B, L0, ValTy);
     Pre->getTerminator()->eraseFromParent();
     B.SetInsertPoint(Pre);
     B.CreateCondBr(B.CreateExtractValue(CX0, 1), Exit, Failed);
-    Old0 = fromInt(B, L0, ValTy);
   }
 
   // the threads that failed (all of them on the uniform address)

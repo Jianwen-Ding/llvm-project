@@ -130,13 +130,14 @@ public:
       if (touchesF64(I))
         processInstruction(&I);
 
+    // (Only the phis made for f64 phis; an fpext of a float phi, say, maps to
+    // that phi itself.)
     for (auto &KV : Map) {
-      if (auto *NewPhi = dyn_cast_or_null<PHINode>(KV.second)) {
-        auto *OldPhi = cast<PHINode>(KV.first);
-        for (unsigned i = 0, e = OldPhi->getNumIncomingValues(); i != e; ++i) {
-          Value *NV = get(OldPhi->getIncomingValue(i));
-          NewPhi->setIncomingValue(i, NV);
-        }
+      auto *OldPhi = dyn_cast<PHINode>(KV.first);
+      auto *NewPhi = dyn_cast_or_null<PHINode>(KV.second);
+      if (OldPhi && NewPhi) {
+        for (unsigned I = 0, E = OldPhi->getNumIncomingValues(); I != E; ++I)
+          NewPhi->setIncomingValue(I, get(OldPhi->getIncomingValue(I)));
       }
     }
 

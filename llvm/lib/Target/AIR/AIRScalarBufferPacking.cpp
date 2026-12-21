@@ -310,7 +310,7 @@ static bool scalarBufferPacking(Module &M) {
       if (SP.IsConstPtr && Name.size() > 4)
         Name.consume_back("_ptr");
       unsigned WordIdx = FieldOffsets[j] / BufElemSize;
-      Type *Ty = SP.ScalarType; // (never a pointer: see ScalarParams above)
+      Type *Ty = SP.ScalarType; // (a pointer's: i64, see ScalarParams)
 
       Value *Loaded;
       if (Ty == BufElemTy) {
@@ -342,16 +342,18 @@ static bool scalarBufferPacking(Module &M) {
       }
 
       if (SP.IsConstPtr) {
-        SmallVector<LoadInst *, 4> OldLoads;
-        for (User *U : OldArg->users())
-          if (auto *LI = dyn_cast<LoadInst>(U))
-            OldLoads.push_back(LI);
-        for (LoadInst *LI : OldLoads) {
-          LI->replaceAllUsesWith(Loaded);
-          LI->eraseFromParent();
+        // (a pointer is packed as its i64)
+        if (Type *LoadTy = inferConstPtrLoadType(F, SP.OrigIdx);
+            LoadTy->isPointerTy()) {
+          Loaded->setName(Name + "_i64");
+          Loaded = EmitCast(Instruction::IntToPtr, Loaded, LoadTy, Name);
         }
-        if (!OldArg->use_empty())
-          OldArg->replaceAllUsesWith(UndefValue::get(OldArg->getType()));
+        for (User *U : make_early_inc_range(OldArg->users()))
+          if (auto *LI = dyn_cast<LoadInst>(U)) {
+            LI->replaceAllUsesWith(Loaded);
+            LI->eraseFromParent();
+          }
+        OldArg->replaceAllUsesWith(UndefValue::get(OldArg->getType()));
       } else {
         OldArg->replaceAllUsesWith(Loaded);
       }
