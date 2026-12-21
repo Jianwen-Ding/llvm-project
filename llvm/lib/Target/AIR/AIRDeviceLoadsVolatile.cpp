@@ -249,21 +249,5 @@ static bool deviceLoadsVolatile(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses AIRDeviceLoadsVolatilePass::run(Module &M,
-                                                    ModuleAnalysisManager &AM) {
-  return deviceLoadsVolatile(M) ? PreservedAnalyses::none()
-                                : PreservedAnalyses::all();
-}
-
-bool AIRDeviceLoadsVolatileLegacy::runOnModule(Module &M) {
-  return deviceLoadsVolatile(M);
-}
-
-char AIRDeviceLoadsVolatileLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRDeviceLoadsVolatileLegacy, DEBUG_TYPE,
-                "AIR Device Loads Volatile", false, false)
-
-ModulePass *llvm::createAIRDeviceLoadsVolatileLegacyPass() {
-  return new AIRDeviceLoadsVolatileLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRDeviceLoadsVolatile, deviceLoadsVolatile,
+                       "AIR Device Loads Volatile")

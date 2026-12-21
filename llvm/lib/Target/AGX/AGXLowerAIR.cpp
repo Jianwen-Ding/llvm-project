@@ -36,6 +36,7 @@
 #include "AGXSubtarget.h"
 #include "AGXTargetMachine.h"
 #include "Utils/AGXBaseInfo.h"
+#include "../AIR/AIRFunctionTable.h"
 #include "llvm/ADT/DenseMap.h"
 #include <functional>
 #include "llvm/ADT/PostOrderIterator.h"
@@ -48,6 +49,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/Function.h"
+#include "llvm/Analysis/ConstantFolding.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
@@ -61,6 +63,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/LeafTypeRemapper.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
 
@@ -73,16 +76,15 @@ static cl::opt<bool> NativeHints(
     cl::desc("Compile AIR hints as the AGX operations they name; false runs "
              "their AIR emulation, as a consumer without them does"));
 
+static cl::opt<bool> IdleBarriers(
+    "agx-air-idle-barriers", cl::init(true), cl::Hidden,
+    cl::desc("Drop AIR barriers of threadgroup memory that no threadgroup "
+             "access precedes, or none follows"));
+
 static cl::list<std::string> EmulateHints(
     "agx-air-emulate-hints", cl::CommaSeparated, cl::Hidden,
     cl::desc("Run the AIR emulation of the hints whose keys start with one "
              "of these prefixes (measuring what each kind of hint is worth)"));
-
-static cl::opt<bool> NativeF64(
-    "agx-air-native-f64", cl::init(false), cl::Hidden,
-    cl::desc("Compile calls to AIR's software f64 library (rounded to "
-             "nearest) as double operations, lowered as AGX lowers them "
-             "(off: the library is as fast; see EXPERIMENTS.md L4-E2)"));
 
 static cl::opt<bool> NativeF64Arith(
     "agx-air-native-f64-arith", cl::init(true), cl::Hidden,
@@ -91,8 +93,7 @@ static cl::opt<bool> NativeF64Arith(
              "conversions to and from float and 64-bit integers rounded to "
              "nearest as double operations, whose "
              "AGXSoftF64 lowering has a short path for normal operands and "
-             "results (the other functions stay the library's unless "
-             "-agx-air-native-f64)"));
+             "results (the other functions stay the library's)"));
 
 static cl::opt<unsigned> NativeF64ConversionsMax(
     "agx-air-native-f64-conversions-max", cl::init(256), cl::Hidden,
@@ -102,17 +103,6 @@ static cl::opt<unsigned> NativeF64ConversionsMax(
              "larger code than the library's)"));
 
 namespace {
-// Layout must match the struct emitted by -gen-searchable-tables for the
-// AIRFunction class in AIRIntrinsicMappings.td.
-struct AIRFunction {
-  StringTable::Offset LLVMName;
-  StringTable::Offset AIRName;
-  uint8_t Signedness;
-  bool HasFast;
-  uint8_t NumArgs;
-  bool Invertible;
-};
-
 #define GET_AIRFunctions_IMPL
 #include "AGXGenAIRFunctions.inc"
 
@@ -136,14 +126,26 @@ struct Param {
 struct AIRKernel {
   Function *F;
   SmallVector<Param, 8> Params;
+  /// The AGX kernel's arguments: at position N the device or constant buffer
+  /// parameter bound at location N (air.location_index, MSL's buffer(N)), or
+  /// -1 where no parameter is (an unused argument keeps the later buffers at
+  /// their locations).
+  SmallVector<int, 8> Order;
   Function *NewF = nullptr;
 };
 
 /// AIR's address spaces become AGX's in every type.
-class AIRToAGXTypes : public ValueMapTypeRemapper {
-  DenseMap<Type *, Type *> Cache;
+class AIRToAGXTypes : public LeafTypeRemapper {
+  Type *remapLeaf(Type *T) override {
+    auto *PT = dyn_cast<PointerType>(T);
+    return PT ? PointerType::get(T->getContext(),
+                                 addrSpace(PT->getAddressSpace()))
+              : nullptr;
+  }
 
 public:
+  AIRToAGXTypes() : LeafTypeRemapper(".agx") {}
+
   static unsigned addrSpace(unsigned AS) {
     switch (AS) {
     case air::AS::Default:
@@ -155,40 +157,6 @@ public:
     default:
       return AS;
     }
-  }
-
-  Type *remapType(Type *T) override {
-    auto It = Cache.find(T);
-    if (It != Cache.end())
-      return It->second;
-    Type *R = T;
-    if (auto *PT = dyn_cast<PointerType>(T)) {
-      R = PointerType::get(T->getContext(), addrSpace(PT->getAddressSpace()));
-    } else if (auto *VT = dyn_cast<VectorType>(T)) {
-      R = VectorType::get(remapType(VT->getElementType()),
-                          VT->getElementCount());
-    } else if (auto *AT = dyn_cast<ArrayType>(T)) {
-      R = ArrayType::get(remapType(AT->getElementType()),
-                         AT->getNumElements());
-    } else if (auto *FT = dyn_cast<FunctionType>(T)) {
-      SmallVector<Type *, 8> Params;
-      for (Type *P : FT->params())
-        Params.push_back(remapType(P));
-      R = FunctionType::get(remapType(FT->getReturnType()), Params,
-                            FT->isVarArg());
-    } else if (auto *ST = dyn_cast<StructType>(T); ST && !ST->isOpaque()) {
-      SmallVector<Type *, 8> Elts;
-      for (Type *E : ST->elements())
-        Elts.push_back(remapType(E));
-      if (!equal(Elts, ST->elements()))
-        R = ST->isLiteral()
-                ? StructType::get(T->getContext(), Elts, ST->isPacked())
-                : StructType::create(T->getContext(), Elts,
-                                     ST->getName().str() + ".agx",
-                                     ST->isPacked());
-    }
-    Cache[T] = R;
-    return R;
   }
 };
 
@@ -247,6 +215,9 @@ static unsigned mdInt(const MDOperand &Op) {
   return ~0u;
 }
 
+// Metal's buffer argument table (air.max_device_buffers).
+static constexpr unsigned MaxBufferLocations = 31;
+
 bool LowerAIR::parseKernels(NamedMDNode &MD,
                             SmallVectorImpl<AIRKernel> &Kernels) {
   for (MDNode *N : MD.operands()) {
@@ -261,7 +232,7 @@ bool LowerAIR::parseKernels(NamedMDNode &MD,
       error(F, "the !air.kernel entry of this kernel describes no parameters");
       continue;
     }
-    AIRKernel K{F, SmallVector<Param, 8>(F->arg_size())};
+    AIRKernel K{F, SmallVector<Param, 8>(F->arg_size()), {}};
     for (const MDOperand &PO : cast<MDNode>(N->getOperand(2))->operands()) {
       auto *P = dyn_cast<MDNode>(PO);
       unsigned ArgNo = P && P->getNumOperands() >= 2 ? mdInt(P->getOperand(0))
@@ -278,12 +249,18 @@ bool LowerAIR::parseKernels(NamedMDNode &MD,
         error(F, "argument buffers (air.indirect_buffer) are not supported");
         continue;
       }
-      if (Role != air::Buffer) {
+      // MSL's [[threadgroup(N)]] parameters are "air.threadgroup" nodes (no
+      // address space key: they are threadgroup memory), the AIR target's
+      // own threadgroup buffers "air.buffer" nodes in address space 3.
+      bool ThreadgroupParam = Role == "air.threadgroup";
+      if (Role != air::Buffer && !ThreadgroupParam) {
         Pm.Kind = Param::SystemValue;
         Pm.Role = Role;
         continue;
       }
       Pm.Kind = Param::Buffer;
+      if (ThreadgroupParam)
+        Pm.AddrSpace = air::AS::Threadgroup;
       for (unsigned I = 2, E = P->getNumOperands(); I < E; ++I) {
         auto *Key = dyn_cast<MDString>(P->getOperand(I));
         if (!Key || I + 1 == E)
@@ -305,21 +282,37 @@ bool LowerAIR::parseKernels(NamedMDNode &MD,
         error(F, "parameter " + Twine(A.getArgNo()) +
                      " is not described in !air.kernel");
 
-    // Device and constant buffers share the location numbers, in parameter
-    // order; threadgroup buffers have their own.
-    unsigned NextLocation = 0, Threadgroup = 0;
-    for (Param &Pm : K.Params) {
+    // Device and constant buffers share the location numbers, which MSL's
+    // buffer(N) gives in any order and with gaps; threadgroup buffers have
+    // their own. The AGX kernel takes the buffers in location order, each at
+    // its location's position.
+    unsigned Threadgroup = 0;
+    for (auto [ArgNo, Pm] : enumerate(K.Params)) {
       if (Pm.Kind != Param::Buffer)
         continue;
       if (Pm.AddrSpace == air::AS::Threadgroup) {
         if (Threadgroup++)
           error(F, "more than one threadgroup buffer parameter");
-      } else if (Pm.AddrSpace != air::AS::Device &&
-                 Pm.AddrSpace != air::AS::Constant) {
-        error(F, "a buffer in address space " + Twine(Pm.AddrSpace));
-      } else if (Pm.Location != NextLocation++) {
-        error(F, "buffer locations are not in parameter order");
+        continue;
       }
+      if (Pm.AddrSpace != air::AS::Device &&
+          Pm.AddrSpace != air::AS::Constant) {
+        error(F, "a buffer in address space " + Twine(Pm.AddrSpace));
+        continue;
+      }
+      if (Pm.Location >= MaxBufferLocations) {
+        error(F, "buffer location " + Twine(Pm.Location) +
+                     " is beyond the " + Twine(MaxBufferLocations) +
+                     " buffers a kernel has");
+        continue;
+      }
+      if (K.Order.size() <= Pm.Location)
+        K.Order.resize(Pm.Location + 1, -1);
+      if (K.Order[Pm.Location] != -1) {
+        error(F, "two buffers at location " + Twine(Pm.Location));
+        continue;
+      }
+      K.Order[Pm.Location] = ArgNo;
     }
     Kernels.push_back(std::move(K));
   }
@@ -367,10 +360,18 @@ void LowerAIR::checkTypes() {
       auto Bad = [&](const Twine &What) {
         error(&F, What + " in " + F.getName() + " (AIR does not have it)");
       };
-      // Only generic pointers (the address-space hint) are cast.
+      // Only generic pointers (the address-space hint) are cast, and device
+      // and constant pointers to each other: both address device memory
+      // (Metal's compiler takes such casts, which ZLUDA's AIR for Metal has
+      // for PTX's cvta of kernel parameters; on AGX they are no-ops).
+      auto IsDeviceMemory = [](unsigned AS) {
+        return AS == air::AS::Device || AS == air::AS::Constant;
+      };
       if (auto *ASC = dyn_cast<AddrSpaceCastInst>(&I);
           ASC && ASC->getSrcAddressSpace() != air::GenericHintAS &&
-          ASC->getDestAddressSpace() != air::GenericHintAS) {
+          ASC->getDestAddressSpace() != air::GenericHintAS &&
+          !(IsDeviceMemory(ASC->getSrcAddressSpace()) &&
+            IsDeviceMemory(ASC->getDestAddressSpace()))) {
         Bad("an address space cast");
         break;
       }
@@ -417,6 +418,46 @@ static Type *namedType(StringRef Name, LLVMContext &Ctx) {
   return T;
 }
 
+namespace {
+/// A system value of x, y and z components that AGX has in special registers:
+/// its AIR role, its OpenCL-style work-item function and the registers.
+struct XYZValue {
+  StringLiteral Role, WorkItemFn;
+  Intrinsic::ID X, Y, Z;
+};
+} // namespace
+
+static constexpr XYZValue XYZValues[] = {
+    {air::ThreadPositionInGrid, "get_global_id",
+     Intrinsic::agx_thread_position_in_grid_x,
+     Intrinsic::agx_thread_position_in_grid_y,
+     Intrinsic::agx_thread_position_in_grid_z},
+    {air::ThreadgroupPositionInGrid, "get_group_id",
+     Intrinsic::agx_threadgroup_position_in_grid_x,
+     Intrinsic::agx_threadgroup_position_in_grid_y,
+     Intrinsic::agx_threadgroup_position_in_grid_z},
+    {air::ThreadPositionInThreadgroup, "get_local_id",
+     Intrinsic::agx_thread_position_in_threadgroup_x,
+     Intrinsic::agx_thread_position_in_threadgroup_y,
+     Intrinsic::agx_thread_position_in_threadgroup_z},
+    {air::ThreadsPerThreadgroup, "get_local_size",
+     Intrinsic::agx_threads_per_threadgroup_x,
+     Intrinsic::agx_threads_per_threadgroup_y,
+     Intrinsic::agx_threads_per_threadgroup_z},
+    {air::ThreadgroupsPerGrid, "get_num_groups",
+     Intrinsic::agx_threadgroups_per_grid_x,
+     Intrinsic::agx_threadgroups_per_grid_y,
+     Intrinsic::agx_threadgroups_per_grid_z},
+};
+
+/// The entry of XYZValues whose Role or WorkItemFn (Key) is Name, if any.
+static const XYZValue *findXYZValue(StringLiteral XYZValue::*Key,
+                                    StringRef Name) {
+  const XYZValue *V = find_if(
+      XYZValues, [&](const XYZValue &E) { return E.*Key == Name; });
+  return V != std::end(XYZValues) ? V : nullptr;
+}
+
 // The system value Role as a value of the parameter type Ty, or its
 // component Only (of Ty's element type) alone.
 // A value of the launch's geometry (llvm.agx.launch.grid): kinds 0-2 the grid
@@ -440,23 +481,8 @@ Value *LowerAIR::systemValue(IRBuilder<> &B, StringRef Role, Type *Ty,
   };
   using namespace Intrinsic;
   SmallVector<Value *, 3> C;
-  if (Role == air::ThreadPositionInGrid)
-    C = XYZ(agx_thread_position_in_grid_x, agx_thread_position_in_grid_y,
-            agx_thread_position_in_grid_z);
-  else if (Role == air::ThreadgroupPositionInGrid)
-    C = XYZ(agx_threadgroup_position_in_grid_x,
-            agx_threadgroup_position_in_grid_y,
-            agx_threadgroup_position_in_grid_z);
-  else if (Role == air::ThreadPositionInThreadgroup)
-    C = XYZ(agx_thread_position_in_threadgroup_x,
-            agx_thread_position_in_threadgroup_y,
-            agx_thread_position_in_threadgroup_z);
-  else if (Role == air::ThreadsPerThreadgroup)
-    C = XYZ(agx_threads_per_threadgroup_x, agx_threads_per_threadgroup_y,
-            agx_threads_per_threadgroup_z);
-  else if (Role == air::ThreadgroupsPerGrid)
-    C = XYZ(agx_threadgroups_per_grid_x, agx_threadgroups_per_grid_y,
-            agx_threadgroups_per_grid_z);
+  if (const XYZValue *V = findXYZValue(&XYZValue::Role, Role))
+    C = XYZ(V->X, V->Y, V->Z);
   else if (Role == air::ThreadsPerGrid ||
            Role == air::DispatchThreadsPerThreadgroup) {
     // The grid need not be whole threadgroups, and the threadgroup size
@@ -526,9 +552,11 @@ Function *LowerAIR::newKernel(AIRKernel &K, AIRToAGXTypes &Types) {
     for (Attribute At : F.getAttributes().getParamAttrs(A.getArgNo()))
       if (At.isStringAttribute())
         Pm.StringAttrs.push_back(At);
-    if (Pm.Kind == Param::Buffer && Pm.AddrSpace != air::AS::Threadgroup)
-      Params.push_back(Types.remapType(A.getType()));
   }
+  for (int ArgNo : K.Order)
+    Params.push_back(ArgNo < 0
+                         ? PointerType::get(Ctx, AGX::DEVICE_ADDRESS)
+                         : Types.remapType(F.getArg(ArgNo)->getType()));
   auto *FT = FunctionType::get(Type::getVoidTy(Ctx), Params, false);
   Function *NewF = Function::Create(FT, F.getLinkage(), F.getAddressSpace(),
                                     F.getName() + ".agx", &M);
@@ -551,7 +579,9 @@ void LowerAIR::cloneKernel(AIRKernel &K, Function *NewF,
   // the body's entry block is then merged into.
   BasicBlock *Pre = BasicBlock::Create(Ctx, "entry", NewF);
   IRBuilder<> B(Pre);
-  auto NewArg = NewF->arg_begin();
+  for (auto [Pos, ArgNo] : enumerate(K.Order))
+    if (ArgNo < 0)
+      NewF->getArg(Pos)->setName("unused.buffer" + Twine(Pos));
   for (Argument &A : F.args()) {
     const Param &Pm = K.Params[A.getArgNo()];
     if (Pm.Kind == Param::SystemValue) {
@@ -567,8 +597,10 @@ void LowerAIR::cloneKernel(AIRKernel &K, Function *NewF,
       TG->setAlignment(Align(16));
       VMap[&A] = TG;
     } else {
+      Argument *NewArg = NewF->getArg(find(K.Order, int(A.getArgNo())) -
+                                      K.Order.begin());
       NewArg->setName(A.getName());
-      VMap[&A] = &*NewArg++;
+      VMap[&A] = NewArg;
     }
   }
 
@@ -639,11 +671,11 @@ static bool onlyLoadsWithin(Value *Ptr, int64_t Offset, uint64_t Size,
 
 void LowerAIR::passConstantBuffersByReference(AIRKernel &K, Function *NewF) {
   const DataLayout &DL = M.getDataLayout();
-  auto NewArg = NewF->arg_begin();
-  for (const Param &Pm : K.Params) {
-    if (Pm.Kind != Param::Buffer || Pm.AddrSpace == air::AS::Threadgroup)
+  for (auto [Pos, ArgNo] : enumerate(K.Order)) {
+    if (ArgNo < 0)
       continue;
-    Argument &A = *NewArg++;
+    const Param &Pm = K.Params[ArgNo];
+    Argument &A = *NewF->getArg(Pos);
     for (Attribute At : Pm.StringAttrs)
       A.addAttr(At);
     if (Pm.AddrSpace != air::AS::Constant)
@@ -682,11 +714,16 @@ static AtomicOrdering ordering(Value *Order) {
   }
 }
 
-// MSL's thread_scope: threadgroup (1) or device (2, and anything wider).
+// MSL's thread_scope: threadgroup (1), device (2: the GPU's threads; Metal
+// makes no memory of a dispatch coherent with the host until it completes, so
+// an atomic of this scope needs no host coherence) or anything wider (and an
+// unknown scope): the system.
 static SyncScope::ID syncScope(LLVMContext &Ctx, Value *Scope) {
   auto *C = dyn_cast<ConstantInt>(Scope);
   if (C && C->getZExtValue() <= 1)
     return Ctx.getOrInsertSyncScopeID("workgroup");
+  if (C && C->getZExtValue() == 2)
+    return Ctx.getOrInsertSyncScopeID("device");
   return SyncScope::System;
 }
 
@@ -714,12 +751,13 @@ bool LowerAIR::lowerAtomic(IRBuilder<> &B, CallInst &CI, StringRef Name,
   if (!Rest.consume_front("global.") && !Rest.consume_front("local."))
     return false;
   Value *Ptr = CI.getArgOperand(0);
-  if (Rest == "cmpxchg.weak.i32") {
+  if (Rest == "cmpxchg.weak.i32" || Rest == "cmpxchg.weak.i64") {
     // AIR 2.9 adds a memory flags operand before the volatile one.
     if (CI.arg_size() != 7 && CI.arg_size() != 8)
       return false;
     Value *ExpectedPtr = CI.getArgOperand(1);
-    Value *Expected = B.CreateLoad(B.getInt32Ty(), ExpectedPtr);
+    // (.i64: a front end's 64-bit compare-exchange, native on AGX)
+    Value *Expected = B.CreateLoad(CI.getArgOperand(2)->getType(), ExpectedPtr);
     AtomicOrdering Success = ordering(CI.getArgOperand(3));
     AtomicOrdering Failure = ordering(CI.getArgOperand(4));
     if (Failure == AtomicOrdering::Release)
@@ -730,33 +768,49 @@ bool LowerAIR::lowerAtomic(IRBuilder<> &B, CallInst &CI, StringRef Name,
                                     MaybeAlign(), Success, Failure,
                                     syncScope(Ctx, CI.getArgOperand(5)));
     X->setVolatile(isVolatile(CI.getArgOperand(CI.arg_size() - 1)));
-    Result = B.CreateExtractValue(X, 0);
-    B.CreateStore(Result, ExpectedPtr);
-    return true;
-  }
-  // air.atomic.<space>.load.<type>(ptr, order, scope, volatile) and
-  // air.atomic.<space>.store.<type>(ptr, value, order, scope, volatile): the
-  // AIR writer's form of atomic loads and stores (32-bit integers and floats).
-  if ((Rest == "load.i32" || Rest == "load.f32") && CI.arg_size() == 4) {
-    Type *T = Rest == "load.i32" ? B.getInt32Ty() : B.getFloatTy();
-    auto *L = B.CreateAlignedLoad(T, Ptr, Align(4));
-    L->setAtomic(ordering(CI.getArgOperand(1)), syncScope(Ctx, CI.getArgOperand(2)));
-    L->setVolatile(isVolatile(CI.getArgOperand(3)));
-    Result = L;
-    return true;
-  }
-  if ((Rest == "store.i32" || Rest == "store.f32") && CI.arg_size() == 5) {
-    AtomicOrdering O = ordering(CI.getArgOperand(2));
-    if (O == AtomicOrdering::Acquire || O == AtomicOrdering::AcquireRelease)
-      O = AtomicOrdering::SequentiallyConsistent;
-    auto *St = B.CreateAlignedStore(CI.getArgOperand(1), Ptr, Align(4));
-    St->setAtomic(O, syncScope(Ctx, CI.getArgOperand(3)));
-    St->setVolatile(isVolatile(CI.getArgOperand(4)));
+    Value *Found = B.CreateExtractValue(X, 0);
+    B.CreateStore(Found, ExpectedPtr);
+    // Declared returning bool (MSL's compare-exchange result: whether it
+    // succeeded), or the value found.
+    Result = CI.getType()->isIntegerTy(1) ? B.CreateExtractValue(X, 1) : Found;
     return true;
   }
   StringRef Op = Rest.take_until([](char C) { return C == '.'; });
   Rest = Rest.drop_front(Op.size());
   Rest.consume_front(".");
+  // air.atomic.<space>.load.<type>(ptr, order, scope, volatile) and
+  // air.atomic.<space>.store.<type>(ptr, value, order, scope, volatile)
+  // (MSL's atomic_load_explicit / atomic_store_explicit): atomic loads and
+  // stores, of the value's natural alignment. A load cannot release and a
+  // store cannot acquire: those halves of an order are dropped.
+  if (Op == "load" || Op == "store") {
+    bool IsLoad = Op == "load";
+    Type *T = IsLoad ? CI.getType() : CI.getArgOperand(1)->getType();
+    if (CI.arg_size() != (IsLoad ? 4u : 5u) || !T->isSingleValueType() ||
+        T->isVectorTy())
+      return false;
+    AtomicOrdering O = ordering(CI.getArgOperand(IsLoad ? 1 : 2));
+    if (IsLoad && (O == AtomicOrdering::Release))
+      O = AtomicOrdering::Monotonic;
+    else if (IsLoad && O == AtomicOrdering::AcquireRelease)
+      O = AtomicOrdering::Acquire;
+    else if (!IsLoad && O == AtomicOrdering::Acquire)
+      O = AtomicOrdering::Monotonic;
+    else if (!IsLoad && O == AtomicOrdering::AcquireRelease)
+      O = AtomicOrdering::Release;
+    SyncScope::ID SS = syncScope(Ctx, CI.getArgOperand(IsLoad ? 2 : 3));
+    Align A(M.getDataLayout().getTypeStoreSize(T));
+    bool Vol = isVolatile(CI.getArgOperand(IsLoad ? 3 : 4));
+    if (IsLoad) {
+      LoadInst *L = B.CreateAlignedLoad(T, Ptr, A, Vol);
+      L->setAtomic(O, SS);
+      Result = L;
+    } else {
+      StoreInst *S = B.CreateAlignedStore(CI.getArgOperand(1), Ptr, A, Vol);
+      S->setAtomic(O, SS);
+    }
+    return true;
+  }
   bool Unsigned = Rest.consume_front("u.");
   Rest.consume_front("s.");
   bool Float = Rest.starts_with("f");
@@ -850,14 +904,21 @@ bool LowerAIR::lowerSIMD(IRBuilder<> &B, CallInst &CI, StringRef Name,
   auto Lane = [&](unsigned I) {
     return B.CreateZExtOrTrunc(CI.getArgOperand(I), B.getInt32Ty());
   };
-  auto Active = [&] {
-    return B.CreateIntrinsic(Quad ? agx_quad_ballot : agx_simd_ballot,
-                             {B.getTrue()});
+  ID Ballot = Quad ? agx_quad_ballot : agx_simd_ballot;
+  ID Read = Quad ? agx_quad_shuffle : agx_simd_shuffle;
+  auto Active = [&] { return B.CreateIntrinsic(Ballot, {B.getTrue()}); };
+  // This thread's lane in its group, and the lowest active one.
+  auto Self = [&] {
+    Value *S = B.CreateIntrinsic(agx_thread_index_in_simdgroup, {});
+    return Quad ? B.CreateAnd(S, B.getInt32(3)) : S;
+  };
+  auto First = [&] {
+    return B.CreateIntrinsic(Intrinsic::cttz, {B.getInt32Ty()},
+                             {Active(), B.getFalse()});
   };
 
   ID Shuffle = StringSwitch<ID>(Op)
-                   .Cases({"shuffle", "broadcast"},
-                          Quad ? agx_quad_shuffle : agx_simd_shuffle)
+                   .Cases({"shuffle", "broadcast"}, Read)
                    .Case("shuffle_xor",
                          Quad ? agx_quad_shuffle_xor : agx_simd_shuffle_xor)
                    .Case("shuffle_up",
@@ -869,11 +930,30 @@ bool LowerAIR::lowerSIMD(IRBuilder<> &B, CallInst &CI, StringRef Name,
     Result = B.CreateIntrinsic(Shuffle, {Ty}, {CI.getArgOperand(0), Lane(1)});
     return true;
   }
+  // Rotates: lane i reads lane (i - delta) mod n (up) or (i + delta) mod n
+  // (down, the rotate up by n - delta).
+  if ((Op == "shuffle_rotate_up" || Op == "shuffle_rotate_down") &&
+      CI.arg_size() == 2) {
+    Value *Delta = Lane(1);
+    if (Op == "shuffle_rotate_down")
+      Delta = B.CreateAnd(B.CreateSub(B.getInt32(0), Delta), Quad ? 3 : 31);
+    Result = B.CreateIntrinsic(
+        Quad ? agx_quad_shuffle_rotate_up : agx_simd_shuffle_rotate_up, {Ty},
+        {CI.getArgOperand(0), Delta});
+    return true;
+  }
+  // The active threads' mask, and whether this thread is the lowest of them.
+  if (Op == "active_threads_mask" && CI.arg_size() == 0 && Ty->isIntegerTy()) {
+    Result = B.CreateZExtOrTrunc(Active(), Ty);
+    return true;
+  }
+  if (Op == "is_first" && CI.arg_size() == 0 && Ty->isIntegerTy(1)) {
+    Value *Me = Self();
+    Result = B.CreateICmpEQ(Me, First());
+    return true;
+  }
   if (Op == "broadcast_first" && CI.arg_size() == 1) {
-    Value *First = B.CreateIntrinsic(Intrinsic::cttz, {B.getInt32Ty()},
-                                     {Active(), B.getFalse()});
-    Result = B.CreateIntrinsic(Quad ? agx_quad_shuffle : agx_simd_shuffle, {Ty},
-                               {CI.getArgOperand(0), First});
+    Result = B.CreateIntrinsic(Read, {Ty}, {CI.getArgOperand(0), First()});
     return true;
   }
   // shuffle_and_fill_{down,up}(data, fill, delta, modulo): within segments
@@ -882,12 +962,10 @@ bool LowerAIR::lowerSIMD(IRBuilder<> &B, CallInst &CI, StringRef Name,
   if ((Op == "shuffle_and_fill_down" || Op == "shuffle_and_fill_up") &&
       CI.arg_size() == 4) {
     bool Down = Op == "shuffle_and_fill_down";
-    Value *Self = B.CreateIntrinsic(agx_thread_index_in_simdgroup, {});
-    if (Quad)
-      Self = B.CreateAnd(Self, B.getInt32(3));
+    Value *Me = Self();
     Value *Delta = Lane(2), *Mod = Lane(3);
-    Value *Pos = B.CreateURem(Self, Mod);
-    Value *Base = B.CreateSub(Self, Pos);
+    Value *Pos = B.CreateURem(Me, Mod);
+    Value *Base = B.CreateSub(Me, Pos);
     Value *Inside, *Src;
     if (Down) {
       Value *To = B.CreateAdd(Pos, Delta);
@@ -899,15 +977,13 @@ bool LowerAIR::lowerSIMD(IRBuilder<> &B, CallInst &CI, StringRef Name,
       Src = B.CreateAdd(Base,
                         B.CreateSelect(Inside, From, B.CreateAdd(From, Mod)));
     }
-    ID Read = Quad ? agx_quad_shuffle : agx_simd_shuffle;
     Value *Data = B.CreateIntrinsic(Read, {Ty}, {CI.getArgOperand(0), Src});
     Value *Fill = B.CreateIntrinsic(Read, {Ty}, {CI.getArgOperand(1), Src});
     Result = B.CreateSelect(Inside, Data, Fill);
     return true;
   }
   if (Op == "ballot" && CI.arg_size() == 1) {
-    Value *Mask = B.CreateIntrinsic(Quad ? agx_quad_ballot : agx_simd_ballot,
-                                    {CI.getArgOperand(0)});
+    Value *Mask = B.CreateIntrinsic(Ballot, {CI.getArgOperand(0)});
     Result = B.CreateZExtOrTrunc(Mask, Ty);
     return true;
   }
@@ -982,27 +1058,28 @@ bool LowerAIR::lowerOther(IRBuilder<> &B, CallInst &CI, StringRef Name,
   unsigned N = CI.arg_size();
   auto Arg = [&](unsigned I) { return CI.getArgOperand(I); };
 
+  // air.ldexp.<type>(x, i32 e) and air.frexp.<type>(x, ptr e), MSL's ldexp
+  // and frexp (the exponent through thread memory).
+  if (Fn == "ldexp" && N == 2 && Ty->isFPOrFPVectorTy() &&
+      Arg(1)->getType()->isIntOrIntVectorTy(32)) {
+    Result = B.CreateIntrinsic(Intrinsic::ldexp, {Ty, Arg(1)->getType()},
+                               {Arg(0), Arg(1)});
+    return true;
+  }
+  if (Fn == "frexp" && N == 2 && Ty->isFPOrFPVectorTy() &&
+      Arg(1)->getType()->isPointerTy()) {
+    Type *ExpTy = B.getInt32Ty();
+    if (auto *VT = dyn_cast<VectorType>(Ty))
+      ExpTy = VectorType::get(ExpTy, VT->getElementCount());
+    Value *F = B.CreateIntrinsic(Intrinsic::frexp, {Ty, ExpTy}, {Arg(0)});
+    B.CreateStore(B.CreateExtractValue(F, 1), Arg(1));
+    Result = B.CreateExtractValue(F, 0);
+    return true;
+  }
   if (Fn.starts_with("get_") && N == 1) {
     Value *D = Arg(0), *V = nullptr;
-    if (Fn == "get_global_id")
-      V = workItem(B, agx_thread_position_in_grid_x,
-                   agx_thread_position_in_grid_y,
-                   agx_thread_position_in_grid_z, D);
-    else if (Fn == "get_local_id")
-      V = workItem(B, agx_thread_position_in_threadgroup_x,
-                   agx_thread_position_in_threadgroup_y,
-                   agx_thread_position_in_threadgroup_z, D);
-    else if (Fn == "get_group_id")
-      V = workItem(B, agx_threadgroup_position_in_grid_x,
-                   agx_threadgroup_position_in_grid_y,
-                   agx_threadgroup_position_in_grid_z, D);
-    else if (Fn == "get_local_size")
-      V = workItem(B, agx_threads_per_threadgroup_x,
-                   agx_threads_per_threadgroup_y,
-                   agx_threads_per_threadgroup_z, D);
-    else if (Fn == "get_num_groups")
-      V = workItem(B, agx_threadgroups_per_grid_x, agx_threadgroups_per_grid_y,
-                   agx_threadgroups_per_grid_z, D);
+    if (const XYZValue *W = findXYZValue(&XYZValue::WorkItemFn, Fn))
+      V = workItem(B, W->X, W->Y, W->Z, D);
     else if (Fn == "get_global_size") {
       // The grid size in threads, from the launch (a constant dimension
       // past z is 1, as OpenCL's).
@@ -1197,10 +1274,16 @@ static bool isMatrix(Type *T) {
           VT->getElementType()->isBFloatTy());
 }
 
+// A comparison of matrices' elements (<64 x i1>), a select's condition.
+static bool isMatrixMask(Type *T) {
+  auto *VT = dyn_cast<FixedVectorType>(T);
+  return VT && VT->getNumElements() == 64 && VT->getElementType()->isIntegerTy(1);
+}
+
 static bool usesMatrix(const Instruction &I) {
-  return isMatrix(I.getType()) || any_of(I.operands(), [](const Use &U) {
-           return isMatrix(U->getType());
-         });
+  auto M = [](Type *T) { return isMatrix(T) || isMatrixMask(T); };
+  return M(I.getType()) ||
+         any_of(I.operands(), [&](const Use &U) { return M(U->getType()); });
 }
 
 // The SIMD-group matrices of AIR (air.simdgroup_matrix_8x8_*) as AGX's: each
@@ -1257,6 +1340,13 @@ void LowerAIR::lowerMatrices(Function &F) {
     return B.CreateGEP(EltTy, Ptr, Idx);
   };
 
+  // V with I's flags, where it is an instruction.
+  auto WithFlags = [](Value *V, Instruction &I) {
+    if (auto *VI = dyn_cast<Instruction>(V))
+      VI->copyIRFlags(&I);
+    return V;
+  };
+
   SmallVector<std::pair<PHINode *, PHINode *>, 4> Phis;
   for (Instruction &I : instructions(F))
     if (auto *P = dyn_cast<PHINode>(&I); P && isMatrix(P->getType())) {
@@ -1276,17 +1366,13 @@ void LowerAIR::lowerMatrices(Function &F) {
       if (auto *BO = dyn_cast<BinaryOperator>(&I)) {
         Value *V = IB.CreateBinOp(BO->getOpcode(), Get(BO->getOperand(0)),
                                   Get(BO->getOperand(1)), I.getName());
-        if (auto *VI = dyn_cast<Instruction>(V))
-          VI->copyIRFlags(&I);
-        Frag[&I] = V;
+        Frag[&I] = WithFlags(V, I);
         continue;
       }
       if (auto *UO = dyn_cast<UnaryOperator>(&I)) {
         Value *V = IB.CreateUnOp(UO->getOpcode(), Get(UO->getOperand(0)),
                                  I.getName());
-        if (auto *VI = dyn_cast<Instruction>(V))
-          VI->copyIRFlags(&I);
-        Frag[&I] = V;
+        Frag[&I] = WithFlags(V, I);
         continue;
       }
       if (auto *S = dyn_cast<SelectInst>(&I);
@@ -1295,14 +1381,28 @@ void LowerAIR::lowerMatrices(Function &F) {
                                    Get(S->getFalseValue()), I.getName());
         continue;
       }
+      // (L15-E855) a comparison of matrices' elements, and a select of
+      // matrices by one: on the two elements a thread holds
+      if (auto *C = dyn_cast<CmpInst>(&I);
+          C && isMatrixMask(C->getType()) && isMatrix(C->getOperand(0)->getType())) {
+        Frag[&I] = IB.CreateCmp(C->getPredicate(), Get(C->getOperand(0)),
+                                Get(C->getOperand(1)), I.getName());
+        continue;
+      }
+      if (auto *S = dyn_cast<SelectInst>(&I);
+          S && isMatrixMask(S->getCondition()->getType()) &&
+          isMatrix(S->getType())) {
+        Frag[&I] = IB.CreateSelect(Get(S->getCondition()),
+                                   Get(S->getTrueValue()),
+                                   Get(S->getFalseValue()), I.getName());
+        continue;
+      }
       // fpext and fptrunc between matrix element types.
       if (auto *C = dyn_cast<CastInst>(&I);
           C && isMatrix(C->getType()) && isMatrix(C->getSrcTy())) {
         Value *V = IB.CreateCast(C->getOpcode(), Get(C->getOperand(0)),
                                  FragTy(C->getType()), I.getName());
-        if (auto *VI = dyn_cast<Instruction>(V))
-          VI->copyIRFlags(&I);
-        Frag[&I] = V;
+        Frag[&I] = WithFlags(V, I);
         continue;
       }
       if (isa<FreezeInst>(I)) {
@@ -1322,9 +1422,7 @@ void LowerAIR::lowerMatrices(Function &F) {
         Value *New = IB.CreateIntrinsic(II->getIntrinsicID(),
                                         {FragTy(II->getType())}, Args, nullptr,
                                         I.getName());
-        if (auto *NI = dyn_cast<Instruction>(New))
-          NI->copyIRFlags(&I);
-        Frag[&I] = New;
+        Frag[&I] = WithFlags(New, I);
         continue;
       }
       auto *CI = dyn_cast<CallInst>(&I);
@@ -1369,23 +1467,45 @@ void LowerAIR::lowerMatrices(Function &F) {
                Arg(First + 1)->getType() == V2I64 &&
                Arg(First + 2)->getType() == V2I64;
       };
+      // (L15-E856) a row stride of 1: a thread's two elements, (r, c) and
+      // (r, c + 1), adjacent, moved by one access of the pair (aligned as an
+      // element)
+      auto UnitX = [&](Value *Strides) {
+        auto *C = dyn_cast<Constant>(Strides);
+        auto *X = C ? dyn_cast_or_null<ConstantInt>(C->getAggregateElement(0u))
+                    : nullptr;
+        return X && X->isOne();
+      };
       if (Name.starts_with("load.") && Shape(1) &&
           Arg(0)->getType()->isPointerTy()) {
         Type *EltTy = cast<VectorType>(CI->getType())->getElementType();
-        Value *V = PoisonValue::get(FragTy(CI->getType()));
-        for (unsigned J = 0; J < 2; ++J)
-          V = IB.CreateInsertElement(
-              V,
-              IB.CreateLoad(EltTy, Element(IB, EltTy, Arg(0), Arg(2), Arg(3), J)),
-              J);
-        Frag[&I] = V;
+        if (UnitX(Arg(2))) {
+          Frag[&I] = IB.CreateAlignedLoad(
+              FragTy(CI->getType()),
+              Element(IB, EltTy, Arg(0), Arg(2), Arg(3), 0),
+              Align(EltTy->getPrimitiveSizeInBits() / 8));
+        } else {
+          Value *V = PoisonValue::get(FragTy(CI->getType()));
+          for (unsigned J = 0; J < 2; ++J)
+            V = IB.CreateInsertElement(
+                V,
+                IB.CreateLoad(EltTy,
+                              Element(IB, EltTy, Arg(0), Arg(2), Arg(3), J)),
+                J);
+          Frag[&I] = V;
+        }
       } else if (Name.starts_with("store.") && Shape(2) &&
                  Arg(1)->getType()->isPointerTy()) {
-        Value *V = Get(Arg(0));
         Type *EltTy = cast<VectorType>(Arg(0)->getType())->getElementType();
-        for (unsigned J = 0; J < 2; ++J)
-          IB.CreateStore(IB.CreateExtractElement(V, J),
-                         Element(IB, EltTy, Arg(1), Arg(3), Arg(4), J));
+        Value *V = Get(Arg(0));
+        if (UnitX(Arg(3)))
+          IB.CreateAlignedStore(V,
+                                Element(IB, EltTy, Arg(1), Arg(3), Arg(4), 0),
+                                Align(EltTy->getPrimitiveSizeInBits() / 8));
+        else
+          for (unsigned J = 0; J < 2; ++J)
+            IB.CreateStore(IB.CreateExtractElement(V, J),
+                           Element(IB, EltTy, Arg(1), Arg(3), Arg(4), J));
       } else if (Name.starts_with("multiply_accumulate.") && N == 3 &&
                  Arg(0)->getType() == Arg(1)->getType() &&
                  Arg(2)->getType() == CI->getType()) {
@@ -1470,7 +1590,8 @@ void LowerAIR::foldOrderedAtomics(Function &F) {
     StringRef Name = CI->getCalledFunction()
                          ? CI->getCalledFunction()->getName()
                          : StringRef();
-    bool CmpXchg = Name.ends_with(".cmpxchg.weak.i32");
+    bool CmpXchg = Name.ends_with(".cmpxchg.weak.i32") ||
+                   Name.ends_with(".cmpxchg.weak.i64");
     // (ptr, value, order, scope, volatile) or (ptr, expected, desired,
     // success, failure, scope, [flags,] volatile).
     unsigned OrderArg = CmpXchg ? 3 : 2;
@@ -1564,24 +1685,10 @@ static Value *nativeHint(IRBuilder<> &B, CallInst &CI, StringRef Key) {
                           Ctx.getOrInsertSyncScopeID(Parts[3]));
   } else if (Op.consume_front("inst:")) {
     auto [Name, Pred] = Op.split(':');
-    auto P = StringSwitch<CmpInst::Predicate>(Pred)
-                 .Case("false", CmpInst::FCMP_FALSE)
-                 .Case("oeq", CmpInst::FCMP_OEQ)
-                 .Case("ogt", CmpInst::FCMP_OGT)
-                 .Case("oge", CmpInst::FCMP_OGE)
-                 .Case("olt", CmpInst::FCMP_OLT)
-                 .Case("ole", CmpInst::FCMP_OLE)
-                 .Case("one", CmpInst::FCMP_ONE)
-                 .Case("ord", CmpInst::FCMP_ORD)
-                 .Case("uno", CmpInst::FCMP_UNO)
-                 .Case("ueq", CmpInst::FCMP_UEQ)
-                 .Case("ugt", CmpInst::FCMP_UGT)
-                 .Case("uge", CmpInst::FCMP_UGE)
-                 .Case("ult", CmpInst::FCMP_ULT)
-                 .Case("ule", CmpInst::FCMP_ULE)
-                 .Case("une", CmpInst::FCMP_UNE)
-                 .Case("true", CmpInst::FCMP_TRUE)
-                 .Default(CmpInst::BAD_FCMP_PREDICATE);
+    auto P = CmpInst::BAD_FCMP_PREDICATE;
+    for (auto Q : CmpInst::FCmpPredicates())
+      if (CmpInst::getPredicateName(Q) == Pred)
+        P = Q;
     auto BinOp = StringSwitch<std::optional<Instruction::BinaryOps>>(Name)
                      .Case("fadd", Instruction::FAdd)
                      .Case("fsub", Instruction::FSub)
@@ -1674,6 +1781,418 @@ void LowerAIR::lowerHints() {
 // them): the hardware approximations from afn math
 // (1 / x, 1 / sqrt(x), sin and cos of x * pi / 2: AGX's take quadrants),
 // and the explicit flushes of PTX's .ftz where the f32 ALU flushes anyway.
+
+// A pointer as a base and a constant byte offset, through the integer forms
+// the Metal pipeline's atomic emulation writes them in (inttoptr of an add to
+// a ptrtoint) and getelementptrs.
+static std::pair<Value *, int64_t> baseAndOffset(Value *P) {
+  int64_t Off = 0;
+  for (;;) {
+    using namespace PatternMatch;
+    Value *X;
+    ConstantInt *C;
+    if (match(P, m_IntToPtr(m_PtrToInt(m_Value(X))))) {
+      P = X;
+      continue;
+    }
+    if (match(P, m_IntToPtr(m_Add(m_PtrToInt(m_Value(X)), m_ConstantInt(C))))) {
+      Off += C->getSExtValue();
+      P = X;
+      continue;
+    }
+    if (auto *GEP = dyn_cast<GEPOperator>(P)) {
+      APInt O(64, 0);
+      const DataLayout &DL =
+          cast<Instruction>(GEP)->getModule()->getDataLayout();
+      if (isa<Instruction>(GEP) && GEP->accumulateConstantOffset(DL, O)) {
+        Off += O.getSExtValue();
+        P = GEP->getPointerOperand();
+        continue;
+      }
+    }
+    return {P, Off};
+  }
+}
+
+// A 64-bit atomic operation the Metal pipeline emulates under a spin lock
+// (AIRLowerAtomicRMW: Metal's atomics are 32-bit), as it writes it:
+//
+//   loop:   fence; %got = cmpxchg %lock, 0, 1 (by its value); fence
+//           br %got, %held, %latch
+//   held:   %lo = atomicrmw or %p, 0     %hi = atomicrmw or %p + 4, 0
+//           %v = zext %lo | zext %hi << 32;  %n = OP(%v, %x)
+//           atomicrmw xchg %p, trunc %n;  atomicrmw xchg %p + 4, trunc(%n >> 32)
+//           fence; atomicrmw xchg %lock, 0; fence; br %latch
+//   latch:  %done = phi [false, %loop], [true, %held]
+//           %old = phi [poison, %loop], [%v, %held]; br %done, %exit, %loop
+//
+// is atomicrmw OP %p, %x of i64, which the AGX backend compiles with its own
+// lock, inside the loop that takes it (or natively: G14's u64 min and max),
+// where the optimizer would otherwise leave the emulation's critical section
+// after the loop (each thread's execution is the same) and the threads of a
+// SIMD-group waiting for the lock one of them holds never let it run. Both
+// are atomic with respect to the same operations, not to 32-bit atomics on
+// the halves.
+static bool recoverLockedAtomic(BasicBlock &Held) {
+  using namespace PatternMatch;
+  SmallVector<AtomicRMWInst *, 8> RMWs;
+  for (Instruction &I : Held)
+    if (auto *R = dyn_cast<AtomicRMWInst>(&I))
+      RMWs.push_back(R);
+  if (RMWs.size() != 5)
+    return false;
+  AtomicRMWInst *Lo = RMWs[0], *Hi = RMWs[1], *WLo = RMWs[2], *WHi = RMWs[3],
+                *Unlock = RMWs[4];
+  auto IsRead = [](AtomicRMWInst *R) {
+    return R->getOperation() == AtomicRMWInst::Or &&
+           R->getType()->isIntegerTy(32) && match(R->getValOperand(), m_Zero());
+  };
+  auto IsXchg = [](AtomicRMWInst *R) {
+    return R->getOperation() == AtomicRMWInst::Xchg &&
+           R->getType()->isIntegerTy(32);
+  };
+  if (!IsRead(Lo) || !IsRead(Hi) || !IsXchg(WLo) || !IsXchg(WHi) ||
+      !IsXchg(Unlock) || !match(Unlock->getValOperand(), m_Zero()))
+    return false;
+  auto [Base, LoOff] = baseAndOffset(Lo->getPointerOperand());
+  auto [HiBase, HiOff] = baseAndOffset(Hi->getPointerOperand());
+  if (Base != HiBase || HiOff != LoOff + 4 || LoOff != 0 ||
+      baseAndOffset(WLo->getPointerOperand()) != std::make_pair(Base, LoOff) ||
+      baseAndOffset(WHi->getPointerOperand()) != std::make_pair(Base, HiOff))
+    return false;
+  // The value read, and the value written.
+  auto Half = [](Value *Read, unsigned Shift) {
+    return m_Shl(m_ZExt(m_Specific(Read)), m_SpecificInt(Shift));
+  };
+  Value *N;
+  if (!match(WLo->getValOperand(),
+             m_Trunc(m_CombineOr(m_LShr(m_Value(N), m_Zero()), m_Value(N)))) ||
+      !match(WHi->getValOperand(),
+             m_Trunc(m_LShr(m_Specific(N), m_SpecificInt(32)))) ||
+      !N->getType()->isIntegerTy(64))
+    return false;
+  auto IsV = [&](Value *V) {
+    return match(V, m_c_Or(m_CombineOr(Half(Lo, 0), m_ZExt(m_Specific(Lo))),
+                           Half(Hi, 32)));
+  };
+  // The operation: N = OP(V, X), or X alone (an exchange).
+  BasicBlock *Loop = Held.getUniquePredecessor();
+  auto *HeldBr = dyn_cast<UncondBrInst>(Held.getTerminator());
+  if (!Loop || !HeldBr)
+    return false;
+  BasicBlock *Latch = HeldBr->getSuccessor(0);
+  SmallPtrSet<BasicBlock *, 4> Blocks = {Loop, &Held, Latch};
+  auto Outside = [&](Value *V) {
+    auto *I = dyn_cast<Instruction>(V);
+    return !I || !Blocks.count(I->getParent());
+  };
+  Value *V = nullptr, *X = nullptr, *A, *B;
+  AtomicRMWInst::BinOp Op;
+  auto Pick = [&](AtomicRMWInst::BinOp O, bool Commutes) {
+    if (IsV(A) && Outside(B)) {
+      V = A, X = B, Op = O;
+      return true;
+    }
+    if (Commutes && IsV(B) && Outside(A)) {
+      V = B, X = A, Op = O;
+      return true;
+    }
+    return false;
+  };
+  bool Matched =
+      (match(N, m_Add(m_Value(A), m_Value(B))) &&
+       Pick(AtomicRMWInst::Add, true)) ||
+      (match(N, m_Sub(m_Value(A), m_Value(B))) &&
+       Pick(AtomicRMWInst::Sub, false)) ||
+      (match(N, m_And(m_Value(A), m_Value(B))) &&
+       Pick(AtomicRMWInst::And, true)) ||
+      (match(N, m_Or(m_Value(A), m_Value(B))) && !IsV(N) &&
+       Pick(AtomicRMWInst::Or, true)) ||
+      (match(N, m_Xor(m_Value(A), m_Value(B))) &&
+       Pick(AtomicRMWInst::Xor, true)) ||
+      [&] {
+        std::optional<AtomicRMWInst::BinOp> MM = AGX::matchIntMinMax(N, A, B);
+        return MM && Pick(*MM, true);
+      }();
+  if (!Matched) {
+    if (!Outside(N))
+      return false;
+    X = N, Op = AtomicRMWInst::Xchg;
+    for (Instruction &I : Held)
+      if (IsV(&I))
+        V = &I;
+  }
+  // The loop around it: the lock taken in Loop, the latch going back to it.
+  auto *LoopBr = dyn_cast<CondBrInst>(Loop->getTerminator());
+  auto *LatchBr = dyn_cast<CondBrInst>(Latch->getTerminator());
+  if (!LoopBr || !LatchBr || LoopBr->getSuccessor(0) != &Held ||
+      LoopBr->getSuccessor(1) != Latch || LatchBr->getSuccessor(1) != Loop ||
+      Blocks.count(LatchBr->getSuccessor(0)))
+    return false;
+  BasicBlock *Exit = LatchBr->getSuccessor(0);
+  BasicBlock *Pre = nullptr;
+  for (BasicBlock *P : predecessors(Loop)) {
+    if (P == Latch)
+      continue;
+    if (Pre)
+      return false;
+    Pre = P;
+  }
+  if (!Pre || !isa<UncondBrInst>(Pre->getTerminator()) || !Outside(Base) ||
+      !Outside(X) || X->getType() != N->getType())
+    return false;
+  // The lock is a compare-exchange of 0 (through the thread's memory, as
+  // AIR's compare-exchange takes its expected value) with 1 in Loop, the
+  // loop's only other access besides fences and the thread's memory; the
+  // latch decides by which way it came.
+  auto Private = [](Value *Ptr) {
+    return Ptr->getType()->getPointerAddressSpace() == AGX::PRIVATE_ADDRESS;
+  };
+  AtomicCmpXchgInst *Take = nullptr;
+  Value *ZeroSlot = nullptr;
+  for (Instruction &I : *Loop) {
+    if (auto *C = dyn_cast<AtomicCmpXchgInst>(&I)) {
+      if (Take)
+        return false;
+      Take = C;
+    } else if (auto *St = dyn_cast<StoreInst>(&I)) {
+      if (!Private(St->getPointerOperand()) || St->isVolatile())
+        return false;
+      if (!Take && match(St->getValueOperand(), m_Zero()))
+        ZeroSlot = St->getPointerOperand();
+    } else if (I.mayWriteToMemory() && !isa<FenceInst>(I)) {
+      return false;
+    }
+  }
+  if (!Take || Take->getPointerOperand() != Unlock->getPointerOperand() ||
+      !match(Take->getNewValOperand(), m_One()))
+    return false;
+  Value *Expected = Take->getCompareOperand();
+  if (auto *L = dyn_cast<LoadInst>(Expected);
+      L && L->getParent() == Loop && ZeroSlot &&
+      L->getPointerOperand() == ZeroSlot)
+    Expected = ConstantInt::get(Expected->getType(), 0);
+  if (!match(Expected, m_Zero()))
+    return false;
+  auto *Done = dyn_cast<PHINode>(LatchBr->getCondition());
+  if (!Done || Done->getParent() != Latch ||
+      !match(Done->getIncomingValueForBlock(Loop), m_Zero()) ||
+      !match(Done->getIncomingValueForBlock(&Held), m_One()))
+    return false;
+  PHINode *Old = nullptr;
+  for (PHINode &P : Latch->phis())
+    if (&P != Done) {
+      if (Old || !V || P.getIncomingValueForBlock(&Held) != V)
+        return false;
+      Old = &P;
+    }
+  for (BasicBlock *BB : Blocks)
+    for (Instruction &I : *BB)
+      for (User *U : I.users())
+        if (!Blocks.count(cast<Instruction>(U)->getParent()) && &I != Old)
+          return false;
+
+  IRBuilder<> Bld(Pre->getTerminator());
+  auto *RMW = Bld.CreateAtomicRMW(Op, Base, X, Align(8), Lo->getOrdering(),
+                                  Lo->getSyncScopeID());
+  RMW->setVolatile(Lo->isVolatile());
+  for (PHINode &P : Exit->phis()) {
+    Value *In = P.getIncomingValueForBlock(Latch);
+    P.addIncoming(In == Old ? RMW : In, Pre);
+  }
+  if (Old)
+    for (Use &U : make_early_inc_range(Old->uses()))
+      if (auto *UI = cast<Instruction>(U.getUser());
+          !Blocks.count(UI->getParent()) && !isa<PHINode>(UI))
+        U.set(RMW);
+  Pre->getTerminator()->setSuccessor(0, Exit);
+  SmallVector<BasicBlock *, 3> Dead(Blocks.begin(), Blocks.end());
+  DeleteDeadBlocks(Dead);
+  return true;
+}
+
+static void recoverLockedAtomics(Function &F) {
+  SmallVector<BasicBlock *, 4> Candidates;
+  for (BasicBlock &BB : F)
+    Candidates.push_back(&BB);
+  for (size_t I = 0; I < Candidates.size(); ++I) {
+    // Recovering one deletes its blocks: restart on what is left.
+    if (recoverLockedAtomic(*Candidates[I])) {
+      Candidates.clear();
+      for (BasicBlock &BB : F)
+        Candidates.push_back(&BB);
+      I = size_t(-1);
+    }
+  }
+}
+
+
+// AIR's volatile device accesses (MSL's volatile and coherent(device) memory,
+// and the Metal pipeline's guard against its JIT hoisting a load: in a loop
+// that stores where it loads, in a function with a spin lock) need to see
+// the other threads of the GPU, never the host: Metal makes no memory of a
+// dispatch host-coherent before it ends. The backend makes a volatile device
+// access host-coherent (a coherent access and its barriers); a 32-bit one is
+// instead a volatile monotonic atomic of device scope, a device atomic, which
+// is coherent across the cores. That only strengthens it (it stays volatile
+// and becomes atomic). Other widths stay: a 64-bit atomic takes a lock.
+static void deviceCoherentVolatiles(Function &F) {
+  LLVMContext &Ctx = F.getContext();
+  SyncScope::ID Device = Ctx.getOrInsertSyncScopeID("device");
+  const DataLayout &DL = F.getDataLayout();
+  auto Eligible = [&](Type *T, Align A, unsigned AS) {
+    return AS == AGX::DEVICE_ADDRESS && (T->isIntegerTy(32) || T->isFloatTy()) &&
+           A >= Align(DL.getTypeStoreSize(T));
+  };
+  for (Instruction &I : instructions(F)) {
+    if (auto *L = dyn_cast<LoadInst>(&I)) {
+      if (L->isVolatile() && !L->isAtomic() &&
+          Eligible(L->getType(), L->getAlign(), L->getPointerAddressSpace()))
+        L->setAtomic(AtomicOrdering::Monotonic, Device);
+    } else if (auto *S = dyn_cast<StoreInst>(&I)) {
+      if (S->isVolatile() && !S->isAtomic() &&
+          Eligible(S->getValueOperand()->getType(), S->getAlign(),
+                   S->getPointerAddressSpace()))
+        S->setAtomic(AtomicOrdering::Monotonic, Device);
+    }
+  }
+}
+
+
+// Whether I may access threadgroup memory: through a pointer of AIR's
+// threadgroup space (or the generic hint space), or as a call of anything but
+// AIR's functions of no memory, which agx-lower-air does not yet know apart.
+static bool touchesThreadgroup(const Instruction &I) {
+  if (!I.mayReadOrWriteMemory())
+    return false;
+  if (auto *CI = dyn_cast<CallInst>(&I)) {
+    const Function *F = CI->getCalledFunction();
+    if (!F || !F->isDeclaration())
+      return true;
+    StringRef N = F->getName();
+    if (N == "air.wg.barrier" || N == "air.simdgroup.barrier")
+      return false;
+    // A call may reach threadgroup memory through pointers it is not passed
+    // (AIR's functions are passed theirs).
+    if (!N.starts_with("air.") && !F->isIntrinsic())
+      return true;
+  }
+  for (const Value *Op : I.operands())
+    if (auto *PT = dyn_cast<PointerType>(Op->getType()))
+      if (PT->getAddressSpace() == air::AS::Threadgroup ||
+          PT->getAddressSpace() == air::GenericHintAS)
+        return true;
+  return false;
+}
+
+// A barrier of threadgroup memory alone (mem_flags 2, or none) orders
+// nothing when, on every path to it, no threadgroup access has happened since
+// the last barrier (the kernel's entry counts as one): that barrier ordered
+// whatever came before. Likewise when, on every path from it, none happens
+// before the next barrier (or the kernel's end: the memory ends with the
+// threadgroup). MSL orders device and texture memory by a barrier only with
+// their flags. The Metal pipeline's air-tg-barrier-insert puts barriers
+// around every threadgroup access, next to the program's own. The forward
+// rule drops every barrier it finds at once (each one's last barrier is then
+// an earlier one, with no access between), and so does the backward rule on
+// the barriers left; the two at once would drop both barriers of a pair that
+// stands between two accesses.
+static bool isBarrierCall(const Instruction &I, bool &OnlyThreadgroup) {
+  auto *CI = dyn_cast<CallInst>(&I);
+  const Function *Callee = CI ? CI->getCalledFunction() : nullptr;
+  if (!Callee || (Callee->getName() != "air.wg.barrier" &&
+                  Callee->getName() != "air.simdgroup.barrier"))
+    return false;
+  auto *Flags =
+      CI->arg_size() ? dyn_cast<ConstantInt>(CI->getArgOperand(0)) : nullptr;
+  OnlyThreadgroup = Flags && (Flags->getZExtValue() & ~uint64_t(2)) == 0;
+  // A SIMD-group barrier orders the SIMD-group only: it ends no threadgroup
+  // access's reach.
+  return Callee->getName() == "air.wg.barrier" || OnlyThreadgroup;
+}
+
+/// One direction of the rule: the barriers (tg-only) whose side Forward
+/// (before them) or not (after them) has no threadgroup access since the
+/// nearest workgroup barrier on every path.
+static SmallVector<CallInst *, 8> idleBarriers(Function &F, bool Forward) {
+  // Per block: what leaves it (Forward: whether an access is pending since
+  // the last barrier at its end; backward, at its start), from what enters.
+  auto Step = [&](const Instruction &I, bool Pending, CallInst *&Idle) {
+    bool OnlyTG;
+    if (isBarrierCall(I, OnlyTG)) {
+      auto *CI = const_cast<CallInst *>(cast<CallInst>(&I));
+      if (OnlyTG && !Pending)
+        Idle = CI;
+      bool WG = CI->getCalledFunction()->getName() == "air.wg.barrier";
+      return WG ? false : Pending;
+    }
+    return Pending || touchesThreadgroup(I);
+  };
+  auto Through = [&](const BasicBlock &BB, bool Pending,
+                     SmallVectorImpl<CallInst *> *Idle) {
+    auto Visit = [&](const Instruction &I) {
+      CallInst *C = nullptr;
+      Pending = Step(I, Pending, C);
+      if (C && Idle)
+        Idle->push_back(C);
+    };
+    if (Forward)
+      for (const Instruction &I : BB)
+        Visit(I);
+    else
+      for (const Instruction &I : reverse(BB))
+        Visit(I);
+    return Pending;
+  };
+  // Pending at block entry (forward) or exit (backward); a block not yet
+  // reached is optimistic (false), the entry / the exits start clean.
+  DenseMap<const BasicBlock *, bool> In;
+  SmallVector<const BasicBlock *, 16> Work;
+  SmallPtrSet<const BasicBlock *, 16> Seen;
+  if (Forward) {
+    Work.push_back(&F.getEntryBlock());
+  } else {
+    for (BasicBlock &BB : F)
+      if (succ_empty(&BB))
+        Work.push_back(&BB);
+  }
+  for (const BasicBlock *BB : Work)
+    Seen.insert(BB);
+  while (!Work.empty()) {
+    const BasicBlock *BB = Work.pop_back_val();
+    bool Out = Through(*BB, In.lookup(BB), nullptr);
+    auto Next = [&](const BasicBlock *N) {
+      bool Old = In.lookup(N);
+      if (!Seen.insert(N).second && (Old || !Out))
+        return;
+      In[N] = Old || Out;
+      Work.push_back(N);
+    };
+    if (Forward)
+      for (const BasicBlock *S : successors(BB))
+        Next(S);
+    else
+      for (const BasicBlock *P : predecessors(BB))
+        Next(P);
+  }
+  SmallVector<CallInst *, 8> Idle;
+  for (BasicBlock &BB : F)
+    if (Seen.count(&BB))
+      Through(BB, In.lookup(&BB), &Idle);
+  return Idle;
+}
+
+static void dropIdleBarriers(Function &F) {
+  // Only a kernel starts with no threadgroup access behind it: a function it
+  // calls may be called after some.
+  if (!IdleBarriers || F.isDeclaration() ||
+      F.getCallingConv() != CallingConv::AGX_KERNEL)
+    return;
+  for (bool Forward : {true, false})
+    for (CallInst *CI : idleBarriers(F, Forward))
+      CI->eraseFromParent();
+}
+
 void LowerAIR::recoverAGXOperations(Function &F) {
   if (F.isDeclaration())
     return;
@@ -1782,21 +2301,36 @@ void LowerAIR::recoverAGXOperations(Function &F) {
       auto *MM = dyn_cast<IntrinsicInst>(Ordered);
       if (auto *ZSel = dyn_cast<SelectInst>(Ordered)) {
         MM = dyn_cast<IntrinsicInst>(ZSel->getFalseValue());
-        Value *X, *Y, *Or;
+        Value *Or, *P, *Q;
         bool Min = MM && MM->getIntrinsicID() == Intrinsic::minnum;
+        // The bits of an operand: bitcast(v), or v's constant bits folded
+        // (maximum(x, 0): or(bits(x), 0), L15-E400).
+        auto BitsOf = [&](Value *I, Value *V) {
+          if (match(I, m_BitCast(m_Specific(V))))
+            return true;
+          auto *C = dyn_cast<Constant>(V);
+          return C && isa<Constant>(I) &&
+                 ConstantFoldCastOperand(Instruction::BitCast, C, I->getType(),
+                                         F.getDataLayout()) == I;
+        };
+        auto BothBits = [&](Value *L, Value *R) {
+          Value *A0 = MM->getArgOperand(0), *A1 = MM->getArgOperand(1);
+          return (BitsOf(L, A0) && BitsOf(R, A1)) ||
+                 (BitsOf(L, A1) && BitsOf(R, A0));
+        };
         // zero_check: (bits(a) | bits(b)) << 1 == 0; the zero: bits(a) | bits(b)
         // for minimum, bits(a) & bits(b) for maximum.
         if (!MM ||
             !match(ZSel->getCondition(),
                    m_SpecificICmp(ICmpInst::ICMP_EQ,
                                   m_Shl(m_Value(Or), m_One()), m_Zero())) ||
-            !match(Or, m_Or(m_BitCast(m_Value(X)), m_BitCast(m_Value(Y)))) ||
-            !((X == MM->getArgOperand(0) && Y == MM->getArgOperand(1)) ||
-              (X == MM->getArgOperand(1) && Y == MM->getArgOperand(0))) ||
-            !(Min ? match(ZSel->getTrueValue(), m_BitCast(m_Specific(Or)))
-                  : match(ZSel->getTrueValue(),
-                          m_BitCast(m_c_And(m_BitCast(m_Specific(X)),
-                                            m_BitCast(m_Specific(Y)))))))
+            !match(Or, m_Or(m_Value(P), m_Value(Q))) || !BothBits(P, Q))
+          MM = nullptr;
+        Value *Z;
+        if (MM && !(Min ? match(ZSel->getTrueValue(), m_BitCast(m_Specific(Or)))
+                        : match(ZSel->getTrueValue(), m_BitCast(m_Value(Z))) &&
+                              match(Z, m_And(m_Value(P), m_Value(Q))) &&
+                              BothBits(P, Q)))
           MM = nullptr;
       }
       if (MM &&
@@ -1853,6 +2387,14 @@ void LowerAIR::recoverAGXOperations(Function &F) {
       // of an operation that flushes, also through the canonical NaN select
       // select((x & 0x7fffffff) > 0x7f800000, 0x7fffffff, x), or every user
       // reads it back as an operand of one.
+      // select((y & 0x7fffffff) > 0x7f800000, 0x7fffffff, y)
+      auto CanonicalNaNOf = [](Value *&Y) {
+        return m_Select(m_SpecificICmp(ICmpInst::ICMP_UGT,
+                                       m_And(m_Value(Y),
+                                             m_SpecificInt(0x7fffffff)),
+                                       m_SpecificInt(0x7f800000)),
+                        m_SpecificInt(0x7fffffff), m_Deferred(Y));
+      };
       Value *X = nullptr;
       if (match(Sel->getCondition(),
                 m_SpecificICmp(ICmpInst::ICMP_EQ,
@@ -1862,11 +2404,7 @@ void LowerAIR::recoverAGXOperations(Function &F) {
           match(Sel->getTrueValue(),
                 m_And(m_Specific(X), m_SpecificInt(0x80000000)))) {
         Value *Bits = X, *Y;
-        if (match(Bits, m_Select(m_SpecificICmp(ICmpInst::ICMP_UGT,
-                                                m_And(m_Value(Y),
-                                                      m_SpecificInt(0x7fffffff)),
-                                                m_SpecificInt(0x7f800000)),
-                                 m_SpecificInt(0x7fffffff), m_Deferred(Y))) ||
+        if (match(Bits, CanonicalNaNOf(Y)) ||
             // (the ALU's form of it, below)
             match(Bits, m_Select(m_SpecificICmp(ICmpInst::ICMP_EQ, m_Value(Y),
                                                 m_SpecificInt(0x7fc00000)),
@@ -1891,12 +2429,7 @@ void LowerAIR::recoverAGXOperations(Function &F) {
       // instructions (a front end's strict mode makes one for every result it
       // lets be seen). On the bits: LLVM may fold a float select of a NaN.
       Value *Y = nullptr, *A = nullptr;
-      if (!R &&
-          match(Sel, m_Select(m_SpecificICmp(ICmpInst::ICMP_UGT,
-                                             m_And(m_Value(Y),
-                                                   m_SpecificInt(0x7fffffff)),
-                                             m_SpecificInt(0x7f800000)),
-                              m_SpecificInt(0x7fffffff), m_Deferred(Y))) &&
+      if (!R && match(Sel, CanonicalNaNOf(Y)) &&
           match(Y, m_BitCast(m_Value(A))) &&
           (FlushingArith(A) || match(A, m_Intrinsic<Intrinsic::agx_rcp>()) ||
            match(A, m_Intrinsic<Intrinsic::agx_rsqrt>()) ||
@@ -1992,7 +2525,7 @@ static bool recoverAtomicLoop(CallInst *CI, bool Sub) {
 }
 
 void LowerAIR::recoverDoubles() {
-  if (!NativeF64 && !NativeF64Arith)
+  if (!NativeF64Arith)
     return;
   LLVMContext &Ctx = M.getContext();
   Type *F64 = Type::getDoubleTy(Ctx), *F32 = Type::getFloatTy(Ctx);
@@ -2014,9 +2547,10 @@ void LowerAIR::recoverDoubles() {
     if (!Name.consume_front("__air_f64_"))
       continue;
     bool Directed = Name.consume_back("_r");
-    if (!NativeF64 && !is_contained({"add", "sub", "mul", "fma", "div", "sqrt", "from_f32",
-                                     "to_f32", "to_i64", "to_u64", "from_i64", "from_u64"},
-                                    Name))
+    if (!is_contained({"add", "sub", "mul", "fma", "div", "sqrt", "from_f32",
+                       "to_f32", "to_f16", "to_bf16", "to_i64", "to_u64",
+                       "from_i64", "from_u64"},
+                      Name))
       continue;
     for (User *U : make_early_inc_range(Lib.users())) {
       auto *CI = dyn_cast<CallInst>(U);
@@ -2027,11 +2561,10 @@ void LowerAIR::recoverDoubles() {
       // (the emulation of a subnormal-preserving float atomic in a flushing
       // function relies on them).
       bool Conversion = Name.starts_with("from_") || Name.starts_with("to_");
-      if (!NativeF64 && Conversion) {
-        if (Calls.lookup(CI->getFunction()) > NativeF64ConversionsMax)
-          continue;
-      }
-      if (!NativeF64 && (Name == "from_f32" || Name == "to_f32") &&
+      if (Conversion &&
+          Calls.lookup(CI->getFunction()) > NativeF64ConversionsMax)
+        continue;
+      if ((Name == "from_f32" || Name == "to_f32") &&
           CI->getFunction()->getDenormalMode(APFloat::IEEEsingle()) !=
               DenormalMode::getIEEE())
         continue;
@@ -2046,23 +2579,22 @@ void LowerAIR::recoverDoubles() {
         return B.CreateBitCast(CI->getArgOperand(I), F64);
       };
       auto Bits = [&](Value *V) { return B.CreateBitCast(V, I64); };
+      auto BinOp = StringSwitch<std::optional<Instruction::BinaryOps>>(Name)
+                       .Case("add", Instruction::FAdd)
+                       .Case("sub", Instruction::FSub)
+                       .Case("mul", Instruction::FMul)
+                       .Case("div", Instruction::FDiv)
+                       .Default(std::nullopt);
+      Intrinsic::ID Unary = StringSwitch<Intrinsic::ID>(Name)
+                                .Case("sqrt", Intrinsic::sqrt)
+                                .Default(Intrinsic::not_intrinsic);
       Value *R = nullptr;
-      if (Name == "add" && NArgs == 2)
-        R = Bits(B.CreateFAdd(D(0), D(1)));
-      else if (Name == "sub" && NArgs == 2)
-        R = Bits(B.CreateFSub(D(0), D(1)));
-      else if (Name == "mul" && NArgs == 2)
-        R = Bits(B.CreateFMul(D(0), D(1)));
-      else if (Name == "div" && NArgs == 2)
-        R = Bits(B.CreateFDiv(D(0), D(1)));
+      if (BinOp && NArgs == 2)
+        R = Bits(B.CreateBinOp(*BinOp, D(0), D(1)));
       else if (Name == "fma" && NArgs == 3)
         R = Bits(B.CreateIntrinsic(Intrinsic::fma, F64, {D(0), D(1), D(2)}));
-      else if (Name == "sqrt" && NArgs == 1)
-        R = Bits(B.CreateUnaryIntrinsic(Intrinsic::sqrt, D(0)));
-      else if (Name == "floor" && NArgs == 1)
-        R = Bits(B.CreateUnaryIntrinsic(Intrinsic::floor, D(0)));
-      else if (Name == "roundeven" && NArgs == 1)
-        R = Bits(B.CreateUnaryIntrinsic(Intrinsic::roundeven, D(0)));
+      else if (Unary != Intrinsic::not_intrinsic && NArgs == 1)
+        R = Bits(B.CreateUnaryIntrinsic(Unary, D(0)));
       else if (Name == "from_i64" && NArgs == 1)
         R = Bits(B.CreateSIToFP(CI->getArgOperand(0), F64));
       else if (Name == "from_u64" && NArgs == 1)
@@ -2072,16 +2604,19 @@ void LowerAIR::recoverDoubles() {
                                F64));
       else if (Name == "to_f32" && NArgs == 1)
         R = B.CreateBitCast(B.CreateFPTrunc(D(0), F32), I32);
+      // (to half and bfloat: AGXSoftF64's short path for a normal result,
+      // L15-E314; the bits of the 16-bit format in the low half)
+      else if ((Name == "to_f16" || Name == "to_bf16") && NArgs == 1)
+        R = B.CreateZExt(
+            B.CreateBitCast(B.CreateFPTrunc(D(0), Name == "to_f16"
+                                                      ? B.getHalfTy()
+                                                      : B.getBFloatTy()),
+                            B.getInt16Ty()),
+            CI->getType());
       else if (Name == "to_i64" && NArgs == 1)
         R = B.CreateIntrinsic(Intrinsic::fptosi_sat, {I64, F64}, {D(0)});
       else if (Name == "to_u64" && NArgs == 1)
         R = B.CreateIntrinsic(Intrinsic::fptoui_sat, {I64, F64}, {D(0)});
-      else if (Name == "unord" && NArgs == 2)
-        R = B.CreateZExt(B.CreateFCmpUNO(D(0), D(1)), I32);
-      else if (Name == "eq" && NArgs == 2)
-        R = B.CreateZExt(B.CreateFCmpOEQ(D(0), D(1)), I32);
-      else if (Name == "lt" && NArgs == 2)
-        R = B.CreateZExt(B.CreateFCmpOLT(D(0), D(1)), I32);
       if (!R || R->getType() != CI->getType())
         continue;
       CI->replaceAllUsesWith(R);
@@ -2188,11 +2723,12 @@ void LowerAIR::lowerCalls() {
       }
       if (Result) {
         Result->takeName(CI);
-        // (a front end's promise that a flush does not change the result)
-        if (auto *RI = dyn_cast<Instruction>(Result);
-            RI && CI->hasMetadata("air.flush.harmless"))
-          RI->setMetadata("air.flush.harmless",
-                          CI->getMetadata("air.flush.harmless"));
+        // (a front end's promise that a flush does not change the result,
+        // and its IEEE operation in flushing code: AGXUsage.rst)
+        if (auto *RI = dyn_cast<Instruction>(Result))
+          for (const char *Kind : {"air.flush.harmless", "agx.keep-denormals"})
+            if (MDNode *MD = CI->getMetadata(Kind))
+              RI->setMetadata(Kind, MD);
         CI->replaceAllUsesWith(Result);
       }
       CI->eraseFromParent();
@@ -2412,18 +2948,16 @@ bool LowerAIR::run() {
     Old->dropAllReferences();
   for (auto [Old, New] : Globals)
     Old->setInitializer(nullptr);
-  for (auto [Old, New] : Functions) {
+  auto TakePlace = [](auto *Old, auto *New) {
     std::string Name = Old->getName().str();
     Old->replaceAllUsesWith(PoisonValue::get(Old->getType()));
     Old->eraseFromParent();
     New->setName(Name);
-  }
-  for (auto [Old, New] : Globals) {
-    std::string Name = Old->getName().str();
-    Old->replaceAllUsesWith(PoisonValue::get(Old->getType()));
-    Old->eraseFromParent();
-    New->setName(Name);
-  }
+  };
+  for (auto [Old, New] : Functions)
+    TakePlace(Old, New);
+  for (auto [Old, New] : Globals)
+    TakePlace(Old, New);
   // The globals in their order (it decides the layout of the global data).
   for (GlobalVariable *GV : Order) {
     GV->removeFromParent();
@@ -2437,11 +2971,14 @@ bool LowerAIR::run() {
   for (Function &F : M) {
     lowerMatrices(F);
     foldOrderedAtomics(F);
+    dropIdleBarriers(F);
   }
   lowerHints();
   lowerCalls();
-  for (Function &F : M)
+  for (Function &F : M) {
     recoverAGXOperations(F);
+    recoverLockedAtomics(F);
+  }
   recoverDoubles();
   dropAIRMetadata();
   M.setTargetTriple(TM.getTargetTriple());
@@ -2449,6 +2986,9 @@ bool LowerAIR::run() {
   keepAIRLayout(M, DataLayout(Triple("air").computeDataLayout()),
                 TM.createDataLayout());
   M.setDataLayout(TM.createDataLayout());
+  for (Function &F : M)
+    if (!F.isDeclaration())
+      deviceCoherentVolatiles(F);
   for (AIRKernel &K : Kernels)
     passConstantBuffersByReference(K, K.NewF);
   inlineCalls();
@@ -2467,7 +3007,13 @@ public:
 
   StringRef getPassName() const override { return "AGX Lower AIR"; }
   bool runOnModule(Module &M) override {
-    return TM && LowerAIR(M, *TM).run();
+    bool Changed = TM && LowerAIR(M, *TM).run();
+    // (llc: the positions' wrap flags before the versioning passes' scalar
+    // evolution, L15-E867)
+    for (Function &F : M)
+      if (!F.isDeclaration())
+        Changed |= AGX::boundedPositionFlags(F);
+    return Changed;
   }
 };
 } // namespace

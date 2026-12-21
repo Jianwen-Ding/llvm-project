@@ -38,25 +38,11 @@
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
-#include "llvm/Support/CommandLine.h"
 
 using namespace llvm;
 using namespace llvm::PatternMatch;
 
 #define DEBUG_TYPE "agx-vector-accesses"
-
-static cl::opt<bool> AGXNarrowVectorLoads(
-    "agx-narrow-vector-loads", cl::init(true), cl::Hidden,
-    cl::desc("Load only the used lanes of a vector load"));
-
-static cl::opt<bool> AGXNeighbourAlignment(
-    "agx-neighbour-alignment", cl::init(true), cl::Hidden,
-    cl::desc("Raise access alignments to what accesses of the same base that "
-             "run with them prove"));
-
-static cl::opt<bool> AGXSplitPermutedStores(
-    "agx-split-permuted-stores", cl::init(true), cl::Hidden,
-    cl::desc("Split vector stores whose lanes would need register copies"));
 
 namespace {
 
@@ -294,11 +280,54 @@ static bool raiseAlignments(BasicBlock &BB) {
   return Changed;
 }
 
+/// A load or store of <2 x i64> or <2 x double> (the vectorizer's merge of
+/// two 64-bit accesses, a struct copied as two i64), or of a bfloat vector,
+/// as 32-bit lanes: the 32-bit lane vectors of up to 16 bytes are one access
+/// at 4-byte alignment (AGXISelLowering lowerVectorLoad / lowerVectorStore);
+/// type legalization split the others (bfloat vectors into 16-bit loads).
+static bool wideLanesAs32(Instruction &I) {
+  auto *LI = dyn_cast<LoadInst>(&I);
+  auto *SI = dyn_cast<StoreInst>(&I);
+  auto *VT = dyn_cast<FixedVectorType>(getLoadStoreType(&I));
+  if (!VT)
+    return false;
+  Type *E = VT->getElementType();
+  unsigned EBits = E->getScalarSizeInBits();
+  unsigned Bits = EBits * VT->getNumElements();
+  // 64-bit lanes (two of them), and bfloat vectors, which type legalization
+  // split into 16-bit loads. (<8 x half> as <4 x i32>, one xyzw access instead
+  // of two xy ones, was mixed: newk rowsum_f16 tput -8.6%, gemv_f16 +3.3%.)
+  bool Wide64 = EBits == 64 && VT->getNumElements() == 2 &&
+                (E->isIntegerTy() || E->isDoubleTy());
+  bool BF16 = E->isBFloatTy() && Bits % 32 == 0 && Bits <= 128;
+  if (!Wide64 && !BF16)
+    return false;
+  if (getLoadStoreAlignment(&I) < Align(4) ||
+      !(LI ? LI->isSimple() : SI->isSimple()) ||
+      getLoadStoreAddressSpace(&I) != AGX::DEVICE_ADDRESS)
+    return false;
+  IRBuilder<> B(&I);
+  auto *V4 = FixedVectorType::get(B.getInt32Ty(), Bits / 32);
+  if (LI) {
+    LoadInst *N = B.CreateAlignedLoad(V4, LI->getPointerOperand(),
+                                      LI->getAlign(), LI->getName());
+    N->copyMetadata(*LI);
+    LI->replaceAllUsesWith(B.CreateBitCast(N, VT));
+  } else {
+    StoreInst *N = B.CreateAlignedStore(
+        B.CreateBitCast(SI->getValueOperand(), V4), SI->getPointerOperand(),
+        SI->getAlign());
+    N->copyMetadata(*SI);
+  }
+  I.eraseFromParent();
+  return true;
+}
+
 bool AGXVectorAccesses::runOnFunction(Function &F) {
   if (skipFunction(F))
     return false;
   bool Changed = false;
-  if (BeforeVectorizer && AGXNeighbourAlignment)
+  if (BeforeVectorizer)
     for (BasicBlock &BB : F)
       Changed |= raiseAlignments(BB);
   // Collected first: rewriting one erases its users that follow it.
@@ -308,10 +337,19 @@ bool AGXVectorAccesses::runOnFunction(Function &F) {
       if (BeforeVectorizer ? isa<LoadInst>(I) : isa<StoreInst>(I))
         Accesses.push_back(&I);
   for (Instruction *I : Accesses) {
-    if (BeforeVectorizer && AGXNarrowVectorLoads)
+    if (BeforeVectorizer)
       Changed |= narrowLoad(*cast<LoadInst>(I));
-    else if (!BeforeVectorizer && AGXSplitPermutedStores)
+    else
       Changed |= splitStore(*cast<StoreInst>(I));
+  }
+  if (!BeforeVectorizer) {
+    SmallVector<Instruction *, 16> Wide;
+    for (BasicBlock &BB : F)
+      for (Instruction &I : BB)
+        if (isa<LoadInst>(I) || isa<StoreInst>(I))
+          Wide.push_back(&I);
+    for (Instruction *I : Wide)
+      Changed |= wideLanesAs32(*I);
   }
   return Changed;
 }

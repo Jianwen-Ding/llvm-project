@@ -108,6 +108,17 @@ the order it had (``!agx.atomic.ordering``, ``llvm/IR/AIR.h``), so that a
 consumer with ordered atomics (the AGX backend) can restore it; the module
 for Metal does not carry it.
 
+``air-tg-barrier-insert`` adds threadgroup barriers by heuristics (before the
+first threadgroup store of a block, between threadgroup loads and stores, and
+before branches into stores) for producers that leave the synchronization of
+threadgroup memory implicit. A module whose producer emits every barrier its
+program needs, as PTX (``bar.sync``) and MLIR's ``gpu.barrier`` require, says
+so with the module flag ``air.explicit-barriers`` (``i32 1``): the pass then
+adds no barrier and only removes the second of two adjacent ones. ZLUDA sets
+the flag (``ZLUDA_AIR_INSERT_BARRIERS=1`` does not). The added barriers cost
+time on the device and in AGX code compiled from the device's ``.air``; for
+example, a 32-element Hillis-Steele scan gets six more than its eleven.
+
 Kernel Arguments
 ================
 

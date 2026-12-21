@@ -14,6 +14,8 @@
 #ifndef LLVM_LIB_TARGET_AIR_AIR_H
 #define LLVM_LIB_TARGET_AIR_AIR_H
 
+#include "llvm/ADT/StringRef.h"
+#include "llvm/IR/Instruction.h"
 #include "llvm/Support/CommandLine.h"
 
 namespace llvm {
@@ -209,6 +211,36 @@ ModulePass *createAIRCrossBufferStoreSeparateLegacyPass();
 /// run only on the way to a .metallib or .air.
 void addAIRPortablePasses(legacy::PassManagerBase &PM);
 
+/// The name of AIR's threadgroup barrier function, and the legacy name
+/// AIRBarrierRename renames to it.
+inline constexpr StringLiteral kAIRBarrier("air.wg.barrier");
+inline constexpr StringLiteral kAIRBarrierOld("air.threadgroup.barrier");
+
+/// Replaces I with R, which takes its name.
+inline void replaceAndErase(Instruction *I, Value *R) {
+  R->takeName(I);
+  I->replaceAllUsesWith(R);
+  I->eraseFromParent();
+}
+
 } // namespace llvm
+
+/// Defines what every AIR module pass repeats around its implementation
+/// `bool Impl(Module &)`: Name##Pass::run for the new pass manager, and for the
+/// legacy one Name##Legacy's runOnModule and ID, its registration under
+/// DEBUG_TYPE and create##Name##LegacyPass(). The two classes are declared in
+/// the pass's header.
+#define AIR_DEFINE_MODULE_PASS(Name, Impl, Description)                        \
+  llvm::PreservedAnalyses llvm::Name##Pass::run(llvm::Module &M,               \
+                                                llvm::ModuleAnalysisManager &) {\
+    return Impl(M) ? llvm::PreservedAnalyses::none()                           \
+                   : llvm::PreservedAnalyses::all();                           \
+  }                                                                            \
+  bool llvm::Name##Legacy::runOnModule(llvm::Module &M) { return Impl(M); }    \
+  char llvm::Name##Legacy::ID = 0;                                             \
+  INITIALIZE_PASS(Name##Legacy, DEBUG_TYPE, Description, false, false)         \
+  llvm::ModulePass *llvm::create##Name##LegacyPass() {                         \
+    return new llvm::Name##Legacy();                                           \
+  }
 
 #endif // LLVM_LIB_TARGET_AIR_AIR_H

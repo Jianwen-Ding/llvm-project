@@ -18911,7 +18911,7 @@ SDValue DAGCombiner::visitFREEZE(SDNode *N) {
   // NOTE: this strips poison generating flags.
   // Folding freeze(op(x, ...)) -> op(freeze(x), ...) does not require nnan,
   // ninf, nsz, or fast.
-  // However, contract, reassoc, afn, and arcp should be preserved,
+  // However, contract, reassoc, afn, arcp and nsz should be preserved,
   // as these fast-math flags do not introduce poison values.
   SDNodeFlags SrcFlags = N0->getFlags();
   SDNodeFlags SafeFlags;
@@ -18919,6 +18919,8 @@ SDValue DAGCombiner::visitFREEZE(SDNode *N) {
   SafeFlags.setAllowReassociation(SrcFlags.hasAllowReassociation());
   SafeFlags.setApproximateFuncs(SrcFlags.hasApproximateFuncs());
   SafeFlags.setAllowReciprocal(SrcFlags.hasAllowReciprocal());
+  // (nsz neither: it only lets a zero's sign go, never makes poison)
+  SafeFlags.setNoSignedZeros(SrcFlags.hasNoSignedZeros());
   return DAG.getNode(N0.getOpcode(), DL, N0->getVTList(), Ops, SafeFlags);
 }
 

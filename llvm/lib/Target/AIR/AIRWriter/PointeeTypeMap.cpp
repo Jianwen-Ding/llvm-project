@@ -34,8 +34,6 @@ StructType *getOrCreateEventType(LLVMContext &Ctx) {
   return StructType::create(Ctx, kEventTypeName);
 }
 
-static bool isIntegerDevicePointer(Value *Ptr);
-
 Type *PointeeTypeMap::inferFromUsage(Value *Ptr) {
   SmallPtrSet<Value *, 8> Visited;
   return inferFromUsage(Ptr, Visited);
@@ -116,26 +114,33 @@ Type *PointeeTypeMap::inferFromUsage(Value *Ptr,
         auto &Ctx = Ptr->getContext();
         if (Type *Elem = mmaElemFromName(Name, Ctx))
           return Elem;
-        {
-          unsigned ArgNo = ~0u;
-          for (unsigned J = 0; J < CI->arg_size(); ++J)
-            if (CI->getArgOperand(J) == Ptr) {
-              ArgNo = J;
-              break;
-            }
-          if (Type *Want = tensorHandlePointee(Name, ArgNo, Ptr, Ctx))
-            return Want;
-        }
-        if (!isa<GetElementPtrInst>(Ptr) && Name.starts_with("air.atomic.")) {
-          if (Name.ends_with(".i32"))
-            return Type::getInt32Ty(Ptr->getContext());
-          else if (Name.ends_with(".f32"))
-            return Type::getFloatTy(Ptr->getContext());
-        }
+        auto ArgIt = find(CI->args(), Ptr);
+        unsigned ArgNo = ArgIt != CI->arg_end() ? ArgIt - CI->arg_begin() : ~0u;
+        if (Type *Want = tensorHandlePointee(Name, ArgNo, Ptr, Ctx))
+          return Want;
+        if (!isa<GetElementPtrInst>(Ptr) && Name.starts_with("air.atomic."))
+          if (Type *Elem = atomicElemFromName(Name, Ctx))
+            return Elem;
       }
     }
   }
   return GepType;
+}
+
+// Whether the accesses through Ptr are of a scalar other than float (an
+// integer but i1, half or bfloat): such a device pointer keeps its type where
+// the others collapse to float*.
+static bool isIntegerDevicePointer(Value *Ptr) {
+  Type *Ty = PointeeTypeMap::inferFromUsage(Ptr);
+  return Ty && ((Ty->isIntegerTy() && !Ty->isIntegerTy(1)) || Ty->isHalfTy() ||
+                Ty->isBFloatTy());
+}
+
+// A device pointer that the rules below give the pointee float.
+static bool isFloatDevicePointer(Value *V) {
+  return V->getType()->isPointerTy() &&
+         V->getType()->getPointerAddressSpace() == AS::Device &&
+         !isIntegerDevicePointer(V);
 }
 
 // ── Collapse device pointers to float* ───────────────────────────────────
@@ -146,14 +151,9 @@ Type *PointeeTypeMap::inferFromUsage(Value *Ptr,
 
 void PointeeTypeMap::collapseDevicePointersToFloat(Module &M) {
   Type *F32 = Type::getFloatTy(M.getContext());
-  for (auto &[Ptr, Ty] : map) {
-    // Check if this is a device pointer (addrspace 1)
-    auto *PtrTy = Ptr->getType();
-    if (auto *PT = dyn_cast<PointerType>(PtrTy)) {
-      if (PT->getAddressSpace() == AS::Device && !isIntegerDevicePointer(Ptr))
-        Ty = F32;
-    }
-  }
+  for (auto &[Ptr, Ty] : map)
+    if (isFloatDevicePointer(Ptr))
+      Ty = F32;
 }
 
 // ── Remap i1 → i8 ───────────────────────────────────────────────────────
@@ -205,21 +205,6 @@ static bool functionUsesMMA(const Function &F) {
   return false;
 }
 
-static bool isNonFloatScalarDevicePointer(Value *Ptr) {
-  Type *Ty = PointeeTypeMap::inferFromUsage(Ptr);
-  if (!Ty)
-    return false;
-  if (Ty->isIntegerTy() && !Ty->isIntegerTy(1))
-    return true;
-  if (Ty->isHalfTy() || Ty->isBFloatTy())
-    return true;
-  return false;
-}
-
-static bool isIntegerDevicePointer(Value *Ptr) {
-  return isNonFloatScalarDevicePointer(Ptr);
-}
-
 PointeeTypeMap buildPointeeTypeMap(Module &M) {
   PointeeTypeMap PTM;
   Type *F32 = Type::getFloatTy(M.getContext());
@@ -228,14 +213,11 @@ PointeeTypeMap buildPointeeTypeMap(Module &M) {
   // Detect MMA and async copy presence
   bool HasMMA = false;
   bool HasAsyncCopy = false;
-  DenseMap<const Function *, bool> FunctionHasMMA;
   for (auto &F : M) {
-    if (F.getName().starts_with("air.simdgroup_matrix_8x8_"))
+    if (F.getName().starts_with(mma_intrinsics::kPrefix))
       HasMMA = true;
     if (F.getName().starts_with("air.simdgroup_async_copy_2d."))
       HasAsyncCopy = true;
-    if (!F.isDeclaration())
-      FunctionHasMMA[&F] = functionUsesMMA(F);
   }
 
   // Phase 1: Function parameters - infer from usage
@@ -266,9 +248,7 @@ PointeeTypeMap buildPointeeTypeMap(Module &M) {
     if (F.getMetadata("air.argbuf.member_as"))
       for (auto &BB : F)
         for (auto &I : BB)
-          if (I.getType()->isPointerTy() &&
-              I.getType()->getPointerAddressSpace() == AS::Device &&
-              !isIntegerDevicePointer(&I))
+          if (isFloatDevicePointer(&I))
             PTM.set(&I, F32);
 
   // Phase 2b: Force float* for device pointer phi nodes
@@ -280,10 +260,8 @@ PointeeTypeMap buildPointeeTypeMap(Module &M) {
           continue;
         if (PN->getType()->getPointerAddressSpace() != AS::Device)
           continue;
-        if (Type *AtomicTy = atomicPointeeFromUsers(PN))
-          PTM.set(PN, AtomicTy);
-        else
-          PTM.set(PN, F32);
+        Type *AtomicTy = atomicPointeeFromUsers(PN);
+        PTM.set(PN, AtomicTy ? AtomicTy : F32);
       }
 
   // Phase 3: Global variables
@@ -319,28 +297,17 @@ PointeeTypeMap buildPointeeTypeMap(Module &M) {
   // actually use MMA intrinsics.
   if (HasMMA) {
     for (auto &F : M) {
-      if (F.isDeclaration() || !FunctionHasMMA.lookup(&F))
+      if (F.isDeclaration() || !functionUsesMMA(F))
         continue;
 
       for (auto &Arg : F.args())
-        if (Arg.getType()->isPointerTy() &&
-            Arg.getType()->getPointerAddressSpace() == AS::Device &&
-            !argBufferStructType(&Arg) && !isIntegerDevicePointer(&Arg))
+        if (isFloatDevicePointer(&Arg) && !argBufferStructType(&Arg))
           PTM.set(&Arg, F32);
 
       for (auto &BB : F)
         for (auto &I : BB)
-          if (I.getType()->isPointerTy() &&
-              I.getType()->getPointerAddressSpace() == AS::Device &&
-              !isIntegerDevicePointer(&I))
+          if (isFloatDevicePointer(&I))
             PTM.set(&I, F32);
-
-      for (auto &Arg : F.args())
-        if (Arg.getType()->isPointerTy() &&
-            Arg.getType()->getPointerAddressSpace() == AS::Device &&
-            !PTM.has(&Arg) && !argBufferStructType(&Arg) &&
-            !isIntegerDevicePointer(&Arg))
-          PTM.set(&Arg, F32);
     }
 
     // MMA declaration params → typed pointer (float*/half*/bfloat*)
@@ -370,15 +337,6 @@ PointeeTypeMap buildPointeeTypeMap(Module &M) {
               PTM.set(&Arg, PtrPointee);
       }
     }
-
-    // MMA kernel device pointer args → float*
-    for (auto &F : M)
-      if (!F.isDeclaration() && FunctionHasMMA.lookup(&F))
-        for (auto &Arg : F.args())
-          if (Arg.getType()->isPointerTy() &&
-              Arg.getType()->getPointerAddressSpace() == AS::Device &&
-              !argBufferStructType(&Arg) && !isIntegerDevicePointer(&Arg))
-            PTM.set(&Arg, F32);
 
     // MMA call site pointer operands → typed pointer
     for (auto &F : M)

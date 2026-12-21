@@ -149,6 +149,23 @@ LogicalResult runPipeline(llvm::TargetMachine &tm, llvm::Module &module,
   mpm.run(module, mam);
   return success();
 }
+
+/// The object file `tm`'s code generator emits for `module`, or nothing if
+/// it cannot emit one.
+std::optional<SmallVector<char, 0>> emitObject(llvm::TargetMachine &tm,
+                                               llvm::Module &module) {
+  SmallVector<char, 0> object;
+  {
+    llvm::raw_svector_ostream stream(object);
+    llvm::buffer_ostream pstream(stream);
+    llvm::legacy::PassManager codegenPasses;
+    if (tm.addPassesToEmitFile(codegenPasses, pstream, nullptr,
+                               llvm::CodeGenFileType::ObjectFile))
+      return std::nullopt;
+    codegenPasses.run(module);
+  }
+  return object;
+}
 } // namespace
 
 static void
@@ -201,20 +218,12 @@ AIRSerializer::moduleToObject(llvm::Module &llvmModule) {
   // Run the complete AIR backend pipeline (AIRFromGenericGPU, AIRSystemValues,
   // AIRPrepare, the AIR writer/embedder, ...) and collect the emitted
   // `.metallib` bytes into an in-memory buffer.
-  SmallVector<char, 0> metallib;
-  {
-    llvm::raw_svector_ostream stream(metallib);
-    llvm::buffer_ostream pstream(stream);
-    llvm::legacy::PassManager codegenPasses;
-    if ((*targetMachine)
-            ->addPassesToEmitFile(codegenPasses, pstream, nullptr,
-                                  llvm::CodeGenFileType::ObjectFile))
-      return getOperation().emitError()
-             << "AIR target machine cannot emit a `.metallib` object";
-
-    codegenPasses.run(llvmModule);
-  }
-  return metallib;
+  std::optional<SmallVector<char, 0>> metallib =
+      emitObject(**targetMachine, llvmModule);
+  if (!metallib)
+    return getOperation().emitError()
+           << "AIR target machine cannot emit a `.metallib` object";
+  return std::move(*metallib);
 }
 
 FailureOr<SmallVector<char, 0>>
@@ -260,18 +269,12 @@ AIRSerializer::agxObject(llvm::Module &llvmModule) {
     return getOperation().emitError()
            << "the module's AIR could not be lowered to AGX";
 
-  SmallVector<char, 0> object;
-  {
-    llvm::raw_svector_ostream stream(object);
-    llvm::buffer_ostream pstream(stream);
-    llvm::legacy::PassManager codegenPasses;
-    if (agxMachine->addPassesToEmitFile(codegenPasses, pstream, nullptr,
-                                        llvm::CodeGenFileType::ObjectFile))
-      return getOperation().emitError()
-             << "the AGX target machine cannot emit an object";
-    codegenPasses.run(llvmModule);
-  }
-  return object;
+  std::optional<SmallVector<char, 0>> object =
+      emitObject(*agxMachine, llvmModule);
+  if (!object)
+    return getOperation().emitError()
+           << "the AGX target machine cannot emit an object";
+  return std::move(*object);
 #endif
 }
 
@@ -301,13 +304,9 @@ AIRTargetAttrImpl::createObject(Attribute attribute, Operation *module,
   gpu::CompilationTarget format = options.getCompilationTarget();
   DictionaryAttr objectProps;
   Builder builder(attribute.getContext());
-  SmallVector<NamedAttribute> properties;
   if (format == gpu::CompilationTarget::Assembly)
-    properties.push_back(
+    objectProps = builder.getDictionaryAttr(
         builder.getNamedAttr("O", builder.getI32IntegerAttr(target.getO())));
-
-  if (!properties.empty())
-    objectProps = builder.getDictionaryAttr(properties);
 
   return builder.getAttr<gpu::ObjectAttr>(
       attribute, format,

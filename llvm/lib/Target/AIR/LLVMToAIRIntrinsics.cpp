@@ -8,6 +8,7 @@
 
 #include "LLVMToAIRIntrinsics.h"
 #include "AIR.h"
+#include "AIRFunctionTable.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
@@ -22,19 +23,6 @@
 using namespace llvm;
 
 #define DEBUG_TYPE "air-llvm-to-air-intrinsics"
-
-namespace {
-// Layout must match the struct emitted by -gen-searchable-tables for the
-// AIRFunction class in AIRIntrinsicMappings.td.
-struct AIRFunction {
-  StringTable::Offset LLVMName;
-  StringTable::Offset AIRName;
-  uint8_t Signedness;
-  bool HasFast;
-  uint8_t NumArgs;
-  bool Invertible;
-};
-} // namespace
 
 namespace {
 #define GET_AIRFunctions_IMPL
@@ -156,21 +144,5 @@ static bool llvmToAIRIntrinsics(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses LLVMToAIRIntrinsicsPass::run(Module &M,
-                                                    ModuleAnalysisManager &AM) {
-  return llvmToAIRIntrinsics(M) ? PreservedAnalyses::none()
-                                : PreservedAnalyses::all();
-}
-
-bool LLVMToAIRIntrinsicsLegacy::runOnModule(Module &M) {
-  return llvmToAIRIntrinsics(M);
-}
-
-char LLVMToAIRIntrinsicsLegacy::ID = 0;
-
-INITIALIZE_PASS(LLVMToAIRIntrinsicsLegacy, DEBUG_TYPE,
-                "AIR Lower LLVM Intrinsics to AIR", false, false)
-
-ModulePass *llvm::createLLVMToAIRIntrinsicsLegacyPass() {
-  return new LLVMToAIRIntrinsicsLegacy();
-}
+AIR_DEFINE_MODULE_PASS(LLVMToAIRIntrinsics, llvmToAIRIntrinsics,
+                       "AIR Lower LLVM Intrinsics to AIR")

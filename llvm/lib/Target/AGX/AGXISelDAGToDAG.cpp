@@ -16,7 +16,10 @@
 #include "AGXSubtarget.h"
 #include "AGXTargetMachine.h"
 #include "MCTargetDesc/AGXMCTargetDesc.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/CodeGen/FunctionLoweringInfo.h"
 #include "llvm/CodeGen/SelectionDAGISel.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/IntrinsicsAGX.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/KnownBits.h"
@@ -31,6 +34,10 @@ namespace {
 
 class AGXDAGToDAGISel : public SelectionDAGISel {
   const AGXSubtarget *Subtarget = nullptr;
+  // The function's loops, for patterns that pay only where a value they
+  // need is hoisted out of one (L15-E559).
+  std::unique_ptr<DominatorTree> DT;
+  std::unique_ptr<LoopInfo> Loops;
 
 public:
   AGXDAGToDAGISel() = delete;
@@ -38,8 +45,34 @@ public:
 
   bool runOnMachineFunction(MachineFunction &MF) override {
     Subtarget = &MF.getSubtarget<AGXSubtarget>();
-    return SelectionDAGISel::runOnMachineFunction(MF);
+    Function &F = const_cast<Function &>(MF.getFunction());
+    DT = std::make_unique<DominatorTree>(F);
+    Loops = std::make_unique<LoopInfo>(*DT);
+    bool Changed = SelectionDAGISel::runOnMachineFunction(MF);
+    Loops.reset();
+    DT.reset();
+    return Changed;
   }
+
+  /// Whether the block being selected is in a loop.
+  bool inLoop() const {
+    const BasicBlock *BB = FuncInfo->MBB ? FuncInfo->MBB->getBasicBlock()
+                                         : nullptr;
+    return Loops && BB && Loops->getLoopFor(BB);
+  }
+
+  // The block's 32-bit shifts left by 16 (each, as a zero half carried
+  // through a loop, holds a register across it).
+  unsigned NumShl16 = 0;
+  void PreprocessISelDAG() override {
+    NumShl16 = 0;
+    for (SDNode &N : CurDAG->allnodes())
+      if (N.getOpcode() == ISD::SHL && N.getValueType(0) == MVT::i32)
+        if (auto *C = dyn_cast<ConstantSDNode>(N.getOperand(1));
+            C && C->getZExtValue() == 16)
+          ++NumShl16;
+  }
+  bool fewShl16() const;
 
 private:
 #include "AGXGenDAGISel.inc"
@@ -47,9 +80,18 @@ private:
   void Select(SDNode *N) override;
   bool trySelectShift64(SDNode *N);
   bool trySelectFieldInsert(SDNode *N);
+  bool trySelectFieldBase(SDNode *N);
 
   SDValue getI32Imm(uint64_t Imm, const SDLoc &DL) {
     return CurDAG->getTargetConstant(Imm, DL, MVT::i32);
+  }
+
+  /// Lo and Hi as the sub0 and sub1 of one register of class RC.
+  SDNode *getRegPair(unsigned RC, SDValue Lo, SDValue Hi, MVT VT,
+                     const SDLoc &DL) {
+    SDValue Ops[] = {getI32Imm(RC, DL), Lo, getI32Imm(AGX::sub0, DL), Hi,
+                     getI32Imm(AGX::sub1, DL)};
+    return CurDAG->getMachineNode(TargetOpcode::REG_SEQUENCE, DL, VT, Ops);
   }
 
   // Complex patterns.
@@ -95,6 +137,15 @@ private:
   void selectTextureSample(SDNode *N);
 };
 
+static cl::opt<unsigned> AGXShl16HalvesMax(
+    "agx-shl16-halves-max", cl::init(4), cl::Hidden,
+    cl::desc("Shifts left by 16 a loop block may have for them to be a zero "
+             "half carried through the loop (more: bfi)"));
+
+bool AGXDAGToDAGISel::fewShl16() const {
+  return NumShl16 <= AGXShl16HalvesMax;
+}
+
 class AGXDAGToDAGISelLegacy : public SelectionDAGISelLegacy {
 public:
   static char ID;
@@ -118,6 +169,38 @@ void AGXDAGToDAGISel::Select(SDNode *N) {
     return;
   }
   switch (N->getOpcode()) {
+  case ISD::FREEZE: {
+    // A freeze is a COPY (SelectionDAGISel), which keeps MachineCSE from
+    // merging selects of the value and of its bitcast. The result of a
+    // SIMD-group operation (convergent: a shuffle, ballot, reduction or
+    // scan) or of a load is one fixed value in its register, never folded
+    // into or rematerialized at its users: freeze it by using it. Not for
+    // nodes that patterns fold into each user (a compare into a select),
+    // which would read an undef operand again at each, nor for an undef or
+    // a register from another block (an IMPLICIT_DEF).
+    SDValue V = N->getOperand(0);
+    while (V.getOpcode() == ISD::BITCAST)
+      V = V.getOperand(0);
+    bool Fixed = V.getOpcode() == ISD::LOAD;
+    if (V.getOpcode() == ISD::INTRINSIC_WO_CHAIN) {
+      Fixed = AGX::isLaneShuffle(V.getConstantOperandVal(0));
+      switch (V.getConstantOperandVal(0)) {
+      case Intrinsic::agx_simd_ballot:
+      case Intrinsic::agx_quad_ballot:
+      case Intrinsic::agx_simd_reduce:
+      case Intrinsic::agx_simd_prefix:
+      case Intrinsic::agx_quad_reduce:
+      case Intrinsic::agx_quad_prefix:
+        Fixed = true;
+      }
+    }
+    if (Fixed) {
+      ReplaceUses(SDValue(N, 0), N->getOperand(0));
+      CurDAG->RemoveDeadNode(N);
+      return;
+    }
+    break;
+  }
   case AGXISD::CALL: {
     SDLoc DL(N);
     // Mesa's push_exec r0l, 2 is if_fcmp r0l, eq, 0.0, 0.0, 2.
@@ -175,24 +258,20 @@ void AGXDAGToDAGISel::Select(SDNode *N) {
     return selectVectorStore(N, N->getNumOperands() - 2);
   case AGXISD::TEXTURE_SAMPLE:
     return selectTextureSample(N);
-  case ISD::BUILD_PAIR: {
-    SDLoc DL(N);
-    SDValue Ops[] = {
-        CurDAG->getTargetConstant(AGX::GPR64RegClassID, DL, MVT::i32),
-        N->getOperand(0), CurDAG->getTargetConstant(AGX::sub0, DL, MVT::i32),
-        N->getOperand(1), CurDAG->getTargetConstant(AGX::sub1, DL, MVT::i32)};
-    ReplaceNode(N, CurDAG->getMachineNode(TargetOpcode::REG_SEQUENCE, DL,
-                                          MVT::i64, Ops));
+  case ISD::BUILD_PAIR:
+    ReplaceNode(N, getRegPair(AGX::GPR64RegClassID, N->getOperand(0),
+                              N->getOperand(1), MVT::i64, SDLoc(N)));
     return;
-  }
   case ISD::SHL:
   case ISD::SRL:
   case ISD::SRA:
     // Shifts of extended 32-bit values by up to 4 are selected as iadd by
-    // the generated matcher.
+    // the generated matcher (its patterns take only i32 sources: an extended
+    // i16 is split like any other 64-bit value).
     if (N->getOpcode() == ISD::SHL &&
         (N->getOperand(0).getOpcode() == ISD::ZERO_EXTEND ||
          N->getOperand(0).getOpcode() == ISD::SIGN_EXTEND) &&
+        N->getOperand(0).getOperand(0).getValueType() == MVT::i32 &&
         isa<ConstantSDNode>(N->getOperand(1)) &&
         N->getConstantOperandVal(1) <= 4)
       break;
@@ -201,6 +280,8 @@ void AGXDAGToDAGISel::Select(SDNode *N) {
     break;
   case ISD::OR:
     if (trySelectFieldInsert(N))
+      return;
+    if (trySelectFieldBase(N))
       return;
     break;
   default:
@@ -238,6 +319,59 @@ bool AGXDAGToDAGISel::trySelectFieldInsert(SDNode *N) {
                        AGX::BFI_I32, DL, MVT::i32,
                        {Zero, And.getOperand(0), Zero, getI32Imm(C >> Shift, DL),
                         Zero, getI32Imm(Shift, DL), getI32Imm(Width, DL)}));
+    return true;
+  }
+  return false;
+}
+
+/// A field of x, x >> s or (x >> s) & m (or x & m), in the bits a constant
+/// c leaves clear, f | c: one bfeil with c as its base, the field as wide as
+/// its known bits allow, instead of the extract and an or (a q4_0 block's
+/// nibble under the bits of 1024 as a half: L15-E630).
+bool AGXDAGToDAGISel::trySelectFieldBase(SDNode *N) {
+  EVT VT = N->getValueType(0);
+  if (!AGX::fieldBase16() || (VT != MVT::i16 && VT != MVT::i32))
+    return false;
+  unsigned Bits = VT.getSizeInBits();
+  for (unsigned I = 0; I < 2; ++I) {
+    SDValue F = N->getOperand(I);
+    auto *CN = dyn_cast<ConstantSDNode>(N->getOperand(1 - I));
+    if (!CN || !F.hasOneUse())
+      continue;
+    SDValue X = F;
+    bool Masked = false;
+    if (X.getOpcode() == ISD::AND) {
+      auto *M = dyn_cast<ConstantSDNode>(X.getOperand(1));
+      if (!M || !isMask_64(M->getZExtValue()))
+        continue;
+      Masked = true;
+      X = X.getOperand(0);
+    }
+    uint64_t Shift = 0;
+    if (X.getOpcode() == ISD::SRL) {
+      auto *SC = dyn_cast<ConstantSDNode>(X.getOperand(1));
+      if (!SC || SC->getZExtValue() == 0 || SC->getZExtValue() >= Bits ||
+          (Masked && !X.hasOneUse()))
+        continue;
+      Shift = SC->getZExtValue();
+      X = X.getOperand(0);
+    } else if (!Masked) {
+      continue;
+    }
+    KnownBits KB = CurDAG->computeKnownBits(F);
+    unsigned Width = Bits - KB.countMinLeadingZeros();
+    uint64_t C = CN->getZExtValue();
+    if (Width == 0 || Width + Shift > Bits ||
+        (C & maskTrailingOnes<uint64_t>(Width)))
+      continue;
+    SDLoc DL(N);
+    SDValue Zero = getI32Imm(0, DL);
+    unsigned Opc = VT == MVT::i16 ? AGX::BFEIL_I16 : AGX::BFEIL_I32;
+    ReplaceNode(N, CurDAG->getMachineNode(
+                       Opc, DL, VT,
+                       {Zero, CurDAG->getConstant(C, DL, VT), Zero, X, Zero,
+                        getI32Imm(Shift, DL),
+                        getI32Imm(Width == Bits ? 0 : Width, DL)}));
     return true;
   }
   return false;
@@ -433,12 +567,8 @@ void AGXDAGToDAGISel::selectTextureSample(SDNode *N) {
   SDValue C = N->getOperand(3);
   unsigned Opc = AGX::TEXTURE_SAMPLE_1D;
   if (Dim == 2) {
-    SDValue Seq[] = {
-        CurDAG->getTargetConstant(AGX::GPR32x2RegClassID, DL, MVT::i32), C,
-        CurDAG->getTargetConstant(AGX::sub0, DL, MVT::i32), N->getOperand(4),
-        CurDAG->getTargetConstant(AGX::sub1, DL, MVT::i32)};
-    C = SDValue(CurDAG->getMachineNode(TargetOpcode::REG_SEQUENCE, DL,
-                                       MVT::Untyped, Seq),
+    C = SDValue(getRegPair(AGX::GPR32x2RegClassID, C, N->getOperand(4),
+                           MVT::Untyped, DL),
                 0);
     Opc = AGX::TEXTURE_SAMPLE_2D;
   }
@@ -456,14 +586,11 @@ void AGXDAGToDAGISel::selectTextureSample(SDNode *N) {
 
 /// Integer immediates 0-255 are encoded in the instruction.
 bool AGXDAGToDAGISel::SelectIntSrc(SDValue N, SDValue &Src) {
-  if (auto *C = dyn_cast<ConstantSDNode>(N)) {
-    if (C->getZExtValue() <= 0xff) {
-      Src = CurDAG->getTargetConstant(C->getZExtValue(), SDLoc(N),
-                                      N.getValueType());
-      return true;
-    }
-  }
-  Src = N;
+  if (auto *C = dyn_cast<ConstantSDNode>(N); C && C->getZExtValue() <= 0xff)
+    Src = CurDAG->getTargetConstant(C->getZExtValue(), SDLoc(N),
+                                    N.getValueType());
+  else
+    Src = N;
   return true;
 }
 
@@ -517,6 +644,26 @@ bool AGXDAGToDAGISel::SelectExt16Src(SDValue N, SDValue &Src, SDValue &Mods) {
 /// (sext / zext of an i16), or a 32-bit such value extended the same way.
 bool AGXDAGToDAGISel::SelectExt16Src64(SDValue N, SDValue &Src, SDValue &Mods) {
   unsigned Opc = N.getOpcode();
+  // The low 16 bits of an extended 32-bit value, sign or zero extended in
+  // place (a lane of a vector of 64-bit lanes loaded as 32-bit lanes): the
+  // 32-bit value's low half.
+  bool InReg = Opc == ISD::SIGN_EXTEND_INREG &&
+               cast<VTSDNode>(N.getOperand(1))->getVT() == MVT::i16;
+  bool Mask = Opc == ISD::AND && isa<ConstantSDNode>(N.getOperand(1)) &&
+              N.getConstantOperandVal(1) == 0xffff;
+  if (InReg || Mask) {
+    SDValue E = N.getOperand(0);
+    unsigned EOpc = E.getOpcode();
+    if ((EOpc != ISD::ANY_EXTEND && EOpc != ISD::ZERO_EXTEND &&
+         EOpc != ISD::SIGN_EXTEND) ||
+        E.getOperand(0).getValueType() != MVT::i32)
+      return false;
+    SDLoc DL(N);
+    Src = CurDAG->getTargetExtractSubreg(AGX::lo16, DL, MVT::i16,
+                                         E.getOperand(0));
+    Mods = getI32Imm(InReg ? AGX::SRC_MOD_SX : 0, DL);
+    return true;
+  }
   // A pair with a zero high word: the low word zero-extended.
   if (Opc == ISD::BUILD_PAIR && isNullConstant(N.getOperand(1)))
     Opc = ISD::ZERO_EXTEND;
@@ -536,6 +683,11 @@ bool AGXDAGToDAGISel::SelectExt16Src64(SDValue N, SDValue &Src, SDValue &Mods) {
   bool InnerSX = cast<ConstantSDNode>(Mods)->getZExtValue() & AGX::SRC_MOD_SX;
   return Opc == ISD::SIGN_EXTEND || !InnerSX;
 }
+
+static cl::opt<bool> AGXNegConstantModifiers(
+    "agx-neg-constant-modifiers", cl::init(true), cl::Hidden,
+    cl::desc("A negative floating point constant source is its magnitude "
+             "with the neg modifier"));
 
 /// Floating point sources fold neg and abs into modifiers, and constants
 /// representable as 8-bit floats into the instruction.
@@ -575,6 +727,31 @@ bool AGXDAGToDAGISel::SelectFPSrc(SDValue N, SDValue &Src, SDValue &Mods) {
         Mods = getI32Imm(0, DL);
         return true;
       }
+    }
+    // A negative constant whose magnitude the block also uses is that
+    // negated by the modifier: c and -c share one register (exp's t + 1.5 2^23 - 1.5 2^23, L15-E469).
+    if (AGXNegConstantModifiers && !(M & AGX::SRC_MOD_ABS) &&
+        C->getValueAPF().isNegative() && C->getValueAPF().isFiniteNonZero() &&
+        (N.getValueType() == MVT::f32 || N.getValueType() == MVT::f16 ||
+         N.getValueType() == MVT::bf16)) {
+      APFloat Mag = C->getValueAPF();
+      Mag.clearSign();
+      EVT VT = N.getValueType();
+      // only where the block uses the magnitude itself
+      SDValue Pos = CurDAG->getConstantFP(Mag, DL, VT);
+      if (Pos->use_empty()) {
+        CurDAG->RemoveDeadNode(Pos.getNode());
+        Src = N;
+        Mods = getI32Imm(M, DL);
+        return true;
+      }
+      Src = SDValue(CurDAG->getMachineNode(
+                        VT == MVT::f32 ? AGX::MOV_IMM32 : AGX::MOV_IMM16, DL, VT,
+                        CurDAG->getTargetConstant(
+                            Mag.bitcastToAPInt().getZExtValue(), DL, MVT::i32)),
+                    0);
+      Mods = getI32Imm(M ^ AGX::SRC_MOD_NEG, DL);
+      return true;
     }
   }
 
@@ -663,19 +840,10 @@ bool AGXDAGToDAGISel::trySelectShift64(SDNode *N) {
   default:
     return false;
   }
-  SDValue Ops[] = {
-      CurDAG->getTargetConstant(AGX::GPR64RegClassID, DL, MVT::i32), NewLo,
-      CurDAG->getTargetConstant(AGX::sub0, DL, MVT::i32), NewHi,
-      CurDAG->getTargetConstant(AGX::sub1, DL, MVT::i32)};
-  ReplaceNode(N, CurDAG->getMachineNode(TargetOpcode::REG_SEQUENCE, DL,
-                                        MVT::i64, Ops));
+  ReplaceNode(N,
+              getRegPair(AGX::GPR64RegClassID, NewLo, NewHi, MVT::i64, DL));
   return true;
 }
-
-static cl::opt<bool> KnownHighZeroIndices(
-    "agx-known-high-zero-indices", cl::init(true), cl::Hidden,
-    cl::desc("A 64-bit device address index whose high word is known zero "
-             "is the index register of its low word"));
 
 /// Device addresses are base + (index << (log2(element size) + shift)), with
 /// a 32-bit index that is zero or sign extended, or a signed 16-bit
@@ -696,6 +864,19 @@ bool AGXDAGToDAGISel::SelectDeviceAddr(SDValue Addr, unsigned ElemLog2,
       // Constant byte offset.
       if (auto *C = dyn_cast<ConstantSDNode>(O)) {
         int64_t Off = C->getSExtValue();
+        // (b + c1) + c2 with b + c1 used elsewhere too (the combiner folds
+        // only a single use): b and c1 + c2, without the 64-bit add for
+        // this access.
+        while ((B.getOpcode() == ISD::ADD ||
+                (B.getOpcode() == ISD::OR && B->getFlags().hasDisjoint())) &&
+               isa<ConstantSDNode>(B.getOperand(1))) {
+          int64_t Sum = Off + B.getConstantOperandAPInt(1).getSExtValue();
+          if (Sum % (int64_t(1) << ElemLog2) != 0 ||
+              !isInt<16>(Sum >> ElemLog2))
+            break;
+          Off = Sum;
+          B = B.getOperand(0);
+        }
         if (Off % (int64_t(1) << ElemLog2) == 0 &&
             isInt<16>(Off >> ElemLog2)) {
           Base = B;
@@ -707,6 +888,8 @@ bool AGXDAGToDAGISel::SelectDeviceAddr(SDValue Addr, unsigned ElemLog2,
 
       // Scaled, extended 32-bit index.
       unsigned Scale = 0;
+      // (set where the extension is outside the scaling: the 32-bit index)
+      SDValue Inner;
       if (O.getOpcode() == ISD::SHL) {
         auto *C = dyn_cast<ConstantSDNode>(O.getOperand(1));
         if (!C)
@@ -719,19 +902,41 @@ bool AGXDAGToDAGISel::SelectDeviceAddr(SDValue Addr, unsigned ElemLog2,
           continue;
         Scale = Log2_64(C->getZExtValue());
         O = O.getOperand(0);
+      } else if ((O.getOpcode() == ISD::ZERO_EXTEND ||
+                  O.getOpcode() == ISD::SIGN_EXTEND) &&
+                 O.getOperand(0).getValueType() == MVT::i32 &&
+                 (O.getOperand(0).getOpcode() == ISD::SHL ||
+                  O.getOperand(0).getOpcode() == ISD::MUL)) {
+        // zext(x << c) is zext(x) << c where the shift wraps no unsigned
+        // value (nuw), sext(x << c) is sext(x) << c where it wraps no signed
+        // one (nsw): the form -O3 leaves of an index scaled in 32 bits
+        // (InstCombine's shl nuw nsw of a bounded thread position).
+        SDValue Sh = O.getOperand(0);
+        bool ZExt = O.getOpcode() == ISD::ZERO_EXTEND;
+        auto *C = dyn_cast<ConstantSDNode>(Sh.getOperand(1));
+        SDNodeFlags F = Sh->getFlags();
+        if (C && (ZExt ? F.hasNoUnsignedWrap() : F.hasNoSignedWrap())) {
+          uint64_t V = C->getZExtValue();
+          bool IsShl = Sh.getOpcode() == ISD::SHL;
+          if ((IsShl && V < 32) || (!IsShl && isPowerOf2_64(V))) {
+            Scale = IsShl ? V : Log2_64(V);
+            Inner = Sh.getOperand(0);
+          }
+        }
       }
       // The shift field is 0 to 2: applegpu notes that 3 may act as 2.
       if (Scale < ElemLog2 || Scale > ElemLog2 + 2)
         continue;
       bool IsSExt = O.getOpcode() == ISD::SIGN_EXTEND;
       SDValue I32;
-      if ((IsSExt || O.getOpcode() == ISD::ZERO_EXTEND) &&
+      if (Inner)
+        I32 = Inner;
+      else if ((IsSExt || O.getOpcode() == ISD::ZERO_EXTEND) &&
           O.getOperand(0).getValueType() == MVT::i32)
         I32 = O.getOperand(0);
       // A 64-bit index whose high word is known zero (a zero-extending load
       // of a byte, a masked value) is its low word unsigned.
-      else if (KnownHighZeroIndices && O.getValueType() == MVT::i64 &&
-               !isa<ConstantSDNode>(O) &&
+      else if (O.getValueType() == MVT::i64 && !isa<ConstantSDNode>(O) &&
                CurDAG->computeKnownBits(O).countMinLeadingZeros() >= 32)
         I32 = CurDAG->getTargetExtractSubreg(AGX::sub0, DL, MVT::i32, O);
       else
@@ -800,13 +1005,17 @@ bool AGXDAGToDAGISel::SelectDeviceAddr32Via16(SDValue Addr, SDValue &Base,
 bool AGXDAGToDAGISel::SelectLocalAddr(SDValue Addr, SDValue &Base,
                                       SDValue &Index, unsigned Unit) {
   SDLoc DL(Addr);
+  // (a constant zero base is the immediate)
+  auto Half = [&](SDValue B) {
+    return isNullConstant(B)
+               ? CurDAG->getTargetConstant(0, DL, MVT::i16)
+               : CurDAG->getTargetExtractSubreg(AGX::lo16, DL, MVT::i16, B);
+  };
   if (CurDAG->isBaseWithConstantOffset(Addr)) {
     int64_t Offset = cast<ConstantSDNode>(Addr.getOperand(1))->getSExtValue();
     SDValue B = Addr.getOperand(0);
     if (Offset > 0 && Offset % Unit == 0 && isUInt<15>(Offset / Unit)) {
-      Base = isNullConstant(B)
-                 ? CurDAG->getTargetConstant(0, DL, MVT::i16)
-                 : CurDAG->getTargetExtractSubreg(AGX::lo16, DL, MVT::i16, B);
+      Base = Half(B);
       Index = CurDAG->getTargetConstant(Offset / Unit, DL, MVT::i16);
       return true;
     }
@@ -823,10 +1032,7 @@ bool AGXDAGToDAGISel::SelectLocalAddr(SDValue Addr, SDValue &Base,
       }
     }
   }
-  if (isNullConstant(Addr))
-    Base = CurDAG->getTargetConstant(0, DL, MVT::i16);
-  else
-    Base = CurDAG->getTargetExtractSubreg(AGX::lo16, DL, MVT::i16, Addr);
+  Base = Half(Addr);
   Index = CurDAG->getTargetConstant(0, DL, MVT::i16);
   return true;
 }
@@ -839,11 +1045,10 @@ bool AGXDAGToDAGISel::SelectStackAddr(SDValue Addr, SDValue &Offset) {
     Offset = CurDAG->getTargetFrameIndex(FI->getIndex(), MVT::i32);
     return true;
   }
-  if (auto *C = dyn_cast<ConstantSDNode>(Addr)) {
-    if (isInt<16>(C->getSExtValue())) {
-      Offset = CurDAG->getTargetConstant(C->getSExtValue(), DL, MVT::i32);
-      return true;
-    }
+  if (auto *C = dyn_cast<ConstantSDNode>(Addr);
+      C && isInt<16>(C->getSExtValue())) {
+    Offset = CurDAG->getTargetConstant(C->getSExtValue(), DL, MVT::i32);
+    return true;
   }
   Offset = Addr;
   return true;

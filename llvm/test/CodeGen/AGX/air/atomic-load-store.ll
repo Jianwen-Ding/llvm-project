@@ -1,29 +1,49 @@
-; AIR's atomic loads and stores (what the AIR writer makes of LLVM's atomic
-; loads and stores) become atomic loads and stores again.
+; MSL's atomic_load_explicit and atomic_store_explicit, as AIR calls them
+; (air.atomic.<space>.load / store: pointer, [value,] order, scope, volatile),
+; are atomic loads and stores of their order and scope. Device scope is
+; syncscope("device"): coherent among the GPU's threads, not with the host
+; (Metal makes nothing of a dispatch host-coherent before it completes), so the
+; volatile ones are device atomics, without the host's coherent accesses and
+; their barriers.
 ; RUN: opt -mtriple=agx -passes=agx-lower-air -S %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14g %s -o /dev/null
-
-target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+; RUN: llc -mtriple=agx -mcpu=agx-g14g %s -o - | FileCheck %s --check-prefix=ASM
 
 ; CHECK-LABEL: define agx_kernel void @k(
-; CHECK: load atomic volatile i32, ptr addrspace(1) %p monotonic, align 4
-; CHECK: load atomic volatile float, ptr addrspace(1) %q monotonic, align 4
-; CHECK: store atomic volatile i32 %v, ptr addrspace(1) %p monotonic, align 4
-; CHECK: store atomic volatile float %f, ptr addrspace(1) %q monotonic, align 4
-define void @k(ptr addrspace(1) %p, ptr addrspace(1) %q) {
-  %v = call i32 @air.atomic.global.load.i32(ptr addrspace(1) %p, i32 0, i32 2, i1 true)
-  %f = call float @air.atomic.global.load.f32(ptr addrspace(1) %q, i32 0, i32 2, i1 true)
-  call void @air.atomic.global.store.i32(ptr addrspace(1) %p, i32 %v, i32 0, i32 2, i1 true)
-  call void @air.atomic.global.store.f32(ptr addrspace(1) %q, float %f, i32 0, i32 2, i1 true)
+; CHECK: %a = load atomic volatile i32, ptr addrspace(1) %in syncscope("device") monotonic, align 4
+; CHECK: store atomic volatile i32 %a, ptr addrspace(1) %out syncscope("device") release, align 4
+; CHECK: %b = load atomic float, ptr addrspace(1) %in syncscope("device") acquire, align 4
+; CHECK: store atomic float %b, ptr addrspace(1) %out syncscope("device") monotonic, align 4
+; CHECK: %c = load atomic volatile i32, ptr addrspace(3) @k.tg syncscope("workgroup") acquire, align 4
+; CHECK: store atomic volatile i32 %c, ptr addrspace(3) @k.tg syncscope("workgroup") monotonic, align 4
+; CHECK-NOT: @air.atomic
+
+; ASM-LABEL: k:
+; ASM-NOT: memory_barrier 3, 1, 9
+; ASM: atomic cmpxchg
+; ASM-NOT: device_load {{.*}}, 3{{$}}
+
+target triple = "air64-apple-macosx14.0.0"
+
+declare i32 @air.atomic.global.load.i32(ptr addrspace(1), i32, i32, i1)
+declare void @air.atomic.global.store.i32(ptr addrspace(1), i32, i32, i32, i1)
+declare float @air.atomic.global.load.f32(ptr addrspace(1), i32, i32, i1)
+declare void @air.atomic.global.store.f32(ptr addrspace(1), float, i32, i32, i1)
+declare i32 @air.atomic.local.load.i32(ptr addrspace(3), i32, i32, i1)
+declare void @air.atomic.local.store.i32(ptr addrspace(3), i32, i32, i32, i1)
+
+define void @k(ptr addrspace(1) %in, ptr addrspace(1) %out, ptr addrspace(3) %tg) {
+  %a = call i32 @air.atomic.global.load.i32(ptr addrspace(1) %in, i32 0, i32 2, i1 true)
+  call void @air.atomic.global.store.i32(ptr addrspace(1) %out, i32 %a, i32 3, i32 2, i1 true)
+  ; acq_rel: a load acquires, a store (of acquire) does neither.
+  %b = call float @air.atomic.global.load.f32(ptr addrspace(1) %in, i32 4, i32 2, i1 false)
+  call void @air.atomic.global.store.f32(ptr addrspace(1) %out, float %b, i32 2, i32 2, i1 false)
+  %c = call i32 @air.atomic.local.load.i32(ptr addrspace(3) %tg, i32 2, i32 1, i1 true)
+  call void @air.atomic.local.store.i32(ptr addrspace(3) %tg, i32 %c, i32 0, i32 1, i1 true)
   ret void
 }
 
-declare i32 @air.atomic.global.load.i32(ptr addrspace(1), i32, i32, i1)
-declare float @air.atomic.global.load.f32(ptr addrspace(1), i32, i32, i1)
-declare void @air.atomic.global.store.i32(ptr addrspace(1), i32, i32, i32, i1)
-declare void @air.atomic.global.store.f32(ptr addrspace(1), float, i32, i32, i1)
-
 !air.kernel = !{!0}
-!0 = !{ptr @k, !{}, !{!1, !2}}
-!1 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"p"}
-!2 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"q"}
+!0 = !{ptr @k, !{}, !{!1, !2, !3}}
+!1 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"in"}
+!2 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"out"}
+!3 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 3, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"int", !"air.arg_name", !"tg"}

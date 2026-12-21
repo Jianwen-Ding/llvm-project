@@ -63,8 +63,7 @@ void lowerVectorPointerToInt(Module &M) {
       auto *PVT = cast<FixedVectorType>(V->getType());
       if (isa<UndefValue>(V))
         return UndefValue::get(intVecTy(PVT));
-      if (isa<ConstantAggregateZero>(V) ||
-          (isa<Constant>(V) && cast<Constant>(V)->isNullValue()))
+      if (isa<Constant>(V) && cast<Constant>(V)->isNullValue())
         return ConstantAggregateZero::get(intVecTy(PVT));
 
       return B.CreatePtrToInt(V, intVecTy(PVT));
@@ -186,12 +185,9 @@ void lowerVectorPointerToInt(Module &M) {
       }
     }
 
-    for (Instruction *I : reverse(PtrVecDefs)) {
-      if (!IntOf.count(I))
-        continue;
-      if (!I->use_empty())
+    for (Instruction *I : reverse(PtrVecDefs))
+      if (IntOf.count(I) && !I->use_empty())
         I->replaceAllUsesWith(UndefValue::get(I->getType()));
-    }
 
     SmallVector<Instruction *, 8> Dead;
     for (auto &BB : F)

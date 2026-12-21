@@ -47,20 +47,25 @@ unsigned llvm::agxEstimatePressure(const Function &F) {
     return isa<Instruction>(V) || isa<Argument>(V);
   };
   // Live-in sets by backward dataflow over the blocks.
-  DenseMap<const BasicBlock *, SmallPtrSet<const Value *, 32>> LiveIn;
+  using LiveSet = SmallPtrSet<const Value *, 32>;
+  DenseMap<const BasicBlock *, LiveSet> LiveIn;
+  auto LiveOut = [&](const BasicBlock &BB) {
+    LiveSet Live;
+    for (const BasicBlock *Succ : successors(&BB)) {
+      for (const Value *V : LiveIn[Succ])
+        Live.insert(V);
+      for (const PHINode &P : Succ->phis()) {
+        Live.erase(&P);
+        if (const Value *In = P.getIncomingValueForBlock(&BB); Tracked(In))
+          Live.insert(In);
+      }
+    }
+    return Live;
+  };
   for (bool Changed = true; Changed;) {
     Changed = false;
     for (const BasicBlock &BB : reverse(F)) {
-      SmallPtrSet<const Value *, 32> Live;
-      for (const BasicBlock *Succ : successors(&BB)) {
-        for (const Value *V : LiveIn[Succ])
-          Live.insert(V);
-        for (const PHINode &P : Succ->phis()) {
-          Live.erase(&P);
-          if (const Value *In = P.getIncomingValueForBlock(&BB); Tracked(In))
-            Live.insert(In);
-        }
-      }
+      LiveSet Live = LiveOut(BB);
       for (const Instruction &I : reverse(BB)) {
         Live.erase(&I);
         if (!isa<PHINode>(I))
@@ -77,16 +82,7 @@ unsigned llvm::agxEstimatePressure(const Function &F) {
   }
   unsigned Max = 0;
   for (const BasicBlock &BB : F) {
-    SmallPtrSet<const Value *, 32> Live;
-    for (const BasicBlock *Succ : successors(&BB)) {
-      for (const Value *V : LiveIn[Succ])
-        Live.insert(V);
-      for (const PHINode &P : Succ->phis()) {
-        Live.erase(&P);
-        if (const Value *In = P.getIncomingValueForBlock(&BB); Tracked(In))
-          Live.insert(In);
-      }
-    }
+    LiveSet Live = LiveOut(BB);
     unsigned Cur = 0;
     for (const Value *V : Live)
       Cur += Size(V);
@@ -126,10 +122,100 @@ static cl::opt<unsigned> AGXThreadgroupUnroll(
              "unrolled by, so that its loads can be merged (0: as far as "
              "contiguous loads become 16-byte ones, 1: no unrolling)"));
 
-static cl::opt<unsigned> AGXDeviceUnroll(
-    "agx-device-unroll", cl::init(4), cl::Hidden,
-    cl::desc("Iterations a single-block loop that loads device memory, of a "
-             "constant trip count this divides, is unrolled by (1: none)"));
+/// The factor of DeviceUnroll for loops whose device loads are all of one or
+/// two bytes.
+static constexpr unsigned DeviceUnrollNarrow = 32;
+
+/// The factor of DeviceUnroll for loops that also store to device memory,
+/// where it divides the trip count.
+static constexpr unsigned DeviceUnrollStore = 16;
+
+/// The factor of DeviceUnroll for loops whose device loads all step more than
+/// 64 bytes an iteration, where it divides the trip count.
+static constexpr unsigned DeviceUnrollStrided = 16;
+
+/// Iterations a device-load arg-max / arg-min loop (a carried value selected
+/// on a compare against it, and an index) is unrolled by.
+static constexpr unsigned DeviceUnrollArgMax = 32;
+
+/// Trips times the loop's instructions above which DeviceUnrollFullTrips does
+/// not unroll it whole.
+static constexpr unsigned DeviceUnrollFullMaxSize = 1024;
+
+/// Device-load loops of at most this many trips (not running maxima) unrolled
+/// whole.
+static constexpr unsigned DeviceUnrollFullTrips = 64;
+
+static cl::opt<unsigned> AGXDeviceUnrollTranscendental(
+    "agx-device-unroll-transcendental", cl::init(8), cl::Hidden,
+    cl::desc("Unroll factor of device-load loops with exponentials that no "
+             "other factor takes (0: the default)"));
+
+/// Unroll a light device-load loop of a runtime trip count this many times,
+/// with a remainder loop.
+static constexpr unsigned DeviceUnrollRuntime = 4;
+
+static cl::opt<unsigned> AGXDeviceUnrollRuntimeStrided(
+    "agx-device-unroll-runtime-strided", cl::init(8), cl::Hidden,
+    cl::desc("DeviceUnrollRuntime's factor where its far loads step by "
+             "a runtime stride (not a gather)"));
+
+/// Iterations a runtime-trip loop over a thread's row (contiguous loads, no
+/// stores, light arithmetic) is unrolled by, twice that for one load an
+/// iteration.
+static constexpr unsigned DeviceUnrollRuntimeContiguous = 4;
+
+static cl::opt<unsigned> AGXDeviceUnrollRuntimeThreadgroupAtomicsFactor(
+    "agx-device-unroll-runtime-tg-atomics-factor", cl::init(2), cl::Hidden,
+    cl::desc("The factor of far-load loops with a relaxed threadgroup atomic "
+             "(a histogram's count)"));
+
+static cl::opt<bool> AGXDeviceUnrollRuntimeExpStores(
+    "agx-device-unroll-runtime-exp-stores", cl::init(true), cl::Hidden,
+    cl::desc("DeviceUnrollRuntimeStores also for exponentials"));
+
+/// Blocks an innermost device-load loop with a conditional device store may
+/// have for E187's factors.
+static constexpr unsigned DeviceUnrollBlocks = 3;
+
+/// DeviceUnrollRuntimeStores' factor times this for a column.
+static constexpr unsigned DeviceUnrollRuntimeColumnFactor = 8;
+
+static cl::opt<unsigned> AGXDeviceUnrollRuntimeOwnRowFactor(
+    "agx-device-unroll-runtime-own-row-factor", cl::init(4), cl::Hidden,
+    cl::desc("DeviceUnrollRuntimeStores' factor times this for a row "
+             "of words whose loads are all the thread's own"));
+
+/// agx-device-unroll-runtime-own-row-factor for a row stored in place.
+static constexpr unsigned DeviceUnrollRuntimeInPlaceFactor = 16;
+
+static cl::opt<unsigned> AGXDeviceUnrollRuntimeHeavyFactor(
+    "agx-device-unroll-runtime-heavy-factor", cl::init(2), cl::Hidden,
+    cl::desc("DeviceUnrollRuntimeStores times this for a plain row "
+             "of sines, cosines, exponentials, tanh, square roots or "
+             "divisions (logarithms where it stores nothing)"));
+
+/// Iterations a runtime-trip row loop of word loads and stores and light
+/// arithmetic is unrolled by, with a remainder.
+static constexpr unsigned DeviceUnrollRuntimeStores = 4;
+
+/// Iterations a device-load loop that stores words and loads at most two words
+/// an iteration is unrolled by.
+static constexpr unsigned DeviceUnrollStoreLight = 8;
+
+/// DeviceUnrollStoreLight for a loop of one block.
+static constexpr unsigned DeviceUnrollStoreLightOneBlock = 16;
+
+/// The factor of DeviceUnroll for loops whose device loads step through two
+/// or more pointer bases, without stores, where it divides the trip count.
+static constexpr unsigned DeviceUnrollStreams = 8;
+
+/// DeviceUnrollStreams' factor where every device load is of 8 bytes at most.
+static constexpr unsigned DeviceUnrollStreamsWord = 16;
+
+/// Iterations a single-block loop that loads device memory, of a constant trip
+/// count this divides, is unrolled by.
+static constexpr unsigned DeviceUnroll = 4;
 
 static cl::opt<unsigned> AGXTileFullUnrollThreshold(
     "agx-tile-full-unroll-threshold", cl::init(600), cl::Hidden,
@@ -139,6 +225,8 @@ static cl::opt<unsigned> AGXTileFullUnrollThreshold(
              "file (0: the generic threshold)"));
 
 static bool isThreadVaryingIntrinsic(Intrinsic::ID ID) {
+  if (AGX::isLaneShuffle(ID))
+    return true;
   switch (ID) {
   case Intrinsic::agx_thread_position_in_grid_x:
   case Intrinsic::agx_thread_position_in_grid_y:
@@ -152,14 +240,6 @@ static bool isThreadVaryingIntrinsic(Intrinsic::ID ID) {
   case Intrinsic::agx_active_thread_index_in_simdgroup:
   case Intrinsic::agx_active_thread_index_in_quadgroup:
   case Intrinsic::agx_read_sr:
-  case Intrinsic::agx_simd_shuffle:
-  case Intrinsic::agx_simd_shuffle_xor:
-  case Intrinsic::agx_simd_shuffle_up:
-  case Intrinsic::agx_simd_shuffle_down:
-  case Intrinsic::agx_quad_shuffle:
-  case Intrinsic::agx_quad_shuffle_xor:
-  case Intrinsic::agx_quad_shuffle_up:
-  case Intrinsic::agx_quad_shuffle_down:
   case Intrinsic::agx_simd_prefix:
   case Intrinsic::agx_quad_prefix:
   case Intrinsic::agx_quad_reduce:
@@ -212,22 +292,54 @@ ValueUniformity AGXTTIImpl::getValueUniformity(const Value *V) const {
 // inactive lane is undefined, so the constant is a valid result there too.)
 std::optional<Instruction *>
 AGXTTIImpl::instCombineIntrinsic(InstCombiner &IC, IntrinsicInst &II) const {
-  switch (II.getIntrinsicID()) {
-  case Intrinsic::agx_simd_shuffle:
-  case Intrinsic::agx_simd_shuffle_xor:
-  case Intrinsic::agx_simd_shuffle_up:
-  case Intrinsic::agx_simd_shuffle_down:
-  case Intrinsic::agx_quad_shuffle:
-  case Intrinsic::agx_quad_shuffle_xor:
-  case Intrinsic::agx_quad_shuffle_up:
-  case Intrinsic::agx_quad_shuffle_down:
-    if (isa<Constant>(II.getArgOperand(0)))
-      return IC.replaceInstUsesWith(II, II.getArgOperand(0));
-    break;
-  default:
-    break;
-  }
+  if (AGX::isLaneShuffle(II.getIntrinsicID()) &&
+      isa<Constant>(II.getArgOperand(0)))
+    return IC.replaceInstUsesWith(II, II.getArgOperand(0));
   return std::nullopt;
+}
+
+/// I as a load of device memory, or null.
+static const LoadInst *deviceLoad(const Instruction &I) {
+  auto *LI = dyn_cast<LoadInst>(&I);
+  return LI && LI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS ? LI
+                                                                   : nullptr;
+}
+
+static bool isDeviceStore(const Instruction &I) {
+  auto *SI = dyn_cast<StoreInst>(&I);
+  return SI && SI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS;
+}
+
+/// The one index of G, without its zero or sign extension.
+static const Value *extendedIndex(const GetElementPtrInst *G) {
+  const Value *Idx = G->getOperand(1);
+  if (isa<ZExtInst>(Idx) || isa<SExtInst>(Idx))
+    Idx = cast<CastInst>(Idx)->getOperand(0);
+  return Idx;
+}
+
+static bool isNaNMinMax(Intrinsic::ID ID) {
+  return ID == Intrinsic::maximum || ID == Intrinsic::minimum;
+}
+
+/// maxnum / minnum / maximum / minimum: the min/max the unrolling heuristics
+/// count as light. Not the minimumnum / maximumnum that AGX::isFloatMinMax
+/// also takes, which lowerFMinMaxNum makes a maxnum / minnum and its fix for
+/// zeros of two signs (the heuristics were measured without them).
+static bool isClassicMinMax(Intrinsic::ID ID) {
+  return ID == Intrinsic::maxnum || ID == Intrinsic::minnum || isNaNMinMax(ID);
+}
+
+/// Whether a phi of L's header has an intrinsic call Pred accepts among its
+/// users (a loop-carried maximum / minimum).
+static bool hasCarriedIntrinsic(const Loop *L,
+                                function_ref<bool(Intrinsic::ID)> Pred) {
+  return any_of(L->getHeader()->phis(), [&](const PHINode &P) {
+    return any_of(P.users(), [&](const User *U) {
+      auto *II = dyn_cast<IntrinsicInst>(U);
+      return II && Pred(II->getIntrinsicID());
+    });
+  });
 }
 
 // A threadgroup load costs about the same at any width (one to four 32-bit
@@ -307,33 +419,673 @@ static unsigned contiguousThreadgroupFactor(Loop *L, ScalarEvolution &SE) {
   return Factor;
 }
 
+/// The bytes a device load's address steps each iteration of L, if constant:
+/// an add recurrence of L, or one of the 32-bit index a GEP extends (as
+/// MLIR's linearized indices are, whose additions carry no wrap flags).
+static std::optional<APInt> deviceLoadStride(const LoadInst &LI, const Loop *L,
+                                             ScalarEvolution &SE,
+                                             const DataLayout &DL) {
+  Value *P = const_cast<Value *>(LI.getPointerOperand());
+  const SCEV *X = SE.getSCEV(P);
+  uint64_t Scale = 1;
+  if (auto *G = dyn_cast<GetElementPtrInst>(P); G && G->getNumIndices() == 1) {
+    X = SE.getSCEV(const_cast<Value *>(extendedIndex(G)));
+    Scale = DL.getTypeAllocSize(G->getSourceElementType());
+  }
+  auto *AR = dyn_cast<SCEVAddRecExpr>(X);
+  if (!AR || AR->getLoop() != L)
+    return std::nullopt;
+  auto *Step = dyn_cast<SCEVConstant>(AR->getStepRecurrence(SE));
+  if (!Step)
+    return std::nullopt;
+  return Step->getAPInt().sextOrTrunc(64).abs() * Scale;
+}
+
+/// E187's factor for a single-block loop of Trips iterations that loads
+/// device memory (DeviceLoads), or 0 if it does not: 4, or where the factor
+/// divides the trip count, 16 for loads of one or two bytes (a half or int8
+/// row, an iteration's work small: L15-E234), 16 for a loop that also
+/// stores to device memory (a copy: L15-E235) and 8 for one whose loads all
+/// step more than 64 bytes (a column: L15-E235; 16 costs occupancy there).
+static unsigned deviceUnrollFactor(const Loop *L, ScalarEvolution &SE,
+                                   const DataLayout &DL, unsigned Trips,
+                                   bool &DeviceLoads) {
+  bool Narrow = true, Stores = false, Strided = true, Word = true,
+       DWord = true, Vectors = true, SomeStrided = false, Store32 = true,
+       Light = true;
+  unsigned NumLoads = 0;
+  DeviceLoads = false;
+  // The pointer bases the device loads step through (a dot product's two
+  // rows): L15-E506.
+  SmallPtrSet<const SCEV *, 4> Streams;
+  for (const BasicBlock *BB : L->blocks())
+    for (const Instruction &I : *BB) {
+      if (isDeviceStore(I)) {
+        Stores = true;
+        Store32 &= DL.getTypeStoreSize(getLoadStoreType(&I)) == 4;
+      }
+      // (light arithmetic: no call but a multiply-add, a maximum / minimum
+      // or an absolute value)
+      if (auto *CB = dyn_cast<CallBase>(&I)) {
+        auto *II = dyn_cast<IntrinsicInst>(CB);
+        Intrinsic::ID ID = II ? II->getIntrinsicID() : Intrinsic::not_intrinsic;
+        Light &= AGX::isFMA(ID) || isClassicMinMax(ID) || ID == Intrinsic::fabs;
+      }
+      const LoadInst *LI = deviceLoad(I);
+      if (!LI)
+        continue;
+      DeviceLoads = true;
+      ++NumLoads;
+      TypeSize Size = DL.getTypeStoreSize(LI->getType());
+      Narrow &= Size <= 2;
+      Word &= Size <= 4;
+      DWord &= Size <= 8;
+      Vectors &= LI->getType()->isVectorTy();
+      if (auto *P = dyn_cast<SCEVAddRecExpr>(
+              SE.getSCEV(const_cast<Value *>(LI->getPointerOperand())));
+          P && P->getLoop() == L)
+        Streams.insert(SE.getPointerBase(P));
+      std::optional<APInt> S = deviceLoadStride(*LI, L, SE, DL);
+      bool Far = S && S->ugt(64);
+      Strided &= Far;
+      SomeStrided |= Far;
+    }
+  auto Divides = [&](unsigned F) { return F && Trips >= F && Trips % F == 0; };
+  if (!DeviceLoads)
+    return 0;
+  if (Narrow && Divides(DeviceUnrollNarrow))
+    return DeviceUnrollNarrow;
+  // (a row loop of at most two word loads, word stores and light
+  // arithmetic, 256 trips or more: 16 iterations' loads held 32 registers,
+  // 8 keep the groups, L15-E564; byte stores, three loads, transcendental
+  // or shared-unit work, a column and 128 trips lost at 8)
+  // (16 in one block since E729's word indices: reverse_rows -9.9%,
+  // inplace, row_relu, row_axpy, row_residual -4.7 to -5.3%; a conditional
+  // store's blocks lost, cond_store +9.1%, L15-E749)
+  bool StoreLight = !Narrow && Stores && Store32 && Word && Light &&
+                    !SomeStrided && NumLoads <= 2 && Trips >= 256;
+  if (StoreLight && L->getNumBlocks() == 1 &&
+      Divides(DeviceUnrollStoreLightOneBlock))
+    return DeviceUnrollStoreLightOneBlock;
+  if (StoreLight && Divides(DeviceUnrollStoreLight))
+    return DeviceUnrollStoreLight;
+  if (!Narrow && Stores && Divides(DeviceUnrollStore))
+    return DeviceUnrollStore;
+  if (!Narrow && !Stores && Strided && Divides(DeviceUnrollStrided))
+    return DeviceUnrollStrided;
+  // (a strided load beside contiguous ones: a naive matrix product's column
+  // of B beside A's row, L15-E535)
+  if (!Narrow && !Stores && SomeStrided && Divides(DeviceUnrollStrided))
+    return DeviceUnrollStrided;
+  // Two or more streams (no stores): a dot product's iteration is two loads
+  // and a multiply-add per element, so 4 iterations' loads still leave it
+  // waiting; one stream (a row sum, maximum or softmax) keeps 4.
+  // (loads of a word at most: 16, as their iterations' loads are a fourth
+  // of a 16-byte vector's, L15-E507)
+  // (and of 8 bytes at most: four halves, dot_f16x4 -7.3%, bf16_dot_rows
+  // -6.6%; 16-byte vectors keep 8, dot_vec4 +1.3% at 16, L15-E750)
+  if (!Narrow && !Stores && Streams.size() >= 2 && DWord && Vectors &&
+      Divides(DeviceUnrollStreamsWord))
+    return DeviceUnrollStreamsWord;
+  if (!Narrow && !Stores && Streams.size() >= 2 && Vectors &&
+      Divides(DeviceUnrollStreams))
+    return DeviceUnrollStreams;
+  // An arg-max / arg-min (a carried value chosen by a select on a compare
+  // against it, the index beside it): its compare-selects of 4 iterations
+  // leave it waiting on each 16-byte load; 16 keep 4 in flight
+  // (argmax_rows, L15-E552; a sum's carried adds lost, rowsum +16%); 32
+  // since E729 (argmax_thread -5.6%, argmax_rows -4.9%, L15-E752).
+  if (!Narrow && !Stores &&
+      any_of(L->getHeader()->phis(), [](const PHINode &P) {
+        return any_of(P.users(), [&](const User *U) {
+          auto *Sel = dyn_cast<SelectInst>(U);
+          auto *C = Sel ? dyn_cast<CmpInst>(Sel->getCondition()) : nullptr;
+          // (the compare also selects the index; or, a conditional count
+          // and sum, the value kept where the compare fails: L15-E555)
+          return C && !C->hasOneUse() &&
+                 (C->getOperand(0) == &P || C->getOperand(1) == &P ||
+                  Sel->getTrueValue() == &P || Sel->getFalseValue() == &P);
+        });
+      }) &&
+      Divides(DeviceUnrollArgMax))
+    return DeviceUnrollArgMax;
+  // (a loop of exponentials: their work between the loads takes an unroll
+  // of 8 without the registers that cost groups, online_softmax_vec4,
+  // L15-E542)
+  // (with the constants in uniforms only: their registers held, the
+  // unroll cost more than it hid, online_softmax_vec4 +0.9%)
+  if (AGXDeviceUnrollTranscendental && AGX::uniformConstantsEnabled() &&
+      any_of(L->blocks(), [](const BasicBlock *BB) {
+        return any_of(*BB, [](const Instruction &I) {
+          auto *II = dyn_cast<IntrinsicInst>(&I);
+          return II && (II->getIntrinsicID() == Intrinsic::exp ||
+                        II->getIntrinsicID() == Intrinsic::exp2);
+        });
+      }) &&
+      Divides(AGXDeviceUnrollTranscendental))
+    return AGXDeviceUnrollTranscendental;
+  return DeviceUnroll;
+}
+
+static cl::opt<unsigned> AGXDeviceUnrollTileCopy(
+    "agx-device-unroll-tile-copy", cl::init(8), cl::Hidden,
+    cl::desc("Unroll whole a one-block loop of device loads and threadgroup "
+             "stores of at most this many trips (no constant count; 0: off)"));
+
 void AGXTTIImpl::getUnrollingPreferences(
     Loop *L, ScalarEvolution &SE, TargetTransformInfo::UnrollingPreferences &UP,
     OptimizationRemarkEmitter *ORE) const {
   BaseT::getUnrollingPreferences(L, SE, UP, ORE);
+  // A copy of a tile into threadgroup memory strided by the threads, of a
+  // few trips at most but no constant count (for (c = lane; c < 64; c +=
+  // 32)): unrolled whole, its device loads issue together instead of a wait
+  // each trip (the copies past a thread's count stay behind its exit tests).
+  if (AGXDeviceUnrollTileCopy >= 2 && L->getNumBlocks() == 1 &&
+      !SE.getSmallConstantTripCount(L)) {
+    unsigned Max = SE.getSmallConstantMaxTripCount(L);
+    if (Max >= 2 && Max <= AGXDeviceUnrollTileCopy) {
+      bool DeviceLoads = false, TGStores = false, Other = false;
+      for (const Instruction &I : *L->getHeader()) {
+        if (isa<LoadInst>(I)) {
+          if (AGX::isSimpleDeviceLoad(I))
+            DeviceLoads = true;
+          else
+            Other = true;
+        } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
+          if (SI->isSimple() &&
+              SI->getPointerAddressSpace() == AGX::THREADGROUP_ADDRESS)
+            TGStores = true;
+          else
+            Other = true;
+        } else if (isa<CallBase>(I) || I.mayReadOrWriteMemory() ||
+                   I.mayHaveSideEffects()) {
+          Other = true;
+        }
+      }
+      if (DeviceLoads && TGStores && !Other) {
+        UP.UpperBound = true;
+        UP.MaxUpperBound = std::max(UP.MaxUpperBound, Max);
+        UP.FullUnrollMaxCount = Max;
+        UP.Threshold = std::max(UP.Threshold, 600u);
+        return;
+      }
+    }
+  }
   bool ThreadgroupLoads = any_of(L->blocks(), [](const BasicBlock *BB) {
     return any_of(*BB, [](const Instruction &I) {
       auto *LI = dyn_cast<LoadInst>(&I);
       return LI && LI->getPointerAddressSpace() == AGX::THREADGROUP_ADDRESS;
     });
   });
-  if (!ThreadgroupLoads && L->getNumBlocks() == 1) {
+  // (or a few blocks around a conditional store, y[j] = x[j] where x[j] > t:
+  // its loads one an iteration otherwise, L15-E572)
+  if (!ThreadgroupLoads &&
+      (L->getNumBlocks() == 1 ||
+       (L->isInnermost() && L->getNumBlocks() <= DeviceUnrollBlocks &&
+        any_of(L->blocks(), [&](const BasicBlock *BB) {
+          return BB != L->getHeader() && any_of(*BB, isDeviceStore);
+        })))) {
     // A loop that loads device memory, with a constant trip count the factor
     // divides (no remainder loop: static shapes): unrolled, its loads of
     // several iterations are in flight at once instead of one wait each
     // (L15-E187; runtime trip counts lose, R12 / R20).
-    unsigned F = AGXDeviceUnroll;
     unsigned Trips = SE.getSmallConstantTripCount(L);
-    bool DeviceLoads = any_of(L->blocks(), [](const BasicBlock *BB) {
-      return any_of(*BB, [](const Instruction &I) {
-        auto *LI = dyn_cast<LoadInst>(&I);
-        return LI && LI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS;
-      });
-    });
+    bool DeviceLoads = false;
+    unsigned F = deviceUnrollFactor(L, SE, DL, Trips, DeviceLoads);
+    // A loop-carried maximum / minimum (whose selects
+    // deferredMinMaxReductions rewrites only in a loop) stays a loop: not
+    // unrolled whole, by the factor or LoopUnroll's own full unrolling
+    // (L15-E511).
+    bool MinMax = Trips > 16 && hasCarriedIntrinsic(L, isNaNMinMax);
+    // (Short loops, 16 trips at most, still whole: newk's logsoftmax and
+    // softmax_f16 of 4 lost as loops.)
+    if (MinMax && F >= Trips)
+      F = Trips / 2;
+    // (a short loop, at most 32 trips: whole, so that a later pass over the
+    // same data, also whole, takes its loads' and exponentials' values:
+    // L15-E545, softmax_f32v's third pass)
+    // (not a running maxnum / minnum either: online_softmax_exp2_maxnum lost)
+    bool NumMinMax = hasCarriedIntrinsic(L, isClassicMinMax);
+    // (and not past DeviceUnrollFullMaxSize instructions whole:
+    // a thread's 64-float row softmax, 64 trips, took 2521 machine
+    // instructions, L15-E551)
+    // (nor a row loop that stores, its loads affine and of objects no other
+    // loop of the function loads: whole, alias versioning's loop copy is
+    // lost and each load waits on the stores before it, axpy_c64 112.2
+    // against 80.2 at 4; a gather's loads, which no copy frees, and a
+    // softmax's passes over one row keep it, L15-E611)
+    auto LoneStoreRow = [&]() {
+      bool Stores = false;
+      SmallPtrSet<const Value *, 4> Objects;
+      for (const Instruction &I : *L->getHeader()) {
+        Stores |= isDeviceStore(I);
+        const LoadInst *LI = deviceLoad(I);
+        if (!LI)
+          continue;
+        if (!isa<SCEVAddRecExpr>(SE.getSCEV(const_cast<Value *>(LI->getPointerOperand()))))
+          return false; // a gather
+        Objects.insert(getUnderlyingObject(LI->getPointerOperand()));
+      }
+      if (!Stores)
+        return false;
+      for (const BasicBlock &BB : *L->getHeader()->getParent())
+        if (!L->contains(&BB))
+          for (const Instruction &I : BB)
+            if (auto *LI = dyn_cast<LoadInst>(&I))
+              if (Objects.contains(getUnderlyingObject(LI->getPointerOperand())))
+                return false;
+      return true;
+    };
+    bool StoreRow = DeviceLoads && Trips && F >= 2 && F < Trips &&
+                    LoneStoreRow();
+    if (!MinMax && !NumMinMax && DeviceLoads && Trips &&
+        Trips <= DeviceUnrollFullTrips && F >= 2 && F < Trips &&
+        uint64_t(Trips) * L->getHeader()->size() <= DeviceUnrollFullMaxSize &&
+        !StoreRow)
+      F = Trips;
+
     if (DeviceLoads && F >= 2 && Trips >= F && Trips % F == 0) {
       UP.Partial = true;
       UP.MaxCount = F;
       UP.PartialThreshold = std::max(UP.PartialThreshold, 600u);
+      // (nor LoopUnroll's own whole unrolling of such a row: axpy_c32's 32
+      // trips 60.6 against 56.2 at 16)
+      if (MinMax || StoreRow)
+        UP.FullUnrollMaxCount = F;
+    }
+    // A runtime trip count: a loop of light work per load and no stores
+    // (a matrix product's dot over K) unrolled with a remainder loop, its
+    // loads of several iterations in flight (L15-E536). Loops of
+    // transcendental work hide their loads behind it, and lost (xent_rows).
+    if (!Trips && DeviceLoads) {
+      unsigned Insts = 0, Far = 0;
+      bool Light = true, Gather = false, Exps = false, Other = false;
+      for (const Instruction &I : *L->getHeader()) {
+        ++Insts;
+        if (isa<StoreInst>(I) || (isa<CallBase>(I) && !isa<IntrinsicInst>(I)))
+          Light = false;
+        // (a load that does not step by its own size: a column, a gather;
+        // contiguous loads' unrolled copies (an FIR's taps) only took
+        // registers)
+        if (const LoadInst *LI = deviceLoad(I)) {
+          // (the pointer's step, or its GEP index's, an extended 32-bit one,
+          // times the element's size)
+          auto StepOf = [&](const SCEV *X) -> std::optional<APInt> {
+            auto *AR = dyn_cast<SCEVAddRecExpr>(X);
+            auto *C = AR && AR->getLoop() == L
+                          ? dyn_cast<SCEVConstant>(AR->getStepRecurrence(SE))
+                          : nullptr;
+            if (!C)
+              return std::nullopt;
+            return C->getAPInt().sextOrTrunc(64);
+          };
+          const Value *Ptr = LI->getPointerOperand();
+          std::optional<APInt> Bytes = StepOf(SE.getSCEV(const_cast<Value *>(Ptr)));
+          if (auto *G = dyn_cast<GetElementPtrInst>(Ptr);
+              !Bytes && G && G->getNumIndices() == 1) {
+            if (std::optional<APInt> St = StepOf(
+                    SE.getSCEV(const_cast<Value *>(extendedIndex(G)))))
+              Bytes = *St * DL.getTypeAllocSize(G->getSourceElementType());
+          }
+          Far += !Bytes || Bytes->abs().ugt(DL.getTypeStoreSize(LI->getType()));
+          // (a gather: an address that is no recurrence of the loop at all)
+          if (!Bytes) {
+            const SCEV *PS = SE.getSCEV(const_cast<Value *>(Ptr));
+            bool Rec = isa<SCEVAddRecExpr>(PS);
+            if (auto *G = dyn_cast<GetElementPtrInst>(Ptr);
+                !Rec && G && G->getNumIndices() == 1)
+              Rec = isa<SCEVAddRecExpr>(
+                  SE.getSCEV(const_cast<Value *>(extendedIndex(G))));
+            Gather |= !Rec;
+          }
+        }
+        // (light arithmetic only, and no running maximum / minimum, whose
+        // deferral, L15-E444, wants the loop: the causal / window rows lost)
+        if (auto *II = dyn_cast<IntrinsicInst>(&I))
+          switch (II->getIntrinsicID()) {
+          case Intrinsic::fma:
+          case Intrinsic::fmuladd:
+            break;
+          case Intrinsic::exp:
+          case Intrinsic::exp2:
+            Exps = true;
+            Light = false;
+            break;
+          default:
+            Light = false;
+            Other = true;
+          }
+        if (isa<CallBase>(I) && !isa<IntrinsicInst>(I))
+          Other = true;
+        // (a relaxed threadgroup atomic, a histogram's count, keeps it light:
+        // unrolled with a remainder, its device loads issue together, as they
+        // cannot alias threadgroup memory)
+        if (I.getOpcode() == Instruction::FDiv ||
+            (I.isAtomic() &&
+             !(isa<AtomicRMWInst>(I) &&
+               cast<AtomicRMWInst>(I).getPointerAddressSpace() ==
+                   AGX::THREADGROUP_ADDRESS &&
+               cast<AtomicRMWInst>(I).getOrdering() ==
+                   AtomicOrdering::Monotonic)))
+          Light = false;
+      }
+      // (a column of a runtime length, y[i][c] = f(x[i][c], w[i]): its trip
+      // count does not depend on the thread, as a grid-stride loop's
+      // (n - gid) / grid and a SIMD-group row's (n - lane) / 32 do, L15-E575)
+      auto ThreadFreeTrips = [&]() {
+        const SCEV *BTC = SE.getBackedgeTakenCount(L);
+        if (isa<SCEVCouldNotCompute>(BTC))
+          return false;
+        // (through the values SCEV does not see into, a lane's
+        // (n - 1 - lane) computed before the loop)
+        std::function<bool(const Value *, unsigned)> FromCall =
+            [&](const Value *V, unsigned Depth) {
+              if (isa<CallBase>(V))
+                return true;
+              auto *I = dyn_cast<Instruction>(V);
+              if (!I || Depth > 12)
+                return I != nullptr;
+              return any_of(I->operands(), [&](const Use &U) {
+                return FromCall(U.get(), Depth + 1);
+              });
+            };
+        return !SCEVExprContains(BTC, [&](const SCEV *X) {
+          auto *U = dyn_cast<SCEVUnknown>(X);
+          return U && FromCall(U->getValue(), 0);
+        });
+      };
+      unsigned RowLoads = count_if(*L->getHeader(), deviceLoad);
+      // A row loop that stores (y[j] = f(x[j], w[j])): its contiguous word
+      // accesses, light arithmetic, unrolled with a remainder so that alias
+      // versioning's copy has iterations' loads to issue together
+      // (L15-E565).
+      if (!Light && (!Far || (!Gather && ThreadFreeTrips())) && Insts <= 24 &&
+          all_of(*L->getHeader(), [&](const Instruction &I) {
+            auto Size = [&](Type *Ty) {
+              unsigned B = DL.getTypeStoreSize(Ty);
+              return B <= 4;
+            };
+            if (auto *SI = dyn_cast<StoreInst>(&I))
+              return SI->isSimple() &&
+                     SI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS &&
+                     Size(SI->getValueOperand()->getType());
+            if (auto *LI = dyn_cast<LoadInst>(&I))
+              return LI->isSimple() && Size(LI->getType());
+            if (auto *II = dyn_cast<IntrinsicInst>(&I))
+              return AGX::isFMA(II->getIntrinsicID()) ||
+                     isClassicMinMax(II->getIntrinsicID()) ||
+                     II->getIntrinsicID() == Intrinsic::fabs ||
+                     II->getIntrinsicID() == Intrinsic::roundeven ||
+                     (AGXDeviceUnrollRuntimeExpStores &&
+                      (II->getIntrinsicID() == Intrinsic::exp ||
+                       II->getIntrinsicID() == Intrinsic::exp2)) ||
+                     II->getIntrinsicID() == Intrinsic::tanh ||
+                     II->getIntrinsicID() == Intrinsic::log ||
+                     II->getIntrinsicID() == Intrinsic::log2 ||
+                     II->getIntrinsicID() == Intrinsic::sin ||
+                     II->getIntrinsicID() == Intrinsic::cos ||
+                     II->getIntrinsicID() == Intrinsic::sqrt;
+            return !isa<CallBase>(I) && !I.isAtomic();
+          })) {
+        UP.Partial = UP.Runtime = true;
+        unsigned NumStores =
+            count_if(*L->getHeader(),
+                     [](const Instruction &I) { return isa<StoreInst>(I); });
+        // (4 times that for rows of halves or bytes, as E583's reductions:
+        // quant_dyn 534.0 -> 414.1, widen_dyn 345.6 -> 285.8, hscale_dyn
+        // 410.2 -> 280.6, twice 456.8 / 309.1 / 312.1, 8 times worse
+        // (505.6 / 427.2 / 474.9); a row of floats lost at 8,
+        // row_scale_dyn 453.9 -> 611.5, L15-E599, E600)
+        // (a row of bytes and halves both, int8 into halves or halves into
+        // int8, best at 4: deq_i8_f16_dyn 836.4 against 899.5 at 16 and
+        // 855.2 at 8, q_f16_i8_dyn 834.0 against 898.2 / 972.2, L15-E609)
+        auto HasSize = [&](unsigned B) {
+          return any_of(*L->getHeader(), [&](const Instruction &I) {
+            return (isa<LoadInst>(I) || isa<StoreInst>(I)) &&
+                   DL.getTypeStoreSize(getLoadStoreType(&I)->getScalarType()) ==
+                       B;
+          });
+        };
+        bool BytesAndHalves = HasSize(1) && HasSize(2);
+        bool NarrowRow =
+            !BytesAndHalves &&
+            any_of(*L->getHeader(), [&](const Instruction &I) {
+              return (isa<LoadInst>(I) || isa<StoreInst>(I)) &&
+                     DL.getTypeStoreSize(
+                         getLoadStoreType(&I)->getScalarType()) < 4;
+            });
+        // (and twice for a column, its accesses a row's pitch apart:
+        // col_scale_dyn 533.5 -> 496.7, col_axpy_dyn 662.8 -> 602.4,
+        // col_relu_dyn 602.1 -> 547.4, L15-E602; 4 times since: 473.6,
+        // 573.3, 519.7, L15-E717)
+        bool Column = Far;
+        // (a column's running maximum, no store and every load a column's,
+        // as E603's column sums: col_max_dyn 262.6 -> 245.6, L15-E604)
+        bool ColumnOnly = Column && Far == RowLoads && !NumStores;
+        // (and twice for a row of words whose loads are all the thread's
+        // own: iadd_i32_dyn 408.6 -> 361.0, row_axpy_dyn 585.8 -> 541.7; a
+        // vector every lane reads beside it lost, row_scale_dyn 453.9 ->
+        // 611.5, L15-E609; 4 times since: iadd_i32_dyn 333.7 -> 318.1,
+        // inplace_dyn 317.3 -> 300.2, L15-E717)
+        // (a loop that stores, of light work: a row's logarithms lost,
+        // log_dyn +1.9%, and a reduction of them, entropy_dyn +2.4%)
+        bool OwnRow =
+            !NarrowRow && !BytesAndHalves && !Column && RowLoads && NumStores &&
+            all_of(*L->getHeader(), [&](const Instruction &I) {
+              if (I.getOpcode() == Instruction::FDiv)
+                return false;
+              if (auto *II = dyn_cast<IntrinsicInst>(&I))
+                switch (II->getIntrinsicID()) {
+                case Intrinsic::exp:
+                case Intrinsic::exp2:
+                case Intrinsic::log:
+                case Intrinsic::log2:
+                case Intrinsic::sin:
+                case Intrinsic::cos:
+                case Intrinsic::tanh:
+                case Intrinsic::sqrt:
+                // (a clamp's maximum and minimum: clamp_dyn +0.4%)
+                case Intrinsic::maximum:
+                case Intrinsic::minimum:
+                  return false;
+                default:
+                  break;
+                }
+              const LoadInst *LI = deviceLoad(I);
+              return !LI || AGX::dependsOnThread(LI->getPointerOperand());
+            });
+        // (twice, not E717's 4 times, with two stores an iteration:
+        // split_dyn 858.4 at twice, 869.6 at 4 times)
+        unsigned OwnRowFactor =
+            NumStores > 1 ? 2 : AGXDeviceUnrollRuntimeOwnRowFactor;
+        // (8 times for an in-place row, its one store at a load's address:
+        // inplace_dyn 300.2 -> 278.7; a row stored elsewhere lost at 8,
+        // row_axpy_dyn +141%, L15-E748; 16 since L15-E768, inplace_dyn
+        // 278.7 -> 264.1)
+        if (OwnRowFactor == AGXDeviceUnrollRuntimeOwnRowFactor &&
+            any_of(*L->getHeader(), [&](const Instruction &I) {
+              auto *St = dyn_cast<StoreInst>(&I);
+              return St && any_of(*L->getHeader(), [&](const Instruction &J) {
+                       auto *Ld = dyn_cast<LoadInst>(&J);
+                       return Ld && Ld->getPointerOperand() ==
+                                        St->getPointerOperand();
+                     });
+            }))
+          OwnRowFactor = DeviceUnrollRuntimeInPlaceFactor;
+        // (a column's 8 times since E729's word indices: col_scale_dyn
+        // 473.6 -> 458.8, col_relu_dyn and col_axpy_dyn -2.5%, L15-E747)
+        // (twice for a plain row of heavy math: a sine, cosine, exponential,
+        // tanh, square root or division an element, or a logarithm in a row
+        // that stores nothing; the transcendental unit's latency hides
+        // behind more iterations' loads: sin_dyn 5453.6 -> 3656.9, entropy_dyn
+        // -6.3%, sqrtsum_dyn -6.0%, silu_dyn -4.2%; log_dyn's stored logs
+        // +0.8%, light rows up to +162%, L15-E809)
+        bool Heavy = AGXDeviceUnrollRuntimeHeavyFactor > 1 &&
+                     any_of(*L->getHeader(), [&](const Instruction &I) {
+                       if (I.getOpcode() == Instruction::FDiv)
+                         return true;
+                       auto *II = dyn_cast<IntrinsicInst>(&I);
+                       if (!II)
+                         return false;
+                       switch (II->getIntrinsicID()) {
+                       case Intrinsic::sin:
+                       case Intrinsic::cos:
+                       case Intrinsic::exp:
+                       case Intrinsic::exp2:
+                       case Intrinsic::tanh:
+                       case Intrinsic::sqrt:
+                         return true;
+                       case Intrinsic::log:
+                       case Intrinsic::log2:
+                         return !NumStores;
+                       default:
+                         return false;
+                       }
+                     });
+        UP.DefaultUnrollRuntimeCount = UP.MaxCount =
+            DeviceUnrollRuntimeStores *
+            (NarrowRow || ColumnOnly ? 4
+             : Column                ? DeviceUnrollRuntimeColumnFactor
+             : OwnRow                ? OwnRowFactor
+             : Heavy                 ? AGXDeviceUnrollRuntimeHeavyFactor
+                                     : 1);
+        UP.PartialThreshold = std::max(UP.PartialThreshold, 600u);
+      }
+      // A thread's own row of a runtime length (a row sum): its loads start
+      // at the thread position times a row's bytes, each thread's lines
+      // its own, unrolled with a remainder for their loads in flight
+      // (L15-E566). Not a filter's taps (x[i + k], the threads' loads one
+      // line: fir_taps lost, E536).
+      auto RowPerThread = [&]() {
+        for (const Instruction &I : *L->getHeader()) {
+          const LoadInst *LI = deviceLoad(I);
+          if (!LI)
+            continue;
+          auto *G = dyn_cast<GetElementPtrInst>(LI->getPointerOperand());
+          if (!G || G->getNumIndices() != 1)
+            continue;
+          auto *AR = dyn_cast<SCEVAddRecExpr>(
+              SE.getSCEV(const_cast<Value *>(extendedIndex(G))));
+          if (!AR || AR->getLoop() != L)
+            continue;
+          SmallVector<const SCEV *, 4> Terms;
+          if (auto *A = dyn_cast<SCEVAddExpr>(AR->getStart()))
+            Terms.append(A->operands().begin(), A->operands().end());
+          else
+            Terms.push_back(AR->getStart());
+          for (const SCEV *T : Terms) {
+            auto *M = dyn_cast<SCEVMulExpr>(T);
+            if (!M || M->getNumOperands() != 2)
+              continue;
+            auto *C = dyn_cast<SCEVConstant>(M->getOperand(0));
+            const SCEV *X = M->getOperand(1);
+            while (auto *Cast = dyn_cast<SCEVCastExpr>(X))
+              X = Cast->getOperand();
+            auto *U = dyn_cast<SCEVUnknown>(X);
+            auto *Call = U ? dyn_cast<IntrinsicInst>(U->getValue()) : nullptr;
+            if (C && Call &&
+                (Call->getIntrinsicID() ==
+                     Intrinsic::agx_thread_position_in_grid_x ||
+                 Call->getIntrinsicID() ==
+                     Intrinsic::agx_thread_position_in_grid_y) &&
+                C->getAPInt().getZExtValue() *
+                        DL.getTypeAllocSize(G->getSourceElementType()) >=
+                    64)
+              return true;
+          }
+        }
+        return false;
+      };
+      // (8 for a row's one load an iteration, a sum: row_sum_dyn 354.4 at 4,
+      // 311.3 at 8; 4 for two, a dot: row_dot_dyn 488.3 at 4, 744.4 at 8)
+      // (exponentials too, a softmax's sum: its loads are a thread's own
+      // row's)
+      bool LightOrExp =
+          Light || (Exps && !Other &&
+                    none_of(*L->getHeader(), [](const Instruction &I) {
+                      return isa<StoreInst>(I) || I.isAtomic() ||
+                             I.getOpcode() == Instruction::FDiv;
+                    }));
+      // (a running maximum / minimum of a thread's own row, rowmax_dyn: as
+      // a sum, L15-E582)
+      bool LightMax =
+          !Light && all_of(*L->getHeader(), [](const Instruction &I) {
+            if (isa<StoreInst>(I) || I.isAtomic() ||
+                I.getOpcode() == Instruction::FDiv)
+              return false;
+            if (auto *II = dyn_cast<IntrinsicInst>(&I))
+              return AGX::isFMA(II->getIntrinsicID()) ||
+                     isClassicMinMax(II->getIntrinsicID());
+            return !isa<CallBase>(I);
+          });
+      LightOrExp |= LightMax && Insts <= 24;
+      if (LightOrExp && !Far && Insts <= 48 && RowPerThread() &&
+          (!Light || Insts <= 24)) {
+        UP.Partial = UP.Runtime = true;
+        unsigned Count = RowLoads == 1 ? 2 * DeviceUnrollRuntimeContiguous
+                                       : DeviceUnrollRuntimeContiguous;
+        // (as many bytes an iteration from rows of halves or bytes as of
+        // floats: hsum_dyn 362.8 -> 317.3, bsum_dyn 579.3 -> 472.4,
+        // L15-E583)
+        if (!Exps) {
+          unsigned MinBytes = 4;
+          for (const Instruction &I : *L->getHeader())
+            if (const LoadInst *LI = deviceLoad(I))
+              MinBytes = std::min<unsigned>(
+                  MinBytes, std::max<uint64_t>(
+                                1, DL.getTypeStoreSize(LI->getType())));
+          Count *= 4 / MinBytes;
+        }
+        // (twice that for a running maximum / minimum that propagates NaNs,
+        // or a select's on a compare with the running value, an argmax:
+        // each element's few instructions more, and the chains apart:
+        // row_max_dyn, rowmin_dyn, argmax_dyn -6 to -9% at 16; not maxnum's
+        // one instruction, rowmax_dyn +15%, L15-E686)
+        if (any_of(*L->getHeader(), [&](const Instruction &I) {
+              if (auto *II = dyn_cast<IntrinsicInst>(&I))
+                return isNaNMinMax(II->getIntrinsicID()) &&
+                       !(II->hasNoSignedZeros() ||
+                         AGX::zeroSignFreeValue(
+                             *const_cast<IntrinsicInst *>(II)));
+              auto *Sel = dyn_cast<SelectInst>(&I);
+              auto *Cmp = Sel ? dyn_cast<FCmpInst>(Sel->getCondition()) : nullptr;
+              return Cmp && any_of(Sel->operands(), [&](const Value *V) {
+                       auto *P = dyn_cast<PHINode>(V);
+                       return P && P->getParent() == L->getHeader() &&
+                              is_contained(Cmp->operands(), P);
+                     });
+            }))
+          Count *= 2;
+        UP.DefaultUnrollRuntimeCount = UP.MaxCount = Count;
+        UP.PartialThreshold = std::max(UP.PartialThreshold, 600u);
+      }
+      if (Light && Far && Insts <= 24) {
+        UP.Partial = UP.Runtime = true;
+        // (a block- or grid-stride loop that AGXStrideLoopVersioning made
+        // countable: its trip count divides by the stride, once per loop)
+        if (findStringMetadataForLoop(L, "llvm.loop.agx.stride.counted"))
+          UP.AllowExpensiveTripCount = true;
+        // (8 where the far loads step by a runtime stride, a column: matmul
+        // 141.3 -> 138.3, colsum_dyn 408.8 -> 323.1; a gather's 8 lost,
+        // spmv_csr 41.0 -> 45.0, L15-E537)
+        unsigned Count =
+            Gather ? DeviceUnrollRuntime
+                   : std::max<unsigned>(DeviceUnrollRuntime,
+                                        AGXDeviceUnrollRuntimeStrided);
+        // (twice that where every load is a column's: colsum_dyn 322.8 ->
+        // 295.6; with a row's beside it, a matrix product's, 16 lost: matmul
+        // 138.0 -> 146.5, L15-E603)
+        if (!Gather && Far == RowLoads)
+          Count *= 2;
+        // (a histogram's: its counts' atomics, one an element, take
+        // their time; and the copies' loads are all live across them)
+        if (any_of(*L->getHeader(), [](const Instruction &I) {
+              return isa<AtomicRMWInst>(I);
+            }))
+          Count = AGXDeviceUnrollRuntimeThreadgroupAtomicsFactor;
+        UP.DefaultUnrollRuntimeCount = UP.MaxCount = Count;
+        UP.PartialThreshold = std::max(UP.PartialThreshold, 600u);
+      }
     }
     return;
   }

@@ -12,6 +12,7 @@
 #include "AIR.h"
 #include "AIRAddressSpaces.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/IR/AIR.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -28,26 +29,19 @@ using namespace llvm;
 // one constant.
 
 // AIR per-thread index intrinsics and the `!air.kernel` named-metadata key.
-static constexpr StringLiteral kCallTid("air.thread_position_in_grid");
-static constexpr StringLiteral kCallTidTG("air.thread_position_in_threadgroup");
-static constexpr StringLiteral kCallSimdlane("air.thread_index_in_simdgroup");
-static constexpr StringLiteral kAtomicGlobalPrefix("air.atomic.global");
-static constexpr StringLiteral kNMDKernel("air.kernel");
-
 static bool isPerThreadIndexCall(const CallInst *CI) {
   const Function *Callee = CI->getCalledFunction();
   if (!Callee)
     return false;
   StringRef Name = Callee->getName();
-  return Name.starts_with(kCallTid) || Name.starts_with(kCallTidTG) ||
-         Name.starts_with(kCallSimdlane);
+  return Name.starts_with(air::ThreadPositionInGrid) ||
+         Name.starts_with(air::ThreadPositionInThreadgroup) ||
+         Name.starts_with(air::ThreadIndexInSimdgroup);
 }
 
 static bool isDeviceWriteIntrinsic(const CallInst *CI) {
   const Function *Callee = CI->getCalledFunction();
-  if (!Callee)
-    return false;
-  return Callee->getName().starts_with(kAtomicGlobalPrefix);
+  return Callee && Callee->getName().starts_with("air.atomic.global");
 }
 
 namespace {
@@ -98,7 +92,7 @@ static bool isScalarKernel(Function &F,
 
 static bool scalarStoreGuard(Module &M) {
   // Skip if IR already has !air.kernel metadata (pre-lowered).
-  if (M.getNamedMetadata(kNMDKernel))
+  if (M.getNamedMetadata(air::KernelMD))
     return false;
 
   bool Changed = false;
@@ -114,7 +108,8 @@ static bool scalarStoreGuard(Module &M) {
     BasicBlock &Entry = F.getEntryBlock();
     auto *TidTGTy = ArrayType::get(I32, 3);
     FunctionType *TidFTy = FunctionType::get(TidTGTy, {}, false);
-    FunctionCallee TidFC = M.getOrInsertFunction(kCallTidTG, TidFTy);
+    FunctionCallee TidFC =
+        M.getOrInsertFunction(air::ThreadPositionInThreadgroup, TidFTy);
 
     BasicBlock *BodyBB =
         Entry.splitBasicBlock(Entry.getFirstNonPHIIt(), "body");
@@ -135,21 +130,5 @@ static bool scalarStoreGuard(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses AIRScalarStoreGuardPass::run(Module &M,
-                                                 ModuleAnalysisManager &AM) {
-  return scalarStoreGuard(M) ? PreservedAnalyses::none()
-                             : PreservedAnalyses::all();
-}
-
-bool AIRScalarStoreGuardLegacy::runOnModule(Module &M) {
-  return scalarStoreGuard(M);
-}
-
-char AIRScalarStoreGuardLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRScalarStoreGuardLegacy, DEBUG_TYPE,
-                "AIR Scalar Store Guard", false, false)
-
-ModulePass *llvm::createAIRScalarStoreGuardLegacyPass() {
-  return new AIRScalarStoreGuardLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRScalarStoreGuard, scalarStoreGuard,
+                       "AIR Scalar Store Guard")

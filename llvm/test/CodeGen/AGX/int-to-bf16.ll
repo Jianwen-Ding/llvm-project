@@ -6,13 +6,16 @@
 ; in the lowest kept one), which converts to float exactly, then rounded to
 ; nearest bfloat. (Through float rounded to nearest, 21430271 gave 0x4ba4,
 ; not 0x4ba3.) alive-tv proves the i32 and i64 forms.
+; A 32-bit integer is rounded to odd by the float conversion toward zero,
+; made odd where the conversion back differs (either sign: toward zero
+; rounds the magnitude), and its bits rounded to nearest bfloat (L15-E316).
 
 ; CHECK-LABEL: @s32(
-; CHECK: [[A:%.*]] = call i32 @llvm.abs.i32(i32 %x, i1 false)
-; CHECK: call i32 @llvm.ctlz.i32(i32 [[A]], i1 false)
-; CHECK: [[F:%.*]] = uitofp i32 {{.*}} to float
-; CHECK: [[R:%.*]] = fptrunc float [[F]] to bfloat
-; CHECK: fneg bfloat [[R]]
+; CHECK: [[F:%.*]] = call float @llvm.agx.sitofp.rtz(i32 %x)
+; CHECK: [[B:%.*]] = fptosi float [[F]] to i32
+; CHECK: icmp ne i32 [[B]], %x
+; CHECK: add i32 {{.*}}, 32767
+; CHECK-NOT: fneg
 define agx_kernel void @s32(ptr addrspace(1) %p, i32 %x) {
   %r = sitofp i32 %x to bfloat
   store bfloat %r, ptr addrspace(1) %p

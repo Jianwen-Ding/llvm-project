@@ -8,6 +8,7 @@
 
 #include "AIRBarrierRename.h"
 #include "AIR.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -19,21 +20,18 @@ using namespace llvm;
 
 #define DEBUG_TYPE "air-barrier-rename"
 
-static constexpr StringLiteral kBarrier("air.wg.barrier");
-static constexpr StringLiteral kBarrierOld("air.threadgroup.barrier");
-
 // The AIR 4 JIT rejects calls to air.threadgroup.barrier as an "unlowered
 // function call"; only the function name needs updating to air.wg.barrier,
 // which the JIT accepts with either the (2,1) or the legacy (1,4) args.
 static bool barrierRename(Module &M) {
-  Function *OldBarrier = M.getFunction(kBarrierOld);
+  Function *OldBarrier = M.getFunction(kAIRBarrierOld);
   if (!OldBarrier)
     return false;
 
-  Function *NewBarrier = M.getFunction(kBarrier);
+  Function *NewBarrier = M.getFunction(kAIRBarrier);
   if (!NewBarrier)
     NewBarrier = Function::Create(OldBarrier->getFunctionType(),
-                                  OldBarrier->getLinkage(), kBarrier, &M);
+                                  OldBarrier->getLinkage(), kAIRBarrier, &M);
 
   bool Changed = false;
   for (Function &F : M)
@@ -52,7 +50,7 @@ static bool barrierRename(Module &M) {
 }
 
 static bool dropAdjacentDuplicateBarriers(Module &M) {
-  Function *Barrier = M.getFunction(kBarrier);
+  Function *Barrier = M.getFunction(kAIRBarrier);
   if (!Barrier)
     return false;
   SmallVector<CallInst *, 8> Dead;
@@ -66,15 +64,11 @@ static bool dropAdjacentDuplicateBarriers(Module &M) {
         if (!Next || Next->getCalledFunction() != Barrier ||
             Next->arg_size() != CI->arg_size())
           continue;
-        bool Same = true;
-        for (unsigned A = 0; A < CI->arg_size(); ++A) {
-          auto *CA = dyn_cast<ConstantInt>(CI->getArgOperand(A));
-          auto *NA = dyn_cast<ConstantInt>(Next->getArgOperand(A));
-          if (!CA || !NA || CA->getValue() != NA->getValue()) {
-            Same = false;
-            break;
-          }
-        }
+        bool Same = all_of(zip(CI->args(), Next->args()), [](auto Args) {
+          auto *CA = dyn_cast<ConstantInt>(std::get<0>(Args));
+          auto *NA = dyn_cast<ConstantInt>(std::get<1>(Args));
+          return CA && NA && CA->getValue() == NA->getValue();
+        });
         if (Same)
           Dead.push_back(Next);
       }
@@ -83,24 +77,11 @@ static bool dropAdjacentDuplicateBarriers(Module &M) {
   return !Dead.empty();
 }
 
-PreservedAnalyses AIRBarrierRenamePass::run(Module &M,
-                                              ModuleAnalysisManager &AM) {
-  bool Changed = barrierRename(M);
-  Changed |= dropAdjacentDuplicateBarriers(M);
-  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
-
-bool AIRBarrierRenameLegacy::runOnModule(Module &M) {
+static bool renameAndDedupBarriers(Module &M) {
   bool Changed = barrierRename(M);
   Changed |= dropAdjacentDuplicateBarriers(M);
   return Changed;
 }
 
-char AIRBarrierRenameLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRBarrierRenameLegacy, DEBUG_TYPE, "AIR Barrier Rename",
-                false, false)
-
-ModulePass *llvm::createAIRBarrierRenameLegacyPass() {
-  return new AIRBarrierRenameLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRBarrierRename, renameAndDedupBarriers,
+                       "AIR Barrier Rename")

@@ -43,6 +43,7 @@
 #include "llvm/Analysis/UniformityAnalysis.h"
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicsAGX.h"
@@ -58,24 +59,26 @@ using namespace llvm;
 
 static constexpr unsigned NumLocks = 1024;
 
-static cl::opt<bool> UniformBatch(
-    "agx-wide-atomics-batch", cl::init(true), cl::Hidden,
-    cl::desc("Read-modify-write and compare-and-swap wide atomics whose SIMD "
-             "group's active threads all access one address take the lock "
-             "once for all of them, the operations applied in lane order"));
-
 static cl::opt<bool> CASBatchTryFirst(
     "agx-cas-batch-try-first", cl::init(false), cl::Hidden,
     cl::desc("Each thread tries one compare-and-swap before the batch (only "
              "the threads that failed are batched)"));
 
-static cl::opt<bool> CASBatch(
-    "agx-cas-batch", cl::init(true), cl::Hidden,
-    cl::desc("32-bit read-modify-write atomics that are compare-and-swap "
-             "loops (atomicInc / atomicDec, f16x2 / bf16x2 additions, float "
-             "min / max): after one try, the threads whose try failed on one "
-             "address take one compare-and-swap of their group's result, the "
-             "operations applied in lane order"));
+static cl::opt<unsigned> AggregateRounds(
+    "agx-aggregate-atomics", cl::init(32), cl::Hidden,
+    cl::desc("32-bit integer and (without ieee-fp32) float atomic additions "
+             "on device memory: the threads of a SIMD group that add to the "
+             "address of its lowest pending thread add their sum with one "
+             "atomic, for up to this many addresses while each has "
+             "-agx-aggregate-atomics-min threads; the others add one by one "
+             "(0: off)"));
+
+static cl::opt<unsigned> AggregateMinThreads(
+    "agx-aggregate-atomics-min", cl::init(2), cl::Hidden,
+    cl::desc("Fewest threads of a SIMD group on one address that "
+             "-agx-aggregate-atomics adds together; a smaller group ends the "
+             "aggregation (atomics on distinct words of a sector combine in "
+             "the device, on one word they serialize)"));
 
 namespace {
 
@@ -152,6 +155,11 @@ static Value *fromInt(IRBuilderBase &B, Value *V, Type *Ty) {
   if (Ty->isPointerTy())
     return B.CreateIntToPtr(V, Ty);
   return B.CreateBitCast(V, Ty);
+}
+
+/// Ptr's address as an integer of its address space's pointer width.
+static Value *addressOf(IRBuilderBase &B, Value *Ptr, const DataLayout &DL) {
+  return B.CreatePtrToInt(Ptr, DL.getIntPtrType(Ptr->getType()));
 }
 
 /// Words of the wide value at Ptr, read with 32-bit atomics.
@@ -286,7 +294,6 @@ static void expand(Instruction &I, unsigned Bits, GlobalVariable *Locks) {
   const DataLayout &DL = I.getDataLayout();
   LLVMContext &Ctx = I.getContext();
   Value *Ptr = getPointer(I);
-  unsigned Words = Bits / 32;
   Type *I32 = Type::getInt32Ty(Ctx);
   Type *ValTy = isa<StoreInst>(I) ? cast<StoreInst>(I).getValueOperand()->getType()
                 : isa<AtomicCmpXchgInst>(I)
@@ -302,15 +309,14 @@ static void expand(Instruction &I, unsigned Bits, GlobalVariable *Locks) {
   Pre->getTerminator()->setSuccessor(0, Head);
 
   IRBuilder<> B(Pre->getTerminator());
-  unsigned PtrBits = DL.getPointerSizeInBits(Ptr->getType()->getPointerAddressSpace());
-  Value *Addr = B.CreatePtrToInt(Ptr, B.getIntNTy(PtrBits));
+  Value *Addr = addressOf(B, Ptr, DL);
   Value *Slot = B.CreateAnd(B.CreateLShr(Addr, 4), NumLocks - 1);
   Value *Lock = B.CreateInBoundsGEP(Locks->getValueType(), Locks,
                                     {B.getInt64(0), B.CreateZExtOrTrunc(Slot, B.getInt64Ty())});
 
   BasicBlock *UniEnd = nullptr;
   Value *UniResult = nullptr;
-  if (UniformBatch && (isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I))) {
+  if (isa<AtomicRMWInst>(I) || isa<AtomicCmpXchgInst>(I)) {
     // whether the group's active threads all access one address
     Value *Pending = B.CreateIntrinsic(B.getInt32Ty(), Intrinsic::agx_simd_ballot, {B.getTrue()});
     Value *First = B.CreateBinaryIntrinsic(Intrinsic::cttz, Pending, B.getTrue());
@@ -334,16 +340,7 @@ static void expand(Instruction &I, unsigned Bits, GlobalVariable *Locks) {
   B.SetInsertPoint(Crit);
   // Lock semantics: acquire after taking the lock, release before freeing it.
   B.CreateFence(AtomicOrdering::Acquire);
-  auto Word = [&](unsigned K) {
-    return B.CreateConstGEP1_32(B.getInt8Ty(), Ptr, 4 * K);
-  };
-  Value *Loaded = ConstantInt::get(B.getIntNTy(Bits), 0);
-  for (unsigned K = 0; K < Words; ++K) {
-    Value *W = B.CreateAtomicRMW(AtomicRMWInst::Or, Word(K), B.getInt32(0),
-                                 MaybeAlign(4), AtomicOrdering::Monotonic);
-    W = B.CreateShl(B.CreateZExt(W, B.getIntNTy(Bits)), 32 * K);
-    Loaded = B.CreateOr(Loaded, W);
-  }
+  Value *Loaded = readWide(B, Ptr, Bits);
   Value *Old = fromInt(B, Loaded, ValTy);
   Value *Result = Old;
   Value *New = nullptr;     // the value to store
@@ -368,10 +365,11 @@ static void expand(Instruction &I, unsigned Bits, GlobalVariable *Locks) {
       B.CreateCondBr(DoStore, StoreBB, After);
       B.SetInsertPoint(StoreBB);
     }
-    for (unsigned K = 0; K < Words; ++K) {
+    for (unsigned K = 0; K < Bits / 32; ++K) {
       Value *W = B.CreateTrunc(B.CreateLShr(NewInt, 32 * K), I32);
-      B.CreateAtomicRMW(AtomicRMWInst::Xchg, Word(K), W, MaybeAlign(4),
-                        AtomicOrdering::Monotonic);
+      B.CreateAtomicRMW(AtomicRMWInst::Xchg,
+                        B.CreateConstGEP1_32(B.getInt8Ty(), Ptr, 4 * K), W,
+                        MaybeAlign(4), AtomicOrdering::Monotonic);
     }
     if (DoStore) {
       B.CreateBr(After);
@@ -449,9 +447,7 @@ static void expandCASBatch(Instruction &I) {
   Value *Shift = nullptr, *WordPtr = Ptr;
   if (Bits == 16) {
     IRBuilder<> SB(Pre->getTerminator());
-    unsigned PB =
-        DL.getPointerSizeInBits(Ptr->getType()->getPointerAddressSpace());
-    Value *Low = SB.CreateAnd(SB.CreatePtrToInt(Ptr, SB.getIntNTy(PB)), 3);
+    Value *Low = SB.CreateAnd(addressOf(SB, Ptr, DL), 3);
     WordPtr = SB.CreateGEP(SB.getInt8Ty(), Ptr, SB.CreateNeg(Low));
     Shift = SB.CreateShl(SB.CreateTrunc(Low, I32), 3);
     A = Align(4);
@@ -474,10 +470,10 @@ static void expandCASBatch(Instruction &I) {
                         32);
     Value *CX0 = B.CreateAtomicCmpXchg(Ptr, L0, New0, A, Ord,
                                        AtomicOrdering::Monotonic, SSID);
+    Old0 = fromInt(B, L0, ValTy);
     Pre->getTerminator()->eraseFromParent();
     B.SetInsertPoint(Pre);
     B.CreateCondBr(B.CreateExtractValue(CX0, 1), Exit, Failed);
-    Old0 = fromInt(B, L0, ValTy);
   }
 
   // the threads that failed (all of them on the uniform address)
@@ -596,6 +592,207 @@ static void expandCASBatch(Instruction &I) {
   I.eraseFromParent();
 }
 
+/// Whether RMW is a native 32-bit addition worth aggregating across the SIMD
+/// group (device or generic memory: threadgroup atomics are cheap already).
+static bool isAggregatable(const AtomicRMWInst &RMW, bool FloatOk) {
+  if (RMW.isVolatile() || RMW.getOrdering() != AtomicOrdering::Monotonic)
+    return false;
+  unsigned AS = RMW.getPointerAddressSpace();
+  if (AS != AGX::DEVICE_ADDRESS && AS != AGX::GENERIC_ADDRESS)
+    return false;
+  Type *Ty = RMW.getType();
+  if (RMW.getOperation() == AtomicRMWInst::Add)
+    return Ty->isIntegerTy(32);
+  if (RMW.getOperation() == AtomicRMWInst::FAdd)
+    return FloatOk && Ty->isFloatTy();
+  return false;
+}
+
+static cl::opt<bool> AggregateRoundsUnlikely(
+    "agx-aggregate-atomics-rounds-unlikely", cl::init(true), cl::Hidden,
+    cl::desc("The neighbour test's branch to the aggregation rounds weighted "
+             "unlikely, so that the plain atomics fall through"));
+
+/// The atomic addition RMW for a SIMD group (Cycles' film accumulation: up to
+/// 30 threads of a group add to one pixel, and the device serializes atomics
+/// on one word):
+///
+///   head:   first = lowest pending thread; same = my address == first's
+///           multi = at least Min threads have first's address
+///           if (same && multi) {
+///             s = sum over these threads; first: old = atomic(addr, s)
+///             my result = old + exclusive prefix of my value; done
+///           }
+///   latch:  repeat while multi, for up to Rounds addresses (a SIMD group
+///           has 32 threads, so the default 32 is no limit)
+///   rest:   the threads not done add one by one
+///
+/// A uniform address needs one round and no test. The sum of a float group
+/// is rounded differently from any order of the single additions.
+static void expandAggregate(AtomicRMWInst &RMW, bool Uniform, unsigned Rounds) {
+  LLVMContext &Ctx = RMW.getContext();
+  const DataLayout &DL = RMW.getDataLayout();
+  Type *Ty = RMW.getType();
+  Type *I32 = Type::getInt32Ty(Ctx);
+  bool Float = Ty->isFloatTy();
+  unsigned Op = Float ? AGX::SIMD_FADD : AGX::SIMD_IADD;
+  bool Used = !RMW.use_empty();
+  Value *Ptr = RMW.getPointerOperand();
+  Value *Val = RMW.getValOperand();
+
+  BasicBlock *Pre = RMW.getParent();
+  Function *F = Pre->getParent();
+  BasicBlock *Exit = Pre->splitBasicBlock(RMW.getIterator(), "atomic.agg.end");
+  BasicBlock *Head = BasicBlock::Create(Ctx, "atomic.agg", F, Exit);
+  BasicBlock *Group = BasicBlock::Create(Ctx, "atomic.agg.group", F, Exit);
+  BasicBlock *Lead = BasicBlock::Create(Ctx, "atomic.agg.lead", F, Exit);
+  BasicBlock *GroupEnd = BasicBlock::Create(Ctx, "atomic.agg.result", F, Exit);
+  BasicBlock *Latch = Uniform ? nullptr : BasicBlock::Create(Ctx, "atomic.agg.latch", F, Exit);
+  BasicBlock *Cont = Uniform ? nullptr : BasicBlock::Create(Ctx, "atomic.agg.next", F, Exit);
+  BasicBlock *Rest = Uniform ? nullptr : BasicBlock::Create(Ctx, "atomic.agg.single", F, Exit);
+  Pre->getTerminator()->setSuccessor(0, Head);
+
+  // (a scatter-add's threads add to as many words, which the rounds only
+  // find after a ballot, a lowest-thread search, the address's shuffles and
+  // compares and a count: one compare with the previous thread's address,
+  // and the plain atomic where none matches. Threads adding to one word,
+  // as a film's samples to their pixel, are neighbours; a group whose equal
+  // addresses are all apart takes the plain atomics, as before aggregation,
+  // L15-E798)
+  BasicBlock *Plain = nullptr;
+  Instruction *PlainRMW = nullptr;
+  if (!Uniform) {
+    Plain = BasicBlock::Create(Ctx, "atomic.agg.plain", F, Exit);
+    IRBuilder<> PB(Pre->getTerminator());
+    Value *Addr =
+        PB.CreateZExtOrTrunc(addressOf(PB, Ptr, DL), PB.getInt64Ty());
+    Value *L = PB.CreateIntrinsic(I32,
+                                  Intrinsic::agx_thread_index_in_simdgroup, {});
+    Value *Before = PB.CreateAnd(PB.CreateAdd(L, PB.getInt32(31)), 31);
+    Value *Dup = PB.CreateICmpEQ(Addr, shuffleWide(PB, Addr, Before, 64));
+    Value *Any = PB.CreateICmpNE(
+        PB.CreateIntrinsic(I32, Intrinsic::agx_simd_ballot, {Dup}),
+        PB.getInt32(0));
+    Pre->getTerminator()->eraseFromParent();
+    PB.SetInsertPoint(Pre);
+    // (L15-E859) the rounds unlikely: a group whose addresses repeat is
+    // bound by its atomics' serialization, a scatter's plain atomics are not,
+    // so the plain path falls through (AGXColdRegions) where the rounds' is
+    // the jump taken
+    PB.CreateCondBr(Any, Head, Plain,
+                    AggregateRoundsUnlikely
+                        ? MDBuilder(Ctx).createUnlikelyBranchWeights()
+                        : nullptr);
+
+    IRBuilder<> QB(Plain);
+    PlainRMW = RMW.clone();
+    QB.Insert(PlainRMW);
+    QB.CreateBr(Exit);
+  }
+
+  IRBuilder<> B(Head);
+  PHINode *Round = nullptr;
+  if (!Uniform) {
+    Round = B.CreatePHI(I32, 2);
+    Round->addIncoming(B.getInt32(0), Pre);
+  }
+  Value *Pending = B.CreateIntrinsic(I32, Intrinsic::agx_simd_ballot, {B.getTrue()});
+  // (the rounds cold for AGXColdRegions where the neighbour test makes them
+  // unlikely: the structurizer keeps the block, not always the edge's
+  // probability, L15-E860)
+  if (Plain && AggregateRoundsUnlikely)
+    cast<Instruction>(Pending)->setMetadata("agx.cold", MDNode::get(Ctx, {}));
+  Value *First = B.CreateBinaryIntrinsic(Intrinsic::cttz, Pending, B.getTrue());
+  Value *Multi = nullptr;
+  if (Uniform) {
+    B.CreateBr(Group);
+  } else {
+    Value *Addr = B.CreateZExtOrTrunc(addressOf(B, Ptr, DL), B.getInt64Ty());
+    Value *Same = B.CreateICmpEQ(Addr, shuffleWide(B, Addr, First, 64));
+    Value *SameMask = B.CreateIntrinsic(I32, Intrinsic::agx_simd_ballot, {Same});
+    Multi = B.CreateICmpUGE(B.CreateUnaryIntrinsic(Intrinsic::ctpop, SameMask),
+                            B.getInt32(std::max(2u, unsigned(AggregateMinThreads))));
+    B.CreateCondBr(B.CreateAnd(Same, Multi), Group, Latch);
+  }
+
+  B.SetInsertPoint(Group);
+  Value *Lane = B.CreateIntrinsic(I32, Intrinsic::agx_thread_index_in_simdgroup, {});
+  Value *Sum = B.CreateIntrinsic(Intrinsic::agx_simd_reduce, {Ty}, {Val, B.getInt32(Op)});
+  Value *Prefix = Used ? B.CreateIntrinsic(Intrinsic::agx_simd_prefix, {Ty},
+                                           {Val, B.getInt32(Op)})
+                       : nullptr;
+  B.CreateCondBr(B.CreateICmpEQ(Lane, First), Lead, GroupEnd);
+
+  B.SetInsertPoint(Lead);
+  AtomicRMWInst *One = cast<AtomicRMWInst>(RMW.clone());
+  One->setOperand(1, Sum); // the value added
+  B.Insert(One);
+  B.CreateBr(GroupEnd);
+
+  B.SetInsertPoint(GroupEnd);
+  Value *GroupRes = nullptr;
+  if (Used) {
+    PHINode *Old = B.CreatePHI(Ty, 2);
+    Old->addIncoming(One, Lead);
+    Old->addIncoming(PoisonValue::get(Ty), Group);
+    Value *OldI = Float ? B.CreateBitCast(Old, I32) : (Value *)Old;
+    Value *Base = B.CreateIntrinsic(Intrinsic::agx_simd_shuffle, {I32}, {OldI, First});
+    if (Float)
+      Base = B.CreateBitCast(Base, Ty);
+    // (the lowest thread's result is the old value's bits: + 0.0 would flush
+    // a denormal one, as PTX's atom.add.ftz does not)
+    GroupRes = Float ? B.CreateSelect(B.CreateICmpEQ(Lane, First), Base,
+                                      B.CreateFAdd(Base, Prefix))
+                     : B.CreateAdd(Base, Prefix);
+  }
+  if (Uniform) {
+    B.CreateBr(Exit);
+    if (Used) {
+      B.SetInsertPoint(&RMW);
+      PHINode *Out = B.CreatePHI(Ty, 1);
+      Out->addIncoming(GroupRes, GroupEnd);
+      RMW.replaceAllUsesWith(Out);
+    }
+    RMW.eraseFromParent();
+    return;
+  }
+  B.CreateBr(Latch);
+
+  B.SetInsertPoint(Latch);
+  PHINode *Done = B.CreatePHI(B.getInt1Ty(), 2);
+  Done->addIncoming(B.getTrue(), GroupEnd);
+  Done->addIncoming(B.getFalse(), Head);
+  PHINode *Res = nullptr;
+  if (Used) {
+    Res = B.CreatePHI(Ty, 2);
+    Res->addIncoming(GroupRes, GroupEnd);
+    Res->addIncoming(PoisonValue::get(Ty), Head);
+  }
+  B.CreateCondBr(Done, Exit, Cont);
+
+  B.SetInsertPoint(Cont);
+  Value *Next = B.CreateAdd(Round, B.getInt32(1));
+  Round->addIncoming(Next, Cont);
+  B.CreateCondBr(B.CreateAnd(Multi, B.CreateICmpULT(Next, B.getInt32(Rounds))),
+                 Head, Rest);
+
+  B.SetInsertPoint(Rest);
+  Instruction *Single = RMW.clone();
+  B.Insert(Single);
+  B.CreateBr(Exit);
+
+  if (Used) {
+    B.SetInsertPoint(&RMW);
+    PHINode *Out = B.CreatePHI(Ty, 3);
+    Out->addIncoming(Res, Latch);
+    Out->addIncoming(Single, Rest);
+    if (PlainRMW)
+      Out->addIncoming(PlainRMW, Plain);
+    RMW.replaceAllUsesWith(Out);
+  }
+  RMW.eraseFromParent();
+}
+
 /// An 8- or 16-bit atomic load as an atomic load of its aligned 32-bit word,
 /// shifted and truncated: AtomicExpand makes atomic loads compare-and-swaps
 /// and does not widen the narrow ones it makes (instruction selection has no
@@ -604,10 +801,8 @@ static void widenNarrowAtomicLoad(LoadInst &LI) {
   IRBuilder<> B(&LI);
   const DataLayout &DL = LI.getDataLayout();
   Value *Ptr = LI.getPointerOperand();
-  unsigned PtrBits =
-      DL.getPointerSizeInBits(Ptr->getType()->getPointerAddressSpace());
   unsigned Bits = DL.getTypeStoreSizeInBits(LI.getType());
-  Value *Low = B.CreateAnd(B.CreatePtrToInt(Ptr, B.getIntNTy(PtrBits)), 3);
+  Value *Low = B.CreateAnd(addressOf(B, Ptr, DL), 3);
   Value *Word = B.CreateGEP(B.getInt8Ty(), Ptr, B.CreateNeg(Low));
   LoadInst *W =
       B.CreateAlignedLoad(B.getInt32Ty(), Word, Align(4), LI.isVolatile());
@@ -624,11 +819,12 @@ bool AGXExpandWideAtomics::runOnFunction(Function &F) {
   if (skipFunction(F))
     return false;
   const DataLayout &DL = F.getDataLayout();
-  const AGXTargetLowering *TLI =
-      TM ? TM->getSubtargetImpl(F)->getTargetLowering() : nullptr;
+  const AGXSubtarget *ST = TM ? TM->getSubtargetImpl(F) : nullptr;
+  const AGXTargetLowering *TLI = ST ? ST->getTargetLowering() : nullptr;
   SmallVector<std::pair<Instruction *, unsigned>, 4> Wide;
   SmallVector<Instruction *, 4> CASLoops;
   SmallVector<LoadInst *, 4> NarrowLoads;
+  SmallVector<AtomicRMWInst *, 4> Aggregates;
   bool PrivateChanged = false;
   for (Instruction &I : instructions(F)) {
     // Private memory belongs to one thread (ld.volatile.local, st.volatile.local): the
@@ -647,8 +843,7 @@ bool AGXExpandWideAtomics::runOnFunction(Function &F) {
     }
     // 16-bit compare-and-swaps (AtomicExpand's partword loops)
     if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I);
-        CASBatch && CX && TM && !TM->getSubtargetImpl(F)->hasMesaISA() &&
-        !CX->isVolatile() &&
+        CX && ST && !ST->hasMesaISA() && !CX->isVolatile() &&
         DL.getTypeStoreSize(CX->getCompareOperand()->getType()) == 2 &&
         CX->getAlign() >= 2 &&
         !CX->getCompareOperand()->getType()->isPointerTy() &&
@@ -664,7 +859,7 @@ bool AGXExpandWideAtomics::runOnFunction(Function &F) {
       continue;
     }
     if (auto *RMW = dyn_cast<AtomicRMWInst>(&I);
-        CASBatch && RMW && TLI && !TM->getSubtargetImpl(F)->hasMesaISA() &&
+        RMW && ST && !ST->hasMesaISA() &&
         (DL.getTypeStoreSize(RMW->getType()) == 4 ||
          (DL.getTypeStoreSize(RMW->getType()) == 2 && RMW->getAlign() >= 2)) &&
         !RMW->getType()->isPointerTy() &&
@@ -672,6 +867,12 @@ bool AGXExpandWideAtomics::runOnFunction(Function &F) {
             TargetLowering::AtomicExpansionKind::CmpXChg &&
         !isStrongerThanMonotonic(RMW->getOrdering())) {
       CASLoops.push_back(RMW);
+      continue;
+    }
+    if (auto *RMW = dyn_cast<AtomicRMWInst>(&I);
+        AggregateRounds && RMW && ST && !ST->hasMesaISA() &&
+        isAggregatable(*RMW, !ST->hasIEEEFP32())) {
+      Aggregates.push_back(RMW);
       continue;
     }
     // Wide operations the chip has an instruction for.
@@ -685,6 +886,22 @@ bool AGXExpandWideAtomics::runOnFunction(Function &F) {
   }
   for (LoadInst *LI : NarrowLoads)
     widenNarrowAtomicLoad(*LI);
+  // (before the CAS loops' analysis: these change the CFG; the uniformity of
+  // their addresses is found first)
+  if (!Aggregates.empty()) {
+    DominatorTree DT(F);
+    CycleInfo CI;
+    CI.compute(F);
+    TargetTransformInfo TTI = TM->getTargetTransformInfo(F);
+    UniformityInfo UI(DT, CI, &TTI);
+    UI.compute();
+    SmallVector<bool, 4> Uniform;
+    for (AtomicRMWInst *RMW : Aggregates)
+      Uniform.push_back(!UI.isDivergentAtUse(
+          RMW->getOperandUse(AtomicRMWInst::getPointerOperandIndex())));
+    for (unsigned K = 0; K < Aggregates.size(); ++K)
+      expandAggregate(*Aggregates[K], Uniform[K], AggregateRounds);
+  }
   if (!CASLoops.empty()) {
     DominatorTree DT(F);
     CycleInfo CI;
@@ -716,7 +933,8 @@ bool AGXExpandWideAtomics::runOnFunction(Function &F) {
   for (Instruction *CAS : CASLoops)
     expandCASBatch(*CAS);
   if (Wide.empty())
-    return PrivateChanged || !CASLoops.empty() || !NarrowLoads.empty();
+    return PrivateChanged || !CASLoops.empty() || !NarrowLoads.empty() ||
+           !Aggregates.empty();
   GlobalVariable *Locks = getLocks(*F.getParent());
   for (auto [I, Bits] : Wide)
     expand(*I, Bits, Locks);

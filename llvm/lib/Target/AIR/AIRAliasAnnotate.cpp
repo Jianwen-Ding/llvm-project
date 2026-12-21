@@ -38,51 +38,49 @@ static bool isBufferArg(const Argument &A) {
   return AS == metal::AS::Device || AS == metal::AS::Threadgroup;
 }
 
-// Walk back through GEP / bitcast / addrspacecast / ptrtoint+inttoptr pairs.
-// Return the unique Argument the pointer reaches, or nullptr if ambiguous.
-static const Argument *reachingBufferArg(const Value *V,
-                                         SmallPtrSetImpl<const Value *> &Seen) {
+// Walk back through GEP / bitcast / addrspacecast / ptrtoint+inttoptr pairs
+// and the inputs of selects and phis, accumulating in R the unique Argument
+// the pointer reaches. Return false if ambiguous or unknown (a pointer loaded
+// from memory, ...). An already-visited value (a loop phi's back edge, inputs
+// converging on one value) adds nothing: its sources are already accounted.
+static bool reachingBufferArg(const Value *V,
+                              SmallPtrSetImpl<const Value *> &Seen,
+                              const Argument *&R) {
   if (!Seen.insert(V).second)
-    return nullptr;
-  if (auto *A = dyn_cast<Argument>(V))
-    return isBufferArg(*A) ? A : nullptr;
+    return true;
+  if (auto *A = dyn_cast<Argument>(V)) {
+    if (!isBufferArg(*A) || (R && R != A))
+      return false;
+    R = A;
+    return true;
+  }
   if (auto *GEP = dyn_cast<GEPOperator>(V))
-    return reachingBufferArg(GEP->getPointerOperand(), Seen);
+    return reachingBufferArg(GEP->getPointerOperand(), Seen, R);
   if (auto *BC = dyn_cast<BitCastOperator>(V))
-    return reachingBufferArg(BC->getOperand(0), Seen);
+    return reachingBufferArg(BC->getOperand(0), Seen, R);
   if (auto *ASC = dyn_cast<AddrSpaceCastOperator>(V))
-    return reachingBufferArg(ASC->getPointerOperand(), Seen);
-  if (isa<LoadInst>(V))
-    // Pointer loaded from memory: source unknown.
-    return nullptr;
-  if (auto *Sel = dyn_cast<SelectInst>(V)) {
-    const Argument *T = reachingBufferArg(Sel->getTrueValue(), Seen);
-    const Argument *F = reachingBufferArg(Sel->getFalseValue(), Seen);
-    return (T && T == F) ? T : nullptr;
-  }
-  if (auto *PN = dyn_cast<PHINode>(V)) {
-    const Argument *R = nullptr;
-    for (unsigned I = 0; I < PN->getNumIncomingValues(); I++) {
-      const Argument *In = reachingBufferArg(PN->getIncomingValue(I), Seen);
-      if (!In)
-        return nullptr;
-      if (!R)
-        R = In;
-      else if (R != In)
-        return nullptr;
-    }
-    return R;
-  }
+    return reachingBufferArg(ASC->getPointerOperand(), Seen, R);
   // IntToPtr of a PtrToInt: peer through.
-  if (auto *I2P = dyn_cast<IntToPtrInst>(V))
+  if (auto *I2P = dyn_cast<IntToPtrInst>(V)) {
     if (auto *P2I = dyn_cast<PtrToIntInst>(I2P->getOperand(0)))
-      return reachingBufferArg(P2I->getPointerOperand(), Seen);
-  return nullptr;
+      return reachingBufferArg(P2I->getPointerOperand(), Seen, R);
+    return false;
+  }
+  // A select or a phi: the one argument that all its inputs reach.
+  if (auto *Sel = dyn_cast<SelectInst>(V))
+    return reachingBufferArg(Sel->getTrueValue(), Seen, R) &&
+           reachingBufferArg(Sel->getFalseValue(), Seen, R);
+  if (auto *PN = dyn_cast<PHINode>(V))
+    return all_of(PN->incoming_values(), [&](const Value *In) {
+      return reachingBufferArg(In, Seen, R);
+    });
+  return false;
 }
 
 static const Argument *reachingBufferArg(const Value *V) {
   SmallPtrSet<const Value *, 16> Seen;
-  return reachingBufferArg(V, Seen);
+  const Argument *R = nullptr;
+  return reachingBufferArg(V, Seen, R) ? R : nullptr;
 }
 
 static bool annotateFunction(Function &F) {
@@ -177,18 +175,5 @@ static bool runImpl(Module &M) {
 
 } // namespace
 
-PreservedAnalyses AIRAliasAnnotatePass::run(Module &M,
-                                              ModuleAnalysisManager &AM) {
-  return runImpl(M) ? PreservedAnalyses::none() : PreservedAnalyses::all();
-}
-
-bool AIRAliasAnnotateLegacy::runOnModule(Module &M) { return runImpl(M); }
-
-char AIRAliasAnnotateLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRAliasAnnotateLegacy, DEBUG_TYPE,
-                "AIR-style alias-metadata annotate", false, false)
-
-ModulePass *llvm::createAIRAliasAnnotateLegacyPass() {
-  return new AIRAliasAnnotateLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRAliasAnnotate, runImpl,
+                       "AIR-style alias-metadata annotate")

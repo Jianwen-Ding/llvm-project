@@ -49,11 +49,6 @@ using namespace llvm::PatternMatch;
 
 #define DEBUG_TYPE "agx-hoist-guarded-loads"
 
-static cl::opt<bool> AGXHoistGuardedLoadsOpt(
-    "agx-hoist-skipped-loads", cl::init(true), cl::Hidden,
-    cl::desc("Hoist loads skipped only for an index whose element was loaded "
-             "before the loop into the loop header"));
-
 namespace {
 
 class AGXHoistGuardedLoads : public FunctionPass {
@@ -191,10 +186,8 @@ bool AGXHoistGuardedLoads::runOnLoop(
       continue;
     SmallVector<LoadInst *, 4> Loads;
     for (Instruction &I : *B)
-      if (auto *LI = dyn_cast<LoadInst>(&I))
-        if (LI->isSimple() &&
-            LI->getPointerAddressSpace() == AGX::DEVICE_ADDRESS)
-          Loads.push_back(LI);
+      if (AGX::isSimpleDeviceLoad(I))
+        Loads.push_back(cast<LoadInst>(&I));
     for (LoadInst *LI : Loads) {
       Value *Ptr = LI->getPointerOperand();
       const DataLayout &DL = LI->getDataLayout();
@@ -288,8 +281,6 @@ static bool flattenHoistedGuard(BasicBlock *Body) {
 }
 
 bool AGXHoistGuardedLoads::runOnFunction(Function &F) {
-  if (!AGXHoistGuardedLoadsOpt)
-    return false;
   DominatorTree &DT = getAnalysis<DominatorTreeWrapperPass>().getDomTree();
   LoopInfo &LI = getAnalysis<LoopInfoWrapperPass>().getLoopInfo();
   bool Changed = false;

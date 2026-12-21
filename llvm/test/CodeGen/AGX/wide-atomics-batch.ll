@@ -1,6 +1,4 @@
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-expand-wide-atomics < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -stop-after=agx-expand-wide-atomics -agx-wide-atomics-batch=false < %s \
-; RUN:   | FileCheck %s --check-prefix=OFF
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s -o /dev/null
 
 ; A 64-bit read-modify-write: when the SIMD group's active threads all access
@@ -17,7 +15,6 @@
 ; CHECK:         call i32 @llvm.agx.simd.shuffle.i32
 ; CHECK:         add i64
 ; CHECK:       wide.atomic.batch.write:
-; OFF-NOT:     wide.atomic.batch
 define agx_kernel void @add64(ptr addrspace(1) %p, i64 %v, ptr addrspace(1) %out) {
   %old = atomicrmw add ptr addrspace(1) %p, i64 %v monotonic, align 8
   store i64 %old, ptr addrspace(1) %out

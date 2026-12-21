@@ -176,3 +176,10 @@ shrhi r20, r9h.cache, r66.cache, u200h, mask 0x1F
 shrhi r120.cache, r72l.cache, r5h, r120l.discard, mask 0x3FFFF
 # CHECK: shrhi r120.cache, r72l.cache, r5h, r120l.discard, mask 0x3FFFF{{ +}}// encoding: [0xae,0xe1,0x90,0xb8,0x84,0xf0,0xc0,0xb8]
 
+
+# A cmpsel X/Y uniform past u127 (32-bit) or u255h: bit 8 of its half index
+# is bit 6 of the source (Mesa's agx_pack_cmpsel_src)
+icmpsel ueq, r4, r4, 0, u129, u83
+# CHECK: icmpsel ueq, r4, r4, 0, u129, u83{{ +}}// encoding: [0x12,0x91,0x48,0x02,0x00,0xc2,0x61,0x1a,0x20,0x00]
+icmpsel ueq, r4l, r4l, 0, u255h, u3l
+# CHECK: icmpsel ueq, r4l, r4l, 0, u255h, u3l{{ +}}// encoding: [0x12,0x90,0x48,0x00,0x00,0xff,0x61,0x18,0xc0,0x00]

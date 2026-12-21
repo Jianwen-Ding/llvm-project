@@ -52,15 +52,23 @@ bool AGXInstrInfo::isSchedulingBoundary(const MachineInstr &MI,
          AGXGenInstrInfo::isSchedulingBoundary(MI, MBB, MF);
 }
 
-void AGXInstrInfo::copy32(MachineBasicBlock &MBB,
-                          MachineBasicBlock::iterator MI, const DebugLoc &DL,
-                          MCRegister Dst, MCRegister Src, bool KillSrc) const {
-  BuildMI(MBB, MI, DL, get(AGX::BITOP_I32), Dst)
+/// A move of Src to Dst as the bitop \p Desc.
+static void buildBitopMove(MachineBasicBlock &MBB,
+                           MachineBasicBlock::iterator MI, const DebugLoc &DL,
+                           const MCInstrDesc &Desc, MCRegister Dst,
+                           MCRegister Src, bool KillSrc) {
+  BuildMI(MBB, MI, DL, Desc, Dst)
       .addImm(BitopMov)
       .addImm(0)
       .addReg(Src, getKillRegState(KillSrc))
       .addImm(0)
       .addImm(0);
+}
+
+void AGXInstrInfo::copy32(MachineBasicBlock &MBB,
+                          MachineBasicBlock::iterator MI, const DebugLoc &DL,
+                          MCRegister Dst, MCRegister Src, bool KillSrc) const {
+  buildBitopMove(MBB, MI, DL, get(AGX::BITOP_I32), Dst, Src, KillSrc);
 }
 
 void AGXInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
@@ -76,12 +84,7 @@ void AGXInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     report_fatal_error("unsupported AGX register copy");
 
   if (Bits == 16) {
-    BuildMI(MBB, MI, DL, get(AGX::BITOP_I16), DestReg)
-        .addImm(BitopMov)
-        .addImm(0)
-        .addReg(SrcReg, getKillRegState(KillSrc))
-        .addImm(0)
-        .addImm(0);
+    buildBitopMove(MBB, MI, DL, get(AGX::BITOP_I16), DestReg, SrcReg, KillSrc);
     return;
   }
   if (Bits == 32) {
@@ -208,25 +211,27 @@ static bool isStackStore(unsigned Opc) {
   }
 }
 
+/// The frame index a stack access addresses, if it is the slot itself.
+static bool isWholeSlotAccess(const MachineInstr &MI, int &FrameIndex) {
+  const MachineOperand *O = getNamedOperand(MI, AGX::OpName::O);
+  // (target flags: an offset into the slot, not the slot)
+  if (!O || !O->isFI() || O->getTargetFlags())
+    return false;
+  FrameIndex = O->getIndex();
+  return true;
+}
+
 Register AGXInstrInfo::isLoadFromStackSlot(const MachineInstr &MI,
                                            int &FrameIndex) const {
-  if (!isStackLoad(MI.getOpcode()))
+  if (!isStackLoad(MI.getOpcode()) || !isWholeSlotAccess(MI, FrameIndex))
     return Register();
-  const MachineOperand *O = getNamedOperand(MI, AGX::OpName::O);
-  if (!O || !O->isFI())
-    return Register();
-  FrameIndex = O->getIndex();
   return MI.getOperand(0).getReg();
 }
 
 Register AGXInstrInfo::isStoreToStackSlot(const MachineInstr &MI,
                                           int &FrameIndex) const {
-  if (!isStackStore(MI.getOpcode()))
+  if (!isStackStore(MI.getOpcode()) || !isWholeSlotAccess(MI, FrameIndex))
     return Register();
-  const MachineOperand *O = getNamedOperand(MI, AGX::OpName::O);
-  if (!O || !O->isFI())
-    return Register();
-  FrameIndex = O->getIndex();
   return getNamedOperand(MI, AGX::OpName::R)->getReg();
 }
 
@@ -241,9 +246,7 @@ bool AGXInstrInfo::analyzeBranch(MachineBasicBlock &MBB,
 
   // Execution mask branches update the nesting counter as well as branching:
   // they cannot be removed or reversed.
-  if (I->getOpcode() != AGX::AGX_BR)
-    return true;
-  if (std::next(I) != MBB.end())
+  if (I->getOpcode() != AGX::AGX_BR || std::next(I) != MBB.end())
     return true;
   TBB = I->getOperand(0).getMBB();
   return false;
@@ -278,6 +281,29 @@ bool AGXInstrInfo::isBasicBlockPrologue(const MachineInstr &MI,
                                         Register Reg) const {
   return MI.getOpcode() == AGX::AGX_END_CF ||
          MI.getOpcode() == AGX::SET_NEST;
+}
+
+/// MachineCSE reuses a cheap instruction only from its own block or an
+/// immediate predecessor (its heuristic against longer live ranges): the
+/// same constant then takes a mov_imm per if region or loop preheader
+/// (conv3x3_pad's bound 1024 compared in nine guarded loads, the exp
+/// coefficients of softmax's two loops). Constants read as plain operands are
+/// reused from any dominating block (L15-E451); those a phi, a copy or a
+/// tied operand reads (zero accumulators, a masked load's default) would
+/// take a copy instead, and keep the heuristic.
+bool AGXInstrInfo::isAsCheapAsAMove(const MachineInstr &MI) const {
+  if ((MI.getOpcode() == AGX::MOV_IMM32 || MI.getOpcode() == AGX::MOV_IMM16) &&
+      MI.getOperand(0).getReg().isVirtual()) {
+    const MachineRegisterInfo &MRI = MI.getMF()->getRegInfo();
+    if (none_of(MRI.use_nodbg_operands(MI.getOperand(0).getReg()),
+                [](const MachineOperand &U) {
+                  const MachineInstr &UI = *U.getParent();
+                  return UI.isPHI() || UI.isCopyLike() || UI.isRegSequence() ||
+                         U.isTied() || UI.isInsertSubreg();
+                }))
+      return false;
+  }
+  return MI.isAsCheapAsAMove();
 }
 
 unsigned AGXInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {

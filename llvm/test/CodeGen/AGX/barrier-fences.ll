@@ -1,9 +1,7 @@
 ; A threadgroup barrier between two threadgroup fences (AIR's air.wg.barrier
 ; and the gpu dialect's gpu.barrier, as agx-lower-air writes them) keeps the
-; fence before it, as CUDA's __syncthreads has it; -agx-merge-barrier-fences=0
-; keeps both.
+; fence before it, as CUDA's __syncthreads has it.
 ; RUN: llc -mtriple=agx -mcpu=agx-g14c -verify-machineinstrs < %s | FileCheck %s
-; RUN: llc -mtriple=agx -mcpu=agx-g14c -agx-merge-barrier-fences=0 < %s | FileCheck %s --check-prefix=OFF
 
 ; CHECK-LABEL: exchange:
 ; CHECK:      threadgroup_store
@@ -11,10 +9,6 @@
 ; CHECK-NEXT: threadgroup_barrier
 ; CHECK-NOT:  memory_barrier
 ; CHECK:      threadgroup_load
-; OFF-LABEL:  exchange:
-; OFF:        memory_barrier 1, 2, 9
-; OFF-NEXT:   threadgroup_barrier
-; OFF-NEXT:   memory_barrier 1, 2, 9
 
 ; A fence after the barrier without one before it stays.
 ; CHECK-LABEL: after_only:

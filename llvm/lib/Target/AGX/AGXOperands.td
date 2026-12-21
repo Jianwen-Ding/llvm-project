@@ -51,6 +51,7 @@ def AGXSrcSXAsm : AGXSrcAsmOperand<"SrcSX">;
 def AGXSrcSX64Asm : AGXSrcAsmOperand<"SrcSX64">;
 def AGXSrcFAsm : AGXSrcAsmOperand<"SrcF">;
 def AGXSrcF16Asm : AGXSrcAsmOperand<"SrcF16">;
+def AGXSrcFPairAsm : AGXSrcAsmOperand<"SrcFPair">;
 def AGXCmpselSrcAsm : AGXSrcAsmOperand<"CmpselSrc">;
 
 class AGXDstAsmOperand<string name>
@@ -138,6 +139,10 @@ def AGXSrcSX64 : AGXSrcOperandBase<"SrcSX64", AGXSrcSX64Asm>;
 def AGXSrcF : AGXSrcOperandBase<"SrcF", AGXSrcFAsm>;
 // Floating point 16-bit source with abs/neg.
 def AGXSrcF16 : AGXSrcOperandBase<"SrcF16", AGXSrcF16Asm>;
+// SIMD-group matrix fragments: encoded as SrcF and Dst, but the assembler
+// also takes the 64-bit pairs (two float elements) that code generation
+// writes for simd_matrix_fmadd32.
+def AGXSrcFPair : AGXSrcOperandBase<"SrcF", AGXSrcFPairAsm>;
 // Compare-and-select value source, sized like the destination.
 def AGXCmpselSrc : AGXSrcOperandBase<"CmpselSrc", AGXCmpselSrcAsm>;
 
@@ -155,6 +160,7 @@ class AGXDstOperandBase<string kind, AsmOperandClass asm> : Operand<i32> {
 def AGXDst : AGXDstOperandBase<"Dst", AGXDstAsm>;
 // 16/32/64-bit destination.
 def AGXDst64 : AGXDstOperandBase<"Dst64", AGXDst64Asm>;
+def AGXDstPair : AGXDstOperandBase<"Dst", AGXDst64Asm>;
 // Destinations whose size bit is part of the opcode.
 def AGXDst16 : AGXDstOperandBase<"Dst16", AGXDst16Asm>;
 def AGXDst32 : AGXDstOperandBase<"Dst32", AGXDst32Asm>;

@@ -67,21 +67,5 @@ static bool asyncEventToAlloca(Module &M) {
   return Changed;
 }
 
-PreservedAnalyses AIRAsyncEventToAllocaPass::run(Module &M,
-                                                   ModuleAnalysisManager &AM) {
-  return asyncEventToAlloca(M) ? PreservedAnalyses::none()
-                               : PreservedAnalyses::all();
-}
-
-bool AIRAsyncEventToAllocaLegacy::runOnModule(Module &M) {
-  return asyncEventToAlloca(M);
-}
-
-char AIRAsyncEventToAllocaLegacy::ID = 0;
-
-INITIALIZE_PASS(AIRAsyncEventToAllocaLegacy, DEBUG_TYPE,
-                "AIR Async Event to Alloca", false, false)
-
-ModulePass *llvm::createAIRAsyncEventToAllocaLegacyPass() {
-  return new AIRAsyncEventToAllocaLegacy();
-}
+AIR_DEFINE_MODULE_PASS(AIRAsyncEventToAlloca, asyncEventToAlloca,
+                       "AIR Async Event to Alloca")

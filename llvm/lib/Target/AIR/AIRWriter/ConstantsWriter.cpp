@@ -69,9 +69,20 @@ void emitConstantsBlock(
     } else if (auto *CI = dyn_cast<ConstantInt>(C)) {
       // Always use INTEGER for ints (even zero) - AIR doesn't
       // accept NULL for integer types in some contexts.
-      int64_t Val = CI->getSExtValue();
-      V.push_back(Val >= 0 ? uint64_t(Val) << 1 : (uint64_t(-Val) << 1) | 1);
-      W.EmitRecord(bitc::CST_CODE_INTEGER, V);
+      // (signed VBR: the magnitude shifted left, the sign in bit 0; wider
+      // than 64 bits, each 64-bit word so, in a WIDE_INTEGER record)
+      auto Signed = [](uint64_t X) {
+        return (int64_t)X >= 0 ? X << 1 : ((0 - X) << 1) | 1;
+      };
+      const APInt &A = CI->getValue();
+      if (A.getBitWidth() <= 64) {
+        V.push_back(Signed((uint64_t)A.getSExtValue()));
+        W.EmitRecord(bitc::CST_CODE_INTEGER, V);
+      } else {
+        for (unsigned I = 0, N = A.getActiveWords(); I < N; I++)
+          V.push_back(Signed(A.getRawData()[I]));
+        W.EmitRecord(bitc::CST_CODE_WIDE_INTEGER, V);
+      }
     } else if (auto *CF = dyn_cast<ConstantFP>(C)) {
       V.push_back(CF->getValueAPF().bitcastToAPInt().getZExtValue());
       W.EmitRecord(bitc::CST_CODE_FLOAT, V);
@@ -95,10 +106,9 @@ void emitConstantsBlock(
       for (unsigned I = 0; I < C->getNumOperands(); I++)
         V.push_back(E.moduleConstIdx(cast<Constant>(C->getOperand(I))));
       W.EmitRecord(bitc::CST_CODE_AGGREGATE, V);
-    } else if (C->isNullValue()) {
-      // NULL for aggregate zero, pointer null, vector zero
-      W.EmitRecord(bitc::CST_CODE_NULL, V);
     } else {
+      // NULL for aggregate zero, pointer null, vector zero (and whatever else
+      // is left)
       W.EmitRecord(bitc::CST_CODE_NULL, V);
     }
   }

@@ -35,22 +35,28 @@
 //    barrier is cheaper: on subtargets with block-barrier its threadgroup
 //    barriers become block barriers.
 //
+// The transforms of AGXCodeGenPrepare are defined by theme in
+// AGXCodeGenPrepare*.cpp (declared in AGXCodeGenPrepare.h); this file has the
+// passes and the order in which AGXCodeGenPrepare runs them.
+//
 //===----------------------------------------------------------------------===//
 
+#include "AGXCodeGenPrepare.h"
 #include "AGX.h"
 #include "AGXMachineFunctionInfo.h"
 #include "AGXSubtarget.h"
 #include "llvm/ADT/GenericUniformityImpl.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/Analysis/CycleAnalysis.h"
+#include "llvm/Transforms/Utils/LoopUtils.h"
+#include "llvm/Transforms/Utils/ScalarEvolutionExpander.h"
+#include "llvm/Analysis/ScalarEvolutionExpressions.h"
+#include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Analysis/InstructionSimplify.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
-#include "llvm/Analysis/UniformityAnalysis.h"
 #include "llvm/Analysis/ValueTracking.h"
-#include "llvm/CodeGen/MachineFunction.h"
-#include "llvm/CodeGen/MachineInstr.h"
-#include "llvm/CodeGen/MachineMemOperand.h"
 #include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DiagnosticInfo.h"
@@ -72,17 +78,17 @@
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
-#include "llvm/Transforms/Utils/BypassSlowDivision.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include "llvm/Transforms/Utils/CallPromotionUtils.h"
-#include "llvm/Transforms/Utils/IntegerDivision.h"
 #include "llvm/Transforms/Utils/Local.h"
-#include "llvm/Transforms/Utils/LowerMemIntrinsics.h"
+#include "llvm/Transforms/Utils/MoveFunctionBody.h"
 #include <cmath>
-#include <map>
 #include <set>
 #include <tuple>
 
 using namespace llvm;
+using namespace llvm::AGXCGP;
 
 #define DEBUG_TYPE "agx-codegenprepare"
 
@@ -106,12 +112,8 @@ public:
 
 } // namespace
 
-char AGXAlwaysInline::ID = 0;
-
-INITIALIZE_PASS(AGXAlwaysInline, "agx-always-inline", "AGX Always Inline",
-                false, false)
-
-ModulePass *llvm::createAGXAlwaysInlinePass() { return new AGXAlwaysInline(); }
+AGX_DEFINE_PASS(AGXAlwaysInline, "agx-always-inline", "AGX Always Inline",
+                ModulePass, createAGXAlwaysInlinePass)
 
 static bool allocateExperimentalCallType(Type *Ty, unsigned &Slots) {
   if (Ty->isVoidTy())
@@ -218,6 +220,91 @@ static bool lowerIndirectCalls(Module &M) {
   return true;
 }
 
+// Single-call inlining on the experimental call path: a function that would
+// stay a real call although it has only one call site saves the call, the
+// callee-saved spills and restores around it, and the argument / result moves
+// when it is inlined into its caller instead, without duplicating any code.
+static cl::opt<unsigned> AGXInlineSingleCallMaxInstrs(
+    "agx-inline-single-call-max-instrs", cl::Hidden, cl::init(8000),
+    cl::desc("On the experimental call path, inline a function with a single "
+             "call site (from a kernel or another called function) of at most "
+             "this many IR instructions (0: never)"));
+static cl::opt<unsigned> AGXInlineSingleCallMaxMerged(
+    "agx-inline-single-call-max-merged", cl::Hidden, cl::init(0),
+    cl::desc("Upper bound on the IR instructions of a function after single "
+             "call inlining into it (0: no bound)"));
+static cl::opt<unsigned> AGXInlineSingleCallMaxDepth(
+    "agx-inline-single-call-max-depth", cl::Hidden, cl::init(0),
+    cl::desc("Upper bound on the levels of single-call functions inlined into "
+             "one function (0: no bound)"));
+static cl::opt<bool> AGXInlineSingleCallReport(
+    "agx-inline-single-call-report", cl::Hidden, cl::init(false),
+    cl::desc("Print each single-call inlining decision to stderr"));
+
+/// The functions among \p Kept to inline into their single caller instead of
+/// keeping their call (smallest first, as long as the function they end up
+/// in stays within the bounds).
+static SmallPtrSet<Function *, 16>
+selectSingleCallInlines(const SmallPtrSetImpl<Function *> &Kept) {
+  SmallPtrSet<Function *, 16> Inline;
+  if (AGXInlineSingleCallMaxInstrs == 0)
+    return Inline;
+  DenseMap<Function *, Function *> CallerOf;
+  SmallVector<Function *, 16> Candidates;
+  for (Function *F : Kept) {
+    if (!F->hasOneUse() || F->hasAddressTaken())
+      continue;
+    auto *CB = dyn_cast<CallBase>(F->user_back());
+    if (!CB || CB->getCalledFunction() != F)
+      continue;
+    Function *Caller = CB->getFunction();
+    // (a caller that is inlined itself would copy the call site)
+    if (Caller == F || (Caller->getCallingConv() != CallingConv::AGX_KERNEL &&
+                        !Kept.contains(Caller)))
+      continue;
+    if (F->getInstructionCount() > AGXInlineSingleCallMaxInstrs)
+      continue;
+    CallerOf[F] = Caller;
+    Candidates.push_back(F);
+  }
+  llvm::stable_sort(Candidates, [](Function *A, Function *B) {
+    return A->getInstructionCount() < B->getInstructionCount();
+  });
+  // Instructions and inlined levels of each function after the decisions
+  // so far.
+  DenseMap<Function *, unsigned> Size, Levels;
+  auto SizeOf = [&](Function *F) {
+    auto [It, New] = Size.try_emplace(F, 0);
+    if (New)
+      It->second = F->getInstructionCount();
+    return It->second;
+  };
+  auto Home = [&](Function *F) {
+    while (Inline.contains(F))
+      F = CallerOf[F];
+    return F;
+  };
+  for (Function *F : Candidates) {
+    Function *Into = Home(CallerOf[F]);
+    unsigned Merged = SizeOf(Into) + SizeOf(F);
+    unsigned Depth = std::max(Levels.lookup(Into), Levels.lookup(F) + 1);
+    bool Ok = (AGXInlineSingleCallMaxMerged == 0 ||
+               Merged <= AGXInlineSingleCallMaxMerged) &&
+              (AGXInlineSingleCallMaxDepth == 0 ||
+               Depth <= AGXInlineSingleCallMaxDepth);
+    if (AGXInlineSingleCallReport)
+      errs() << "inline single call: " << F->getName() << " ("
+             << SizeOf(F) << ") into " << Into->getName() << " (" << Merged
+             << ", depth " << Depth << ")" << (Ok ? "" : " skipped") << "\n";
+    if (!Ok)
+      continue;
+    Inline.insert(F);
+    Size[Into] = Merged;
+    Levels[Into] = Depth;
+  }
+  return Inline;
+}
+
 bool AGXAlwaysInline::runOnModule(Module &M) {
   bool Changed = lowerIndirectCalls(M);
   Changed |= lowerAGXRecursion(M);
@@ -278,6 +365,17 @@ bool AGXAlwaysInline::runOnModule(Module &M) {
     }
   }
 
+  SmallPtrSet<Function *, 16> SingleCallInlines;
+  if (agxExperimentalLeafCallsEnabled() && CallsWithinLimit) {
+    SmallPtrSet<Function *, 16> Kept;
+    for (Function &F : M)
+      if (!F.isDeclaration() && F.getCallingConv() != CallingConv::AGX_KERNEL &&
+          (HasKernels || F.hasLocalLinkage()) && !F.use_empty() &&
+          !F.hasFnAttribute(Attribute::NoInline) && canKeepExperimentalCall(F))
+        Kept.insert(&F);
+    SingleCallInlines = selectSingleCallInlines(Kept);
+  }
+
   SmallVector<Function *, 8> Dead;
   for (Function &F : M) {
     if (F.isDeclaration() || F.getCallingConv() == CallingConv::AGX_KERNEL)
@@ -299,7 +397,7 @@ bool AGXAlwaysInline::runOnModule(Module &M) {
     if (F.hasFnAttribute(Attribute::NoInline))
       continue;
     if (agxExperimentalLeafCallsEnabled() && CallsWithinLimit &&
-        canKeepExperimentalCall(F)) {
+        !SingleCallInlines.contains(&F) && canKeepExperimentalCall(F)) {
       F.addFnAttr(Attribute::NoInline);
       Changed = true;
       continue;
@@ -410,20 +508,13 @@ bool AGXGlobalDataArgs::runOnModule(Module &M) {
     SmallVector<Type *, 8> Params(FT->params());
     Params.push_back(I64);
     // (in F's place: AGXAlwaysInline ordered the called functions)
-    Function *NF = Function::Create(
-        FunctionType::get(FT->getReturnType(), Params, false), F->getLinkage(),
-        F->getAddressSpace(), "");
-    M.getFunctionList().insert(F->getIterator(), NF);
-    NF->copyAttributesFrom(F);
-    NF->copyMetadata(F, 0);
-    NF->setCallingConv(F->getCallingConv());
-    NF->splice(NF->begin(), F);
+    Function *NF = moveBodyToNewSignature(
+        *F, FunctionType::get(FT->getReturnType(), Params, false));
     for (auto [Old, NewArg] : zip(F->args(), NF->args())) {
       NewArg.takeName(&Old);
       Old.replaceAllUsesWith(&NewArg);
     }
     NF->getArg(FT->getNumParams())->setName("agx.global.data");
-    NF->takeName(F);
     New[F] = NF;
   }
 
@@ -482,9 +573,7 @@ bool AGXGlobalDataArgs::runOnModule(Module &M) {
       NC->setAttributes(CB->getAttributes());
       NC->setTailCallKind(CB->getTailCallKind());
       NC->setDebugLoc(CB->getDebugLoc());
-      NC->takeName(CB);
-      CB->replaceAllUsesWith(NC);
-      CB->eraseFromParent();
+      AGX::replaceAndErase(CB, NC);
     }
     F->eraseFromParent();
   }
@@ -498,20 +587,8 @@ bool AGXGlobalDataArgs::runOnModule(Module &M) {
 namespace {
 
 class AGXCodeGenPrepare : public FunctionPass {
-  bool expandDivisions(Function &F);
-  bool expandMemIntrinsics(Function &F, const TargetTransformInfo &TTI);
-  bool unifyExits(Function &F);
-  bool lowerConstrainedFP(Function &F);
-  bool lowerDivergentShuffles(Function &F, const TargetTransformInfo &TTI);
-  bool foldLaneIdentities(Function &F);
-  bool lowerMatrixFMA(Function &F, const AGXSubtarget &ST);
-  bool flushHalfDenormals(Function &F);
-  bool flushFloatMinMax(Function &F);
-  bool diagnoseDoubles(Function &F);
-  bool fenceHostCoherentAccesses(Function &F);
-  bool useBlockBarriers(Function &F, const AGXSubtarget &ST);
-  bool expandMath(Function &F, const AGXSubtarget &ST);
-  bool combineUniformAtomics(Function &F, const TargetTransformInfo &TTI);
+  /// The entry test of pow2DivisorVersions, where it copied the function.
+  BasicBlock *Pow2Test = nullptr;
 
 public:
   static char ID;
@@ -540,930 +617,13 @@ FunctionPass *llvm::createAGXCodeGenPreparePass() {
   return new AGXCodeGenPrepare();
 }
 
-/// Division by a power of two is a shift, and 32-bit division by another
-/// constant is a multiply-high; both are left to instruction selection.
-static cl::opt<bool> Div64ConstMulHi(
-    "agx-div64-const-mulhi", cl::init(true), cl::Hidden,
-    cl::desc("64-bit division by a constant as instruction selection's "
-             "multiply-high (the 64-bit high product is four multiply-adds)"));
-
-static bool isCheapDivision(const BinaryOperator &BO) {
-  auto *C = dyn_cast<ConstantInt>(BO.getOperand(1));
-  if (!C)
-    return false;
-  if (C->getValue().isPowerOf2())
-    return true;
-  return BO.getType()->isIntegerTy(32) ||
-         (Div64ConstMulHi && BO.getType()->isIntegerTy(64));
-}
-
-static cl::opt<bool> ShareDivisors(
-    "agx-share-divisors", cl::init(true), cl::Hidden,
-    cl::desc("Compute the reciprocal of a 32-bit divisor once where the "
-             "divisor is defined, shared by every division by it"));
-
-namespace {
-/// The divisor-only part of a 32-bit division: |y|, whether y < 0, and the
-/// estimate z of 2^32 / |y|.
-struct Divisor {
-  Value *Y, *Neg, *Z;
-};
-
-/// Divisors computed once each. A divisor that is a cheap pure expression
-/// (a front end's umax(y, 1), a trunc of a 64-bit value) is rebuilt right after
-/// the latest of its leaves, so that copies of it in different blocks (the
-/// unrolled iterations of a loop, the fast paths of 64-bit divisions) share
-/// one reciprocal.
-class DivisorCache {
-  Function &F;
-  DominatorTree DT;
-  DenseMap<Value *, Value *> Hoisted;
-  std::map<SmallVector<uintptr_t, 6>, Value *> Exprs;
-  DenseMap<std::pair<Value *, unsigned>, Divisor> Divisors;
-
-  static bool isCheapPure(const Instruction &I) {
-    if (isa<CastInst, BinaryOperator, ICmpInst, SelectInst>(I))
-      return !isa<BinaryOperator>(I) || !I.isIntDivRem();
-    if (auto *II = dyn_cast<IntrinsicInst>(&I))
-      switch (II->getIntrinsicID()) {
-      case Intrinsic::umax:
-      case Intrinsic::umin:
-      case Intrinsic::smax:
-      case Intrinsic::smin:
-      case Intrinsic::abs:
-        return true;
-      default:
-        break;
-      }
-    return false;
-  }
-
-  /// Where a value defined by V can first be used.
-  BasicBlock::iterator after(Value *V) {
-    if (auto *I = dyn_cast_or_null<Instruction>(V)) {
-      if (isa<PHINode>(I))
-        return I->getParent()->getFirstInsertionPt();
-      return std::next(I->getIterator());
-    }
-    return F.getEntryBlock().getFirstInsertionPt();
-  }
-
-  /// The later of two definition points on one dominator chain.
-  Value *later(Value *A, Value *B) {
-    auto *IA = dyn_cast<Instruction>(A), *IB = dyn_cast<Instruction>(B);
-    if (!IA)
-      return B;
-    if (!IB)
-      return A;
-    return DT.dominates(IA, IB) ? B : A;
-  }
-
-  /// V rebuilt after its leaves; Last is set to the latest leaf (or null).
-  Value *hoist(Value *V, Value *&Last, unsigned Depth = 0) {
-    auto *I = dyn_cast<Instruction>(V);
-    if (!I) {
-      Last = nullptr;
-      return V;
-    }
-    if (Depth > 4 || !isCheapPure(*I)) {
-      Last = I;
-      return I;
-    }
-    if (Value *H = Hoisted.lookup(I)) {
-      Last = H;
-      return H;
-    }
-    SmallVector<Value *, 3> Ops;
-    Value *Latest = nullptr;
-    SmallVector<uintptr_t, 6> Key{I->getOpcode(),
-                                  reinterpret_cast<uintptr_t>(I->getType())};
-    if (auto *Cmp = dyn_cast<CmpInst>(I))
-      Key.push_back(Cmp->getPredicate());
-    if (auto *II = dyn_cast<IntrinsicInst>(I))
-      Key.push_back(II->getIntrinsicID());
-    unsigned NOps = isa<CallInst>(I) ? cast<CallInst>(I)->arg_size()
-                                     : I->getNumOperands();
-    for (unsigned N = 0; N < NOps; ++N) {
-      Value *L;
-      Value *Op = hoist(I->getOperand(N), L, Depth + 1);
-      Latest = L ? (Latest ? later(Latest, L) : L) : Latest;
-      Ops.push_back(Op);
-      Key.push_back(reinterpret_cast<uintptr_t>(Op));
-    }
-    if (I->getType()->isVectorTy()) {
-      Last = I;
-      return I;
-    }
-    Value *&E = Exprs[Key];
-    if (!E) {
-      Instruction *C = I->clone();
-      C->setName(I->getName() + ".div");
-      for (unsigned N = 0; N < NOps; ++N)
-        C->setOperand(N, Ops[N]);
-      C->dropPoisonGeneratingAnnotations();
-      C->insertBefore(after(Latest));
-      E = C;
-    }
-    Hoisted[I] = E;
-    Last = E;
-    return E;
-  }
-
-public:
-  DivisorCache(Function &F) : F(F), DT(F) {}
-
-  Divisor get(Value *Y, bool IsSigned, BinaryOperator &At) {
-    Value *Last = nullptr;
-    Value *H = ShareDivisors ? hoist(Y, Last) : Y;
-    auto [It, New] = Divisors.try_emplace({H, unsigned(IsSigned)});
-    if (!New)
-      return It->second;
-    IRBuilder<> B(ShareDivisors ? &*after(Last) : &At);
-    Value *YAbs = H, *Neg = nullptr;
-    if (IsSigned) {
-      Neg = B.CreateICmpSLT(H, B.getInt32(0));
-      YAbs = B.CreateSelect(Neg, B.CreateNeg(H), H);
-    }
-    Value *FY = B.CreateUIToFP(YAbs, B.getFloatTy());
-    Value *Rcp = B.CreateUnaryIntrinsic(Intrinsic::agx_rcp, FY);
-    Value *Scaled =
-        B.CreateFMul(Rcp, ConstantFP::get(B.getFloatTy(), 4294966784.0));
-    Value *Z = B.CreateFPToUI(Scaled, B.getInt32Ty());
-    Value *P = B.CreateMul(
-        B.CreateZExt(Z, B.getInt64Ty()),
-        B.CreateZExt(B.CreateMul(B.CreateNeg(YAbs), Z), B.getInt64Ty()));
-    Z = B.CreateAdd(Z, B.CreateTrunc(B.CreateLShr(P, 32), B.getInt32Ty()));
-    Divisor D{YAbs, Neg, Z};
-    if (ShareDivisors)
-      It->second = D;
-    else
-      Divisors.erase(It);
-    return D;
-  }
-};
-} // namespace
-
-/// A 32-bit division or remainder without a loop, as AMDGPU expands them
-/// (AMDGPUCodeGenPrepare::expandDivRem32): an estimate of 2^32 / y from the
-/// f32 reciprocal, one Newton-Raphson step in integers, then two corrections,
-/// which is exact when the reciprocal is within 1 ulp. The hardware's rcp is
-/// within 0.75 ulp for every mantissa (Apple-M2-Playground 2026-10-20-fdiv32).
-/// Division by zero gives all ones (remainder: x), as on NVIDIA GPUs. The
-/// divisor's part comes from Divisors, shared by divisions by the same value.
-static Value *expandDivRem32(BinaryOperator &BO, DivisorCache &Divisors) {
-  IRBuilder<> B(&BO);
-  Instruction::BinaryOps Op = BO.getOpcode();
-  bool IsSigned = Op == Instruction::SDiv || Op == Instruction::SRem;
-  bool IsRem = Op == Instruction::URem || Op == Instruction::SRem;
-  Type *I32 = B.getInt32Ty();
-  Value *X = BO.getOperand(0);
-  // umax(d, 1) (a PTX front end's guard of the division, which selects its
-  // own result where d is zero): the expansion of d, whose zero divisor is
-  // replaced below by the result of dividing by one, so no maximum.
-  using namespace PatternMatch;
-  Value *Y0 = BO.getOperand(1), *Guarded = nullptr;
-  if (!IsSigned && match(Y0, m_UMax(m_Value(Guarded), m_One())))
-    Y0 = Guarded;
-  // A front end's guard of a signed division, d + 1 <u 2 ? 1 : d (d = 0 and
-  // -1, whose results it selects itself): the expansion of d, as above
-  // (d = -1 ? 1 : d where d is known nonzero)
-  bool GuardsZero = !IsSigned;
-  if (IsSigned &&
-      match(Y0, m_Select(m_SpecificICmp(ICmpInst::ICMP_ULT,
-                                        m_Add(m_Value(Guarded), m_One()),
-                                        m_SpecificInt(2)),
-                         m_One(), m_Deferred(Guarded)))) {
-    Y0 = Guarded;
-    GuardsZero = true;
-  } else if (IsSigned &&
-             match(Y0, m_Select(m_SpecificICmp(ICmpInst::ICMP_EQ,
-                                               m_Value(Guarded), m_AllOnes()),
-                                m_One(), m_Deferred(Guarded)))) {
-    Y0 = Guarded;
-  }
-  Divisor D = Divisors.get(Y0, IsSigned, BO);
-  Value *Y = D.Y, *Z = D.Z;
-  Value *XNeg = nullptr, *Neg = nullptr;
-  if (IsSigned) {
-    XNeg = B.CreateICmpSLT(X, B.getInt32(0));
-    Neg = IsRem ? XNeg : B.CreateXor(XNeg, D.Neg);
-    X = B.CreateSelect(XNeg, B.CreateNeg(X), X);
-  }
-  auto MulHi = [&](Value *A, Value *C) {
-    Value *P = B.CreateMul(B.CreateZExt(A, B.getInt64Ty()), B.CreateZExt(C, B.getInt64Ty()));
-    return B.CreateTrunc(B.CreateLShr(P, 32), I32);
-  };
-  Value *Q = MulHi(X, Z);
-  Value *R = B.CreateSub(X, B.CreateMul(Q, Y));
-  for (int I = 0; I < 2; ++I) {
-    Value *C = B.CreateICmpUGE(R, Y);
-    Q = B.CreateSelect(C, B.CreateAdd(Q, B.getInt32(1)), Q);
-    R = B.CreateSelect(C, B.CreateSub(R, Y), R);
-  }
-  Value *Res = IsRem ? R : Q;
-  if (IsSigned)
-    Res = B.CreateSelect(Neg, B.CreateNeg(Res), Res);
-  if (Guarded) {
-    // where the uses (through at most two single-use selects of which it is
-    // the false value) select another value for d = 0, as a front end's do, no
-    // select
-    // (signed: and for d = -1 too)
-    Value *V = &BO;
-    bool Zero = false, MinusOne = !IsSigned;
-    for (int Depth = 0; Depth < 2 && V->hasOneUse(); ++Depth) {
-      auto *Sel = dyn_cast<SelectInst>(V->user_back());
-      if (!Sel || Sel->getFalseValue() != V)
-        break;
-      Zero |= match(
-          Sel->getCondition(),
-          m_SpecificICmp(ICmpInst::ICMP_EQ, m_Specific(Guarded), m_Zero()));
-      MinusOne |= match(
-          Sel->getCondition(),
-          m_SpecificICmp(ICmpInst::ICMP_EQ, m_Specific(Guarded), m_AllOnes()));
-      V = Sel;
-    }
-    if ((Zero || !GuardsZero) && MinusOne)
-      return Res;
-    // where the guard took 1 (d = 0, or signed d = -1): x / 1 = x, x % 1 = 0
-    Value *One = !IsSigned    ? B.CreateICmpEQ(Y0, B.getInt32(0))
-                 : GuardsZero ? B.CreateICmpULT(B.CreateAdd(Y0, B.getInt32(1)),
-                                                B.getInt32(2))
-                              : B.CreateICmpEQ(Y0, B.getInt32(-1));
-    return B.CreateSelect(One, IsRem ? B.getInt32(0) : BO.getOperand(0), Res);
-  }
-  Value *Zero = B.CreateICmpEQ(Y0, B.getInt32(0));
-  return B.CreateSelect(Zero, IsRem ? BO.getOperand(0) : B.getInt32(-1), Res);
-}
-
-namespace {
-struct Guard16 {
-  Value *D = nullptr;                          // the unguarded divisor
-  SmallVector<std::pair<Instruction *, bool>, 4> Roots; // (value, remainder)
-  SmallVector<Instruction *, 8> Dead;
-};
-} // namespace
-
-/// A front end guards a signed division's divisor as d = -1 ? 1 : d, or as
-/// d + 1 <u 2 ? 1 : d (d = 0 and -1), and selects its results itself there:
-/// the quotient -x and all ones, the remainder 0 and x (the remainder taken
-/// as x - q d' where DivRemPairs decomposed it). The expansion gives those
-/// values when it divides by d itself (-x wrapping as the select's does,
-/// x - q 0 = x, x - (-x)(-1) = 0), so where every use of the division is such
-/// a select (or the decomposed remainder ending in them), it divides by d and
-/// the selects go.
-static std::optional<Guard16> matchGuard16(BinaryOperator &BO) {
-  using namespace PatternMatch;
-  bool IsRem = BO.getOpcode() == Instruction::SRem;
-  Value *Y = BO.getOperand(1), *D;
-  Value *GuardSel = Y;
-  if (auto *Fr = dyn_cast<FreezeInst>(Y))
-    GuardSel = Fr->getOperand(0);
-  // (d + 1 <u 2: the guard takes d = 0 too, whose results the selects must
-  // then give; with d = -1 alone, division by 0 is undefined)
-  bool GuardsZero;
-  if (match(GuardSel, m_Select(m_SpecificICmp(ICmpInst::ICMP_ULT,
-                                              m_Add(m_Value(D), m_One()),
-                                              m_SpecificInt(2)),
-                               m_One(), m_Deferred(D))))
-    GuardsZero = true;
-  else if (match(GuardSel,
-                 m_Select(m_SpecificICmp(ICmpInst::ICMP_EQ, m_Value(D),
-                                         m_AllOnes()),
-                          m_One(), m_Deferred(D))))
-    GuardsZero = false;
-  else
-    return std::nullopt;
-  Value *X = BO.getOperand(0);
-  auto IsX = [&](Value *V) {
-    auto *Fr = dyn_cast<FreezeInst>(X);
-    return V == X || (Fr && V == Fr->getOperand(0));
-  };
-  // 1: selects d = -1's value, 2: d = 0's (the expansion by d gives
-  // quotient -x and all ones, remainder 0 and x), 0: neither
-  auto Kind = [&](SelectInst *S, bool Rem) {
-    Value *C = S->getCondition(), *T = S->getTrueValue(), *N;
-    if (match(C, m_SpecificICmp(ICmpInst::ICMP_EQ, m_Specific(D),
-                                m_AllOnes())))
-      return (Rem ? match(T, m_Zero())
-                  : match(T, m_Neg(m_Value(N))) && IsX(N))
-                 ? 1
-                 : 0;
-    if (match(C, m_SpecificICmp(ICmpInst::ICMP_EQ, m_Specific(D), m_Zero())))
-      return (Rem ? IsX(T) : match(T, m_AllOnes())) ? 2 : 0;
-    return 0;
-  };
-  Guard16 G;
-  G.D = D;
-  // the chain of selects of such values from V, each the false value of the
-  // next and used once but the last: its last is a root, the value of the
-  // expansion's quotient or remainder if the chain covers what the guard
-  // changed (quotient: d = -1; and d = 0 if the guard takes it)
-  auto Chain = [&](Instruction *V, bool Rem) {
-    bool MinusOne = false, Zero = false;
-    Instruction *Start = V;
-    while (V->hasOneUse()) {
-      auto *S = dyn_cast<SelectInst>(V->user_back());
-      int K = S && S->getFalseValue() == V ? Kind(S, Rem) : 0;
-      if (!K)
-        break;
-      (K == 1 ? MinusOne : Zero) = true;
-      if (V != Start)
-        G.Dead.push_back(V);
-      V = S;
-    }
-    if (V == Start || (!Rem && !MinusOne) || (GuardsZero && !Zero))
-      return false;
-    G.Roots.push_back({V, Rem});
-    return true;
-  };
-  for (User *U : BO.users()) {
-    auto *I = dyn_cast<Instruction>(U);
-    if (!I)
-      return std::nullopt;
-    // x - q d' (DivRemPairs): mul(q, d') used once by sub(x, mul)
-    Value *M;
-    if (!IsRem && match(I, m_c_Mul(m_Specific(&BO), m_Specific(Y))) &&
-        I->hasOneUse() &&
-        match(I->user_back(), m_Sub(m_Value(M), m_Specific(I))) && IsX(M)) {
-      G.Dead.push_back(I);
-      G.Dead.push_back(cast<Instruction>(I->user_back()));
-      if (!Chain(I->user_back(), true))
-        return std::nullopt;
-      continue;
-    }
-    // a chain from the division, through this select
-    auto *S = dyn_cast<SelectInst>(I);
-    if (!S || S->getFalseValue() != &BO || !Kind(S, IsRem))
-      return std::nullopt;
-    bool MinusOne = Kind(S, IsRem) == 1, Zero = !MinusOne;
-    Instruction *V = S;
-    while (V->hasOneUse()) {
-      auto *S2 = dyn_cast<SelectInst>(V->user_back());
-      int K = S2 && S2->getFalseValue() == V ? Kind(S2, IsRem) : 0;
-      if (!K)
-        break;
-      (K == 1 ? MinusOne : Zero) = true;
-      G.Dead.push_back(V);
-      V = S2;
-    }
-    if ((!IsRem && !MinusOne) || (GuardsZero && !Zero))
-      return std::nullopt;
-    G.Roots.push_back({V, IsRem});
-  }
-  if (G.Roots.empty())
-    return std::nullopt;
-  return G;
-}
-
-/// Division and remainder of at most 16 bits (8- and 16-bit PTX div / rem):
-/// the operands (magnitudes at most 2^16) are exact floats, and
-/// q = trunc(x rcp(y) (1 + 2^-18)) is the quotient rounded toward zero, signs
-/// included, with no correction: the factor makes up for rcp's error (within
-/// 0.75 ulp, far below 2^-19) and the products' roundings, so the biased value
-/// is never below |x / y| in magnitude, and it exceeds it by less than
-/// |x / y| 2^-17, which is below 1 / |y| (|x| < 2^16): it never reaches the
-/// next integer up from a quotient that is not one (at most 1 - 1 / |y| above
-/// an integer). The remainder is x - q y. Division by zero gives all ones
-/// (remainder: x), as the 32-bit expansion does; the signed overflow
-/// -2^(n-1) / -1 wraps.
-static Value *expandDivRem16(BinaryOperator &BO) {
-  IRBuilder<> B(&BO);
-  Instruction::BinaryOps Op = BO.getOpcode();
-  bool IsSigned = Op == Instruction::SDiv || Op == Instruction::SRem;
-  bool IsRem = Op == Instruction::URem || Op == Instruction::SRem;
-  Type *Ty = BO.getType();
-  Type *I32 = B.getInt32Ty(), *F32 = B.getFloatTy();
-  std::optional<Guard16> G;
-  if (IsSigned)
-    G = matchGuard16(BO);
-  Value *X0 = BO.getOperand(0);
-  Value *Y0 = G ? G->D : BO.getOperand(1);
-  if (G && isa<FreezeInst>(BO.getOperand(1)))
-    Y0 = B.CreateFreeze(Y0);
-  auto ToF = [&](Value *V) {
-    return IsSigned ? B.CreateSIToFP(V, F32) : B.CreateUIToFP(V, F32);
-  };
-  // (converted from the narrow values: the 8- and 16-bit conversion modes
-  // extend them themselves)
-  Value *Rcp = B.CreateUnaryIntrinsic(Intrinsic::agx_rcp, ToF(Y0));
-  Rcp = B.CreateFMul(Rcp, ConstantFP::get(F32, 1.0 + 0x1p-18));
-  Value *P = B.CreateFMul(ToF(X0), Rcp);
-  // (no select where d is not zero: known, or guarded as d + 1 <u 2 ? 1 : d)
-  using namespace PatternMatch;
-  Value *YG = Y0, *DG;
-  if (auto *Fr = dyn_cast<FreezeInst>(YG))
-    YG = Fr->getOperand(0);
-  bool NonZero =
-      isKnownNonZero(Y0, SimplifyQuery(BO.getDataLayout())) ||
-      match(YG, m_Select(m_SpecificICmp(ICmpInst::ICMP_ULT,
-                                        m_Add(m_Value(DG), m_One()),
-                                        m_SpecificInt(2)),
-                         m_One(), m_Deferred(DG)));
-  Value *Q = IsSigned ? B.CreateFPToSI(P, I32) : B.CreateFPToUI(P, I32);
-  Value *Q16 = B.CreateTrunc(Q, Ty);
-  Value *Quot = Q16;
-  if (!NonZero)
-    Quot = B.CreateSelect(B.CreateICmpEQ(Y0, ConstantInt::get(Ty, 0)),
-                          ConstantInt::getAllOnesValue(Ty), Q16);
-  // (the remainder in the narrow type, only its low bits being kept; by
-  // zero, x - q 0 = x needs no select, but the conversion of an infinity or
-  // NaN is poison, so frozen then)
-  Value *QR = NonZero ? Q16 : nullptr;
-  auto Rem = [&] {
-    if (!QR)
-      QR = B.CreateFreeze(Q16);
-    return B.CreateSub(X0, B.CreateMul(QR, Y0));
-  };
-  Value *Res = IsRem ? Rem() : Quot;
-  if (G) {
-    Value *R = nullptr;
-    for (auto [Root, RootRem] : G->Roots) {
-      Value *V = RootRem == IsRem ? Res : (R ? R : (R = Rem()));
-      Root->replaceAllUsesWith(V);
-    }
-    for (auto [Root, RootRem] : G->Roots)
-      Root->eraseFromParent();
-    for (Instruction *I : reverse(G->Dead))
-      if (I != &BO && I->use_empty())
-        I->eraseFromParent();
-  }
-  return Res;
-}
-
-static cl::opt<bool> AGXNarrowDivisions(
-    "agx-narrow-divisions", cl::init(true), cl::Hidden,
-    cl::desc("8- and 16-bit division and remainder from the float reciprocal "
-             "with one integer correction (otherwise LLVM's bit loop)"));
-
-static cl::opt<bool> AGXLaunchDivisors(
-    "agx-launch-divisors", cl::init(false), cl::Hidden,
-    cl::desc("Divide by a 32-bit kernel argument with a multiplier and "
-             "shifts the launch computes (.agx.kernels extension 7)"));
-
-/// At most this many divisors per kernel take their multipliers from the
-/// launch (three uniforms each).
-static constexpr unsigned MaxLaunchDivisors = 8;
-
-/// The kernel argument and 32-bit word of it that divisor Y is, if any: an
-/// i32 argument, or the low or high word of an i64 one or the low word of an
-/// extended i32 one (as the 32-bit fast path of a 64-bit division takes
-/// them).
-static std::optional<std::pair<unsigned, unsigned>>
-launchDivisorSource(Value *Y) {
-  using namespace PatternMatch;
-  auto Unfrozen = [](Value *V) {
-    auto *Fr = dyn_cast<FreezeInst>(V);
-    return Fr ? Fr->getOperand(0) : V;
-  };
-  Y = Unfrozen(Y);
-  // umax(d, 1), a front end's guard of a PTX division's divisor: the launch
-  // computes the values of max(d, 1) (word 2 and 3 stand for words 0 and 1
-  // so guarded)
-  Value *Guarded;
-  if (match(Y, m_UMax(m_Value(Guarded), m_One()))) {
-    auto Src = launchDivisorSource(Guarded);
-    if (!Src || Src->second >= 2)
-      return std::nullopt;
-    return std::pair(Src->first, Src->second + 2);
-  }
-  if (auto *A = dyn_cast<Argument>(Y))
-    return A->getType()->isIntegerTy(32)
-               ? std::optional(std::pair(A->getArgNo(), 0u))
-               : std::nullopt;
-  auto *T = dyn_cast<TruncInst>(Y);
-  if (!T || !T->getType()->isIntegerTy(32))
-    return std::nullopt;
-  Value *V = Unfrozen(T->getOperand(0));
-  unsigned Word = 0;
-  const APInt *Sh;
-  if (match(V, m_LShr(m_Value(V), m_APInt(Sh)))) {
-    if (*Sh != 32)
-      return std::nullopt;
-    V = Unfrozen(V);
-    Word = 1;
-  }
-  if (auto *A = dyn_cast<Argument>(V); A && A->getType()->isIntegerTy(64))
-    return std::pair(A->getArgNo(), Word);
-  // the low word of an extended i32 argument (an index built from 32-bit
-  // arguments) is the argument
-  Value *Narrow;
-  if (Word == 0 && match(V, m_ZExtOrSExt(m_Value(Narrow))))
-    if (auto *A = dyn_cast<Argument>(Narrow); A && A->getType()->isIntegerTy(32))
-      return std::pair(A->getArgNo(), 0u);
-  return std::nullopt;
-}
-
-/// A 32-bit division or remainder by a kernel argument, with the multiplier
-/// m and shifts s1, s2 of its divisor that the launch computes
-/// (llvm.agx.launch.value): t = mulhi(x, m), q = (t + ((x - t) >> s1)) >> s2,
-/// exact for every 32-bit x (Granlund and Montgomery, "Division by Invariant
-/// Integers using Multiplication", PLDI 1994, section 4). A zero divisor has
-/// m = s1 = s2 = 0: q = x, so the remainder is x; the quotient is all ones,
-/// as in expandDivRem32.
-static Value *expandLaunchDivRem32(BinaryOperator &BO, unsigned Arg,
-                                   unsigned Word) {
-  IRBuilder<> B(&BO);
-  Instruction::BinaryOps Op = BO.getOpcode();
-  bool IsSigned = Op == Instruction::SDiv || Op == Instruction::SRem;
-  bool IsRem = Op == Instruction::URem || Op == Instruction::SRem;
-  Type *I32 = B.getInt32Ty();
-  Function *LV = Intrinsic::getOrInsertDeclaration(
-      BO.getModule(), Intrinsic::agx_launch_value);
-  // words 2 and 3: max(d, 1) of word 0 or 1 (kinds 6 to 8)
-  bool Guarded = Word >= 2;
-  auto Launch = [&](unsigned Kind) {
-    return B.CreateCall(
-        LV, {B.getInt32(Arg), B.getInt32(Word & 1),
-             B.getInt32(Kind + (Guarded ? 6 : IsSigned ? 3 : 0))});
-  };
-  Value *X = BO.getOperand(0), *Y = BO.getOperand(1);
-  Value *Neg = nullptr;
-  if (IsSigned) {
-    Value *XNeg = B.CreateICmpSLT(X, B.getInt32(0));
-    Value *YNeg = B.CreateICmpSLT(Y, B.getInt32(0));
-    Neg = IsRem ? XNeg : B.CreateXor(XNeg, YNeg);
-    X = B.CreateSelect(XNeg, B.CreateNeg(X), X);
-    Y = B.CreateSelect(YNeg, B.CreateNeg(Y), Y);
-  }
-  Value *P = B.CreateMul(B.CreateZExt(X, B.getInt64Ty()),
-                         B.CreateZExt(Launch(0), B.getInt64Ty()));
-  Value *T = B.CreateTrunc(B.CreateLShr(P, 32), I32);
-  Value *Q = B.CreateLShr(
-      B.CreateAdd(T, B.CreateLShr(B.CreateSub(X, T), Launch(1))), Launch(2));
-  Value *Res = IsRem ? B.CreateSub(X, B.CreateMul(Q, Y)) : Q;
-  if (IsSigned)
-    Res = B.CreateSelect(Neg, B.CreateNeg(Res), Res);
-  if (IsRem || Guarded)
-    return Res;
-  Value *Zero = B.CreateICmpEQ(BO.getOperand(1), B.getInt32(0));
-  return B.CreateSelect(Zero, B.getInt32(-1), Res);
-}
-
-static cl::opt<bool> AGXNewtonDiv64(
-    "agx-newton-div64", cl::init(true), cl::Hidden,
-    cl::desc("Expand 64-bit division and remainder with a reciprocal estimate "
-             "and Newton-Raphson steps in integers instead of a bit loop"));
-
-// Each expansion is ~200 bytes of code more than the loop, in every kernel
-// that divides, whether or not its 64-bit case runs; a kernel that divides by
-// many 64-bit values (PyTorch's strided copies: their 32-bit case is the one
-// that runs) keeps the compact loop rather than grow past the instruction
-// fetch's reach (AGX Performance Simulator: permute4d, 6 divisions, 13.9 ->
-// 16.4 KB, +24% cycles per SIMD group with 24 groups per core).
-static cl::opt<unsigned> AGXNewtonDiv64Max(
-    "agx-newton-div64-max", cl::init(4), cl::Hidden,
-    cl::desc("Most 64-bit division expansions per function with "
-             "-agx-newton-div64 (the others take the bit loop)"));
-
-/// A 64-bit division or remainder without the 64-iteration bit loop, as
-/// AMDGPU expands them (AMDGPUTargetLowering::LowerUDIVREM64): an estimate
-/// of 2^64 / y from the f32 reciprocal, two Newton-Raphson steps in
-/// integers, the quotient as the high half of x times it, and corrections.
-/// The estimate is kept below 2^64 / y (the f32 value of y and the hardware
-/// reciprocal are within a few units of 2^-24, the estimate is scaled by
-/// 1 - 2^-19), each step stays below it (x (2 - y x) <= 1 / y, truncated),
-/// so the quotient is at most x / y, and at most two below it after the
-/// steps: corrections that add one while the remainder is at least y give
-/// the exact result.
-/// Division by zero gives all ones (remainder: x), as the 32-bit expansion.
-/// Returns the quotient and the remainder (both signed for a signed
-/// operation), so that a division and remainder of the same operands share
-/// one expansion.
-static std::pair<Value *, Value *> expandDivRem64(BinaryOperator &BO) {
-  IRBuilder<> B(&BO);
-  Instruction::BinaryOps Op = BO.getOpcode();
-  bool IsSigned = Op == Instruction::SDiv || Op == Instruction::SRem;
-  Type *I32 = B.getInt32Ty(), *I64 = B.getInt64Ty(), *I128 = B.getInt128Ty();
-  Type *F32 = B.getFloatTy();
-  Value *X = BO.getOperand(0), *Y0 = BO.getOperand(1);
-  Value *Y = Y0, *XNeg = nullptr, *YNeg = nullptr;
-  if (IsSigned) {
-    XNeg = B.CreateICmpSLT(X, B.getInt64(0));
-    YNeg = B.CreateICmpSLT(Y, B.getInt64(0));
-    X = B.CreateSelect(XNeg, B.CreateNeg(X), X);
-    Y = B.CreateSelect(YNeg, B.CreateNeg(Y), Y);
-  }
-  Value *Zero = B.CreateICmpEQ(Y, B.getInt64(0));
-  Y = B.CreateSelect(Zero, B.getInt64(1), Y);
-  auto MulHi = [&](Value *A, Value *C) {
-    Value *P = B.CreateMul(B.CreateZExt(A, I128), B.CreateZExt(C, I128));
-    return B.CreateTrunc(B.CreateLShr(P, 64), I64);
-  };
-  Value *Z;
-  unsigned Corrections = 2;
-  if (auto *C = dyn_cast<ConstantInt>(Y); C && !C->isZero() && !C->isOne()) {
-    // a constant divisor: floor(2^64 / y) exactly, so the quotient is at
-    // most one below x / y (x / y - x z / 2^64 < x / 2^64 < 1, and the
-    // truncation of the multiply-high)
-    Z = B.getInt64(APInt::getMaxValue(64).udiv(C->getValue()).getZExtValue());
-  } else {
-    // y as an f32 (from its halves: an i64 conversion is not native), its
-    // reciprocal scaled to 2^64 (1 - 2^-19), split into halves for the
-    // conversion back (x - hi 2^32 is exact)
-    Value *YLo = B.CreateUIToFP(B.CreateTrunc(Y, I32), F32);
-    Value *YHi = B.CreateUIToFP(B.CreateTrunc(B.CreateLShr(Y, 32), I32), F32);
-    Value *FY = B.CreateIntrinsic(Intrinsic::fma, {F32},
-                                  {YHi, ConstantFP::get(F32, 4294967296.0), YLo});
-    Value *Rcp = B.CreateUnaryIntrinsic(Intrinsic::agx_rcp, FY);
-    Value *E = B.CreateFMul(Rcp, ConstantFP::get(F32, 0x1.ffffcp63));
-    Value *EHi = B.CreateUnaryIntrinsic(
-        Intrinsic::trunc, B.CreateFMul(E, ConstantFP::get(F32, 0x1p-32)));
-    Value *ELo = B.CreateIntrinsic(Intrinsic::fma, {F32},
-                                   {EHi, ConstantFP::get(F32, -4294967296.0), E});
-    Z = B.CreateOr(
-        B.CreateShl(B.CreateZExt(B.CreateFPToUI(EHi, I32), I64), 32),
-        B.CreateZExt(B.CreateFPToUI(ELo, I32), I64));
-    Value *NegY = B.CreateNeg(Y);
-    for (int I = 0; I < 2; ++I)
-      Z = B.CreateAdd(Z, MulHi(Z, B.CreateMul(NegY, Z)));
-  }
-  Value *Q = MulHi(X, Z);
-  Value *R = B.CreateSub(X, B.CreateMul(Q, Y));
-  // Corrections without a loop (a loop's trip count is what loop strength
-  // reduction would rewrite back into a division): the quotient is at most
-  // two below x / y (after the steps the estimate is within about two units
-  // of 2^64 / y, so x z / 2^64 is within three of x / y; an exact model of
-  // the f32 steps with the reciprocal two units off, over 15,000 random and
-  // edge pairs, never needs a third). Each correction is code in every
-  // kernel that divides, whether or not the 64-bit case runs.
-  for (unsigned I = 0; I < Corrections; ++I) {
-    Value *C = B.CreateICmpUGE(R, Y);
-    Q = B.CreateSelect(C, B.CreateAdd(Q, B.getInt64(1)), Q);
-    R = B.CreateSelect(C, B.CreateSub(R, Y), R);
-  }
-  if (IsSigned) {
-    Q = B.CreateSelect(B.CreateXor(XNeg, YNeg), B.CreateNeg(Q), Q);
-    R = B.CreateSelect(XNeg, B.CreateNeg(R), R);
-  }
-  return {B.CreateSelect(Zero, B.getInt64(-1), Q),
-          B.CreateSelect(Zero, BO.getOperand(0), R)};
-}
-
-bool AGXCodeGenPrepare::expandDivisions(Function &F) {
-  // 64-bit divisions whose operands fit in 32 bits (checked at run time, or
-  // known) take the 32-bit expansion. Division and remainder of the same
-  // operands share one.
-  bool Bypassed = false;
-  SmallVector<BasicBlock *, 16> Blocks;
-  for (BasicBlock &BB : F)
-    Blocks.push_back(&BB);
-  DenseMap<unsigned, unsigned> BypassWidth = {{64, 32}};
-  for (BasicBlock *BB : Blocks)
-    Bypassed |= bypassSlowDivision(BB, BypassWidth);
-
-  SmallVector<BinaryOperator *, 8> Worklist;
-  for (Instruction &I : instructions(F)) {
-    auto *BO = dyn_cast<BinaryOperator>(&I);
-    if (!BO || !BO->getType()->isIntegerTy())
-      continue;
-    switch (BO->getOpcode()) {
-    case Instruction::UDiv:
-    case Instruction::SDiv:
-    case Instruction::URem:
-    case Instruction::SRem:
-      if (!isCheapDivision(*BO) &&
-          BO->getType()->getIntegerBitWidth() <= 64)
-        Worklist.push_back(BO);
-      break;
-    default:
-      break;
-    }
-  }
-
-  // The 32-bit expansions first: they keep the CFG (and the dominator tree
-  // of the divisor cache) as it is; the loops of the wider ones do not.
-  std::optional<DivisorCache> Divisors;
-  SmallVector<BinaryOperator *, 8> Wide;
-  // Divisors whose multipliers the launch computes, while the uniforms have
-  // room for them (AGXPromoteKernelArgs fills at most 1024 bytes less 20).
-  SmallVector<std::pair<unsigned, unsigned>, 4> LaunchDivisors;
-  bool Kernel = AGXLaunchDivisors &&
-                F.getCallingConv() == CallingConv::AGX_KERNEL;
-  if (Kernel) {
-    uint64_t Bytes = 20 + 8;
-    for (const Argument &A : F.args())
-      Bytes += alignTo(F.getDataLayout().getTypeStoreSize(A.getType()), 4);
-    Kernel = Bytes + MaxLaunchDivisors * 2 * 12 <= 1024;
-  }
-  for (BinaryOperator *BO : Worklist) {
-    if (BO->getType()->getIntegerBitWidth() <= 16 && AGXNarrowDivisions) {
-      // by a constant: the 32-bit division of the extended operands, which
-      // instruction selection makes a multiply-high
-      if (auto *C = dyn_cast<ConstantInt>(BO->getOperand(1));
-          C && !C->isZero()) {
-        IRBuilder<> B(BO);
-        bool Signed = BO->getOpcode() == Instruction::SDiv ||
-                      BO->getOpcode() == Instruction::SRem;
-        auto Ext = [&](Value *V) {
-          return Signed ? B.CreateSExt(V, B.getInt32Ty())
-                        : B.CreateZExt(V, B.getInt32Ty());
-        };
-        Value *R =
-            B.CreateTrunc(B.CreateBinOp(BO->getOpcode(), Ext(BO->getOperand(0)),
-                                        Ext(BO->getOperand(1))),
-                          BO->getType());
-        R->takeName(BO);
-        BO->replaceAllUsesWith(R);
-        BO->eraseFromParent();
-        continue;
-      }
-      Value *R = expandDivRem16(*BO);
-      R->takeName(BO);
-      BO->replaceAllUsesWith(R);
-      BO->eraseFromParent();
-      continue;
-    }
-    if (!BO->getType()->isIntegerTy(32)) {
-      Wide.push_back(BO);
-      continue;
-    }
-    auto Src = Kernel ? launchDivisorSource(BO->getOperand(1)) : std::nullopt;
-    // max(d, 1) has unsigned values only
-    if (Src && Src->second >= 2 && (BO->getOpcode() == Instruction::SDiv ||
-                                     BO->getOpcode() == Instruction::SRem))
-      Src = std::nullopt;
-    if (Src) {
-      bool Known = is_contained(LaunchDivisors, *Src);
-      if (Known || LaunchDivisors.size() < MaxLaunchDivisors) {
-        if (!Known)
-          LaunchDivisors.push_back(*Src);
-        Value *R = expandLaunchDivRem32(*BO, Src->first, Src->second);
-        R->takeName(BO);
-        BO->replaceAllUsesWith(R);
-        BO->eraseFromParent();
-        continue;
-      }
-    }
-    if (!Divisors)
-      Divisors.emplace(F);
-    Value *R = expandDivRem32(*BO, *Divisors);
-    R->takeName(BO);
-    BO->replaceAllUsesWith(R);
-    BO->eraseFromParent();
-  }
-  std::map<std::tuple<BasicBlock *, Value *, Value *, bool>,
-           std::pair<Value *, Value *>>
-      Expanded64;
-  // the expansions a function would have (a division and a remainder of the
-  // same operands in one block share one)
-  std::set<std::tuple<BasicBlock *, Value *, Value *, bool>> Sites;
-  for (BinaryOperator *BO : Wide)
-    if (BO->getType()->isIntegerTy(64))
-      Sites.insert({BO->getParent(), BO->getOperand(0), BO->getOperand(1),
-                    BO->getOpcode() == Instruction::SDiv ||
-                        BO->getOpcode() == Instruction::SRem});
-  bool Newton = AGXNewtonDiv64 && Sites.size() <= AGXNewtonDiv64Max;
-  for (BinaryOperator *BO : Wide) {
-    bool IsRem = BO->getOpcode() == Instruction::URem ||
-                 BO->getOpcode() == Instruction::SRem;
-    bool Is64 = BO->getType()->getIntegerBitWidth() > 32;
-    if (Newton && BO->getType()->isIntegerTy(64)) {
-      // The 64-bit case of a bypassed division (operands that do not fit in
-      // 32 bits) is the rare one: unlikely, so that block placement moves it
-      // out of the fast path's way.
-      if (BasicBlock *Pred = BO->getParent()->getSinglePredecessor())
-        if (auto *Br = dyn_cast<CondBrInst>(Pred->getTerminator());
-            Br && !Br->hasMetadata(LLVMContext::MD_prof)) {
-          MDBuilder MDB(BO->getContext());
-          Br->setMetadata(LLVMContext::MD_prof,
-                          Br->getSuccessor(0) == BO->getParent()
-                              ? MDB.createUnlikelyBranchWeights()
-                              : MDB.createLikelyBranchWeights());
-        }
-      // a division or remainder of the same operands earlier in the block
-      // (bypassSlowDivision puts them together) reuses its expansion
-      bool Signed = BO->getOpcode() == Instruction::SDiv ||
-                    BO->getOpcode() == Instruction::SRem;
-      auto Key = std::make_tuple(BO->getParent(), BO->getOperand(0),
-                                 BO->getOperand(1), Signed);
-      auto It = Expanded64.find(Key);
-      std::pair<Value *, Value *> QR =
-          It != Expanded64.end() ? It->second : expandDivRem64(*BO);
-      Expanded64[Key] = QR;
-      Value *R = IsRem ? QR.second : QR.first;
-      R->takeName(BO);
-      BO->replaceAllUsesWith(R);
-      BO->eraseFromParent();
-      continue;
-    }
-    if (IsRem)
-      Is64 ? expandRemainderUpTo64Bits(BO) : expandRemainderUpTo32Bits(BO);
-    else
-      Is64 ? expandDivisionUpTo64Bits(BO) : expandDivisionUpTo32Bits(BO);
-  }
-  return Bypassed || !Worklist.empty();
-}
-
-bool AGXCodeGenPrepare::expandMemIntrinsics(Function &F,
-                                            const TargetTransformInfo &TTI) {
-  // Instruction selection expands memory intrinsics of a known, small size
-  // into loads and stores; everything else becomes a loop.
-  constexpr uint64_t MaxInlineSize = 128;
-  SmallVector<MemIntrinsic *, 4> Worklist;
-  for (Instruction &I : instructions(F)) {
-    auto *MI = dyn_cast<MemIntrinsic>(&I);
-    if (!MI)
-      continue;
-    auto *Len = dyn_cast<ConstantInt>(MI->getLength());
-    if (Len && Len->getZExtValue() <= MaxInlineSize)
-      continue;
-    Worklist.push_back(MI);
-  }
-
-  for (MemIntrinsic *MI : Worklist) {
-    if (auto *Cpy = dyn_cast<MemCpyInst>(MI)) {
-      expandMemCpyAsLoop(Cpy, TTI);
-    } else if (auto *Move = dyn_cast<MemMoveInst>(MI)) {
-      if (!expandMemMoveAsLoop(Move, TTI))
-        continue;
-    } else if (auto *Set = dyn_cast<MemSetInst>(MI)) {
-      expandMemSetAsLoop(Set, TTI);
-    } else {
-      continue;
-    }
-    MI->eraseFromParent();
-  }
-  return !Worklist.empty();
-}
-
-bool AGXCodeGenPrepare::lowerConstrainedFP(Function &F) {
-  SmallVector<ConstrainedFPIntrinsic *, 8> Worklist;
-  for (Instruction &I : instructions(F))
-    if (auto *CI = dyn_cast<ConstrainedFPIntrinsic>(&I))
-      Worklist.push_back(CI);
-
-  for (ConstrainedFPIntrinsic *CI : Worklist) {
-    IRBuilder<> B(CI);
-    SmallVector<Value *, 4> Args(CI->args().begin(),
-                                 CI->args().begin() +
-                                     CI->getNonMetadataArgCount());
-    Value *Res = nullptr;
-    switch (CI->getIntrinsicID()) {
-#define INSTRUCTION(NAME, NARGS, ROUND_MODE, INTRINSIC)                        \
-  case Intrinsic::INTRINSIC:                                                   \
-    if (Instruction::isBinaryOp(Instruction::NAME))                            \
-      Res = B.CreateBinOp(Instruction::BinaryOps(Instruction::NAME), Args[0],  \
-                          Args[1]);                                            \
-    else                                                                       \
-      Res = B.CreateCast(Instruction::CastOps(Instruction::NAME), Args[0],     \
-                         CI->getType());                                       \
-    break;
-#define CMP_INSTRUCTION(NAME, NARGS, ROUND_MODE, INTRINSIC, DAGN)              \
-  case Intrinsic::INTRINSIC:                                                   \
-    Res = B.CreateFCmp(cast<ConstrainedFPCmpIntrinsic>(CI)->getPredicate(),    \
-                       Args[0], Args[1]);                                      \
-    break;
-#define FUNCTION(NAME, NARGS, ROUND_MODE, INTRINSIC)                           \
-  case Intrinsic::INTRINSIC: {                                                 \
-    SmallVector<Type *, 4> ArgTys;                                             \
-    for (Value *A : Args)                                                      \
-      ArgTys.push_back(A->getType());                                          \
-    SmallVector<Type *, 2> OverloadTys;                                        \
-    FunctionType *FT = FunctionType::get(CI->getType(), ArgTys, false);        \
-    if (Intrinsic::isSignatureValid(Intrinsic::NAME, FT, OverloadTys))         \
-      Res = B.CreateCall(Intrinsic::getOrInsertDeclaration(                    \
-                             F.getParent(), Intrinsic::NAME, OverloadTys),     \
-                         Args);                                                \
-    break;                                                                     \
-  }
-#include "llvm/IR/ConstrainedOps.def"
-    default:
-      break;
-    }
-    if (!Res)
-      continue;
-    Res->takeName(CI);
-    CI->replaceAllUsesWith(Res);
-    CI->eraseFromParent();
-  }
-  return !Worklist.empty();
-}
-
 /// Replace the returns, and unreachable terminators, by branches to a single
 /// return block.
-static bool agxUnifyExits(Function &F);
-bool AGXCodeGenPrepare::unifyExits(Function &F) { return agxUnifyExits(F); }
-
-namespace {
-/// unifyExits again after the pre-ISel SimplifyCFG, which ends a block that
-/// calls llvm.trap (noreturn) with unreachable once more: the structurizer
-/// then fails on those exits (PTX-formalization tc-*, fabric*, G14G).
-class AGXUnifyExits : public FunctionPass {
-public:
-  static char ID;
-  AGXUnifyExits() : FunctionPass(ID) {}
-  StringRef getPassName() const override { return "AGX unify exits"; }
-  bool runOnFunction(Function &F) override { return agxUnifyExits(F); }
-};
-} // namespace
-char AGXUnifyExits::ID = 0;
-FunctionPass *llvm::createAGXUnifyExitsPass() { return new AGXUnifyExits(); }
-
 static bool agxUnifyExits(Function &F) {
   SmallVector<Instruction *, 4> Exits;
   for (BasicBlock &BB : F) {
     Instruction *T = BB.getTerminator();
-    if (isa<ReturnInst>(T) || isa<UnreachableInst>(T))
+    if (isa<ReturnInst, UnreachableInst>(T))
       Exits.push_back(T);
   }
   if (!F.getReturnType()->isVoidTy())
@@ -1490,1476 +650,278 @@ static bool agxUnifyExits(Function &F) {
   return true;
 }
 
-static cl::opt<bool> AGXFoldLaneIdentities(
-    "agx-fold-lane-identities", cl::init(true), cl::Hidden,
-    cl::desc("Fold shuffles that undo each other (see foldLaneIdentities)"));
-// For hardware experiments only (wrong code for most divergent indices).
-static cl::opt<bool> AGXUnsplitShuffles(
-    "agx-unsplit-shuffles", cl::init(false), cl::Hidden,
-    cl::desc("Experiments: never split shuffles of divergent indices"));
-static cl::opt<bool> AGXQuadUniformShuffles(
-    "agx-quad-uniform-shuffles", cl::init(true), cl::Hidden,
-    cl::desc("Do not split shuffles of the thread index whose source quads "
-             "hold the positions they are read at"));
-
 namespace {
-/// The value of integer expressions of the thread index and constants in a
-/// given thread of the SIMD-group (see foldLaneIdentities).
-class LaneEvaluator {
-  DenseMap<std::pair<const Value *, unsigned>, std::optional<uint64_t>> Memo;
-
+/// unifyExits again after the pre-ISel SimplifyCFG, which ends a block that
+/// calls llvm.trap (noreturn) with unreachable once more: the structurizer
+/// then fails on those exits (PTX-formalization tc-*, fabric*, G14G).
+class AGXUnifyExits : public FunctionPass {
 public:
-  std::optional<uint64_t> eval(const Value *V, unsigned Lane,
-                               unsigned Depth = 0) {
-    auto Key = std::make_pair(V, Lane);
-    if (auto It = Memo.find(Key); It != Memo.end())
-      return It->second;
-    std::optional<uint64_t> R = compute(V, Lane, Depth);
-    Memo[Key] = R;
-    return R;
-  }
-
-private:
-  static uint64_t mask(unsigned Bits) {
-    return Bits >= 64 ? ~0ULL : (1ULL << Bits) - 1;
-  }
-  static int64_t sext(uint64_t X, unsigned Bits) {
-    return Bits >= 64 ? (int64_t)X : (int64_t)(X << (64 - Bits)) >> (64 - Bits);
-  }
-  std::optional<uint64_t> compute(const Value *V, unsigned Lane,
-                                  unsigned Depth) {
-    Type *Ty = V->getType();
-    if (!Ty->isIntegerTy() || Ty->getIntegerBitWidth() > 64 || Depth > 24)
-      return std::nullopt;
-    unsigned Bits = Ty->getIntegerBitWidth();
-    uint64_t M = mask(Bits);
-    if (auto *C = dyn_cast<ConstantInt>(V))
-      return C->getZExtValue() & M;
-    if (auto *II = dyn_cast<IntrinsicInst>(V)) {
-      switch (II->getIntrinsicID()) {
-      case Intrinsic::agx_thread_index_in_simdgroup:
-        return Lane & M;
-      case Intrinsic::bitreverse:
-        if (auto A = eval(II->getArgOperand(0), Lane, Depth + 1))
-          return APInt(Bits, *A).reverseBits().getZExtValue();
-        return std::nullopt;
-      case Intrinsic::bswap:
-        if (auto A = eval(II->getArgOperand(0), Lane, Depth + 1))
-          return APInt(Bits, *A).byteSwap().getZExtValue();
-        return std::nullopt;
-      default:
-        return std::nullopt;
-      }
-    }
-    auto *I = dyn_cast<Instruction>(V);
-    if (!I)
-      return std::nullopt;
-    auto Op = [&](unsigned N) { return eval(I->getOperand(N), Lane, Depth + 1); };
-    if (auto *BO = dyn_cast<BinaryOperator>(I)) {
-      auto A = Op(0), B = Op(1);
-      if (!A || !B)
-        return std::nullopt;
-      uint64_t X = *A, Y = *B;
-      switch (BO->getOpcode()) {
-      case Instruction::Add: return (X + Y) & M;
-      case Instruction::Sub: return (X - Y) & M;
-      case Instruction::Mul: return (X * Y) & M;
-      case Instruction::And: return X & Y;
-      case Instruction::Or: return X | Y;
-      case Instruction::Xor: return X ^ Y;
-      case Instruction::Shl: if (Y >= Bits) return std::nullopt; return (X << Y) & M;
-      case Instruction::LShr: if (Y >= Bits) return std::nullopt; return X >> Y;
-      case Instruction::AShr: if (Y >= Bits) return std::nullopt; return (uint64_t)(sext(X, Bits) >> Y) & M;
-      case Instruction::UDiv: if (!Y) return std::nullopt; return X / Y;
-      case Instruction::URem: if (!Y) return std::nullopt; return X % Y;
-      default: return std::nullopt;
-      }
-    }
-    if (auto *Cmp = dyn_cast<ICmpInst>(I)) {
-      auto A = Op(0), B = Op(1);
-      if (!A || !B)
-        return std::nullopt;
-      unsigned W = Cmp->getOperand(0)->getType()->getIntegerBitWidth();
-      int64_t SA = sext(*A, W), SB = sext(*B, W);
-      switch (Cmp->getPredicate()) {
-      case ICmpInst::ICMP_EQ: return *A == *B;
-      case ICmpInst::ICMP_NE: return *A != *B;
-      case ICmpInst::ICMP_UGT: return *A > *B;
-      case ICmpInst::ICMP_UGE: return *A >= *B;
-      case ICmpInst::ICMP_ULT: return *A < *B;
-      case ICmpInst::ICMP_ULE: return *A <= *B;
-      case ICmpInst::ICMP_SGT: return SA > SB;
-      case ICmpInst::ICMP_SGE: return SA >= SB;
-      case ICmpInst::ICMP_SLT: return SA < SB;
-      case ICmpInst::ICMP_SLE: return SA <= SB;
-      default: return std::nullopt;
-      }
-    }
-    if (isa<SelectInst>(I)) {
-      auto C = Op(0);
-      if (!C)
-        return std::nullopt;
-      return Op(*C ? 1 : 2);
-    }
-    switch (I->getOpcode()) {
-    case Instruction::ZExt:
-      return Op(0);
-    case Instruction::Trunc:
-      if (auto A = Op(0))
-        return *A & M;
-      return std::nullopt;
-    case Instruction::SExt:
-      if (auto A = Op(0))
-        return (uint64_t)sext(*A, I->getOperand(0)->getType()->getIntegerBitWidth()) & M;
-      return std::nullopt;
-    default:
-      return std::nullopt;
-    }
-  }
-};
-
-/// Where the bits of element Elt (-1: a scalar) of a value in thread Lane
-/// come from.
-struct LaneSource {
-  Value *V;
-  unsigned Lane;
-  int Elt;
+  static char ID;
+  AGXUnifyExits() : FunctionPass(ID) {}
+  StringRef getPassName() const override { return "AGX unify exits"; }
+  bool runOnFunction(Function &F) override { return agxUnifyExits(F); }
 };
 } // namespace
+char AGXUnifyExits::ID = 0;
+FunctionPass *llvm::createAGXUnifyExitsPass() { return new AGXUnifyExits(); }
 
-/// Follows V (element Elt, in thread Lane) back through shuffles whose index
-/// is a function of the thread index, selects whose condition is one,
-/// bitcasts that keep the elements, and constant-index element inserts and
-/// extracts, to the value it copies.
-static LaneSource traceLane(Value *V, unsigned Lane, int Elt,
-                            LaneEvaluator &LE) {
-  for (unsigned Step = 0; Step < 96; ++Step) {
-    if (auto *II = dyn_cast<IntrinsicInst>(V)) {
-      Intrinsic::ID ID = II->getIntrinsicID();
-      if (ID == Intrinsic::agx_simd_shuffle ||
-          ID == Intrinsic::agx_simd_shuffle_xor ||
-          ID == Intrinsic::agx_quad_shuffle ||
-          ID == Intrinsic::agx_quad_shuffle_xor) {
-        auto Idx = LE.eval(II->getArgOperand(1), Lane);
-        bool Quad = ID == Intrinsic::agx_quad_shuffle ||
-                    ID == Intrinsic::agx_quad_shuffle_xor;
-        if (!Idx || *Idx >= (Quad ? 4u : 32u))
-          break;
-        unsigned Next;
-        if (ID == Intrinsic::agx_simd_shuffle)
-          Next = *Idx;
-        else if (ID == Intrinsic::agx_simd_shuffle_xor)
-          Next = Lane ^ *Idx;
-        else if (ID == Intrinsic::agx_quad_shuffle)
-          Next = (Lane & ~3u) | *Idx;
-        else
-          Next = Lane ^ *Idx;
-        V = II->getArgOperand(0);
-        Lane = Next;
+/// Largest latch of side-effect-free instructions a two-block loop exiting
+/// from both blocks runs in its header, one exit.
+static constexpr unsigned MergeLoopExits = 16;
+
+/// A: br c, T1, M; T1: ...; br M; M: phis; br c, T2, J; T2: ...; br J (the
+/// same c, the same side): M's branch takes T2 exactly when A's took T1, so
+/// T2's code runs at the end of T1 (with M's phis as T1's values) and A
+/// branches to J; M's phis become phis of J. One if instead of two: one
+/// push, skip and pop fewer, in the PTX front end's guarded loads
+/// (v = c ? a[i] : x; w = c ? b[i] : y). JumpThreading would thread it but
+/// does nothing on targets with branch divergence; the threads that run T2
+/// are those that run T1 either way. T2 without convergent calls (whose
+/// threads would be the same, but which are left in place).
+static bool mergeSameConditionIfs(Function &F) {
+  bool Changed = false;
+  for (bool Again = true; Again;) {
+    Again = false;
+    for (BasicBlock &MB : F) {
+      BasicBlock *M = &MB;
+      auto *Br2 = dyn_cast<CondBrInst>(M->getTerminator());
+      if (!Br2 || M->getFirstNonPHIIt() != Br2->getIterator() ||
+          pred_size(M) != 2)
         continue;
-      }
-      break;
-    }
-    if (auto *Sel = dyn_cast<SelectInst>(V)) {
-      if (Sel->getCondition()->getType()->isVectorTy())
-        break;
-      auto C = LE.eval(Sel->getCondition(), Lane);
-      if (!C)
-        break;
-      V = *C ? Sel->getTrueValue() : Sel->getFalseValue();
-      continue;
-    }
-    if (auto *BC = dyn_cast<BitCastInst>(V)) {
-      Type *From = BC->getOperand(0)->getType(), *To = BC->getType();
-      auto *FV = dyn_cast<FixedVectorType>(From);
-      auto *TV = dyn_cast<FixedVectorType>(To);
-      bool Same = (!FV && !TV && From->getPrimitiveSizeInBits() == To->getPrimitiveSizeInBits() &&
-                   From->isSingleValueType()) ||
-                  (FV && TV && FV->getNumElements() == TV->getNumElements() &&
-                   FV->getScalarSizeInBits() == TV->getScalarSizeInBits());
-      if (!Same || From->isPointerTy() || To->isPointerTy())
-        break;
-      V = BC->getOperand(0);
-      continue;
-    }
-    if (auto *EE = dyn_cast<ExtractElementInst>(V)) {
-      auto *CI = dyn_cast<ConstantInt>(EE->getIndexOperand());
-      if (Elt != -1 || !CI || !isa<FixedVectorType>(EE->getVectorOperandType()))
-        break;
-      V = EE->getVectorOperand();
-      Elt = CI->getZExtValue();
-      continue;
-    }
-    if (auto *IE = dyn_cast<InsertElementInst>(V)) {
-      auto *CI = dyn_cast<ConstantInt>(IE->getOperand(2));
-      if (Elt == -1 || !CI)
-        break;
-      if (CI->getZExtValue() == (uint64_t)Elt) {
-        V = IE->getOperand(1);
-        Elt = -1;
-      } else {
-        V = IE->getOperand(0);
-      }
-      continue;
-    }
-    break;
-  }
-  return {V, Lane, Elt};
-}
-
-static bool isLaneMovement(const Value *V) {
-  if (auto *II = dyn_cast<IntrinsicInst>(V))
-    switch (II->getIntrinsicID()) {
-    case Intrinsic::agx_simd_shuffle:
-    case Intrinsic::agx_simd_shuffle_xor:
-    case Intrinsic::agx_quad_shuffle:
-    case Intrinsic::agx_quad_shuffle_xor:
-      return true;
-    default:
-      return false;
-    }
-  return isa<SelectInst>(V) || isa<BitCastInst>(V) ||
-         isa<ExtractElementInst>(V) || isa<InsertElementInst>(V);
-}
-
-/// Shuffles that undo each other: a value whose every thread (and element)
-/// is, through shuffles, selects and element moves that depend only on the
-/// thread index, the same thread's (and element's) bits of one earlier value
-/// is that value. The PTX front end's mma emulation moves the elements of D from the
-/// matrix unit's layout to the PTX fragment layout and the next mma's C back:
-/// a chain of mmas keeps its accumulator in the unit's layout. Each candidate
-/// is checked in all 32 threads.
-bool AGXCodeGenPrepare::foldLaneIdentities(Function &F) {
-  if (!AGXFoldLaneIdentities)
-    return false;
-  bool HasShuffle = false;
-  for (Instruction &I : instructions(F))
-    if (auto *II = dyn_cast<IntrinsicInst>(&I))
-      if (isLaneMovement(II)) {
-        HasShuffle = true;
-        break;
-      }
-  if (!HasShuffle)
-    return false;
-
-  LaneEvaluator LE;
-  SmallVector<WeakTrackingVH, 32> Roots;
-  for (Instruction &I : instructions(F)) {
-    if (!isLaneMovement(&I) || I.getType()->isPointerTy() ||
-        I.getType()->isPtrOrPtrVectorTy())
-      continue;
-    // Only the last move of a chain: its users compute with it.
-    if (llvm::all_of(I.users(), [](const User *U) { return isLaneMovement(U); }))
-      continue;
-    Roots.push_back(&I);
-  }
-
-  bool Changed = false;
-  for (WeakTrackingVH &H : Roots) {
-    auto *I = dyn_cast_or_null<Instruction>(H);
-    if (!I || I->use_empty())
-      continue;
-    auto *VT = dyn_cast<FixedVectorType>(I->getType());
-    unsigned Elts = VT ? VT->getNumElements() : 1;
-    Value *Base = nullptr;
-    int BaseElt = -2;
-    bool Identity = true, Moved = false;
-    for (unsigned E = 0; E < Elts && Identity; ++E)
-      for (unsigned L = 0; L < 32 && Identity; ++L) {
-        LaneSource S = traceLane(I, L, VT ? (int)E : -1, LE);
-        if (S.V == I || S.Lane != L || (Base && S.V != Base)) {
-          Identity = false;
-          break;
-        }
-        Base = S.V;
-        Moved |= S.V != I;
-        int Want = VT ? (int)E : S.Elt;
-        if (VT ? S.Elt != Want : (BaseElt != -2 && S.Elt != BaseElt)) {
-          Identity = false;
-          break;
-        }
-        BaseElt = S.Elt;
-      }
-    if (!Identity || !Moved || !Base || Base == I)
-      continue;
-    IRBuilder<> B(I);
-    Value *R = Base;
-    if (!VT && BaseElt != -1)
-      R = B.CreateExtractElement(Base, B.getInt64(BaseElt));
-    if (R->getType() != I->getType()) {
-      if (R->getType()->getPrimitiveSizeInBits() != I->getType()->getPrimitiveSizeInBits())
-        continue;
-      R = B.CreateBitCast(R, I->getType());
-    }
-    I->replaceAllUsesWith(R);
-    RecursivelyDeleteTriviallyDeadInstructions(I);
-    Changed = true;
-  }
-  return Changed;
-}
-
-/// Whether simd_shuffle with index Idx, a function of the thread index
-/// alone, reads the thread it names in every thread: the hardware reads from
-/// each source quad the thread at the OR of the low two index bits of that
-/// quad's own threads (measured: a reader's own low bits do not matter), so
-/// every thread of each quad that is read must hold the position its readers
-/// ask for. (Inactive threads pass 0 in r0h, which keeps this exact for any
-/// execution mask.)
-static bool readsNamedThreads(const Value *Idx, LaneEvaluator &LE) {
-  unsigned Index[32];
-  for (unsigned L = 0; L < 32; ++L) {
-    auto I = LE.eval(Idx, L);
-    if (!I || *I >= 32)
-      return false;
-    Index[L] = *I;
-  }
-  for (unsigned L = 0; L < 32; ++L) {
-    unsigned Quad = Index[L] & ~3u, Pos = Index[L] & 3;
-    for (unsigned T = Quad; T < Quad + 4; ++T)
-      if ((Index[T] & 3) != Pos)
-        return false;
-  }
-  return true;
-}
-
-/// simd_shuffle reads from each quad the thread at the OR of the low two
-/// index bits of the quad's threads (applegpu documents this, Mesa works
-/// around it). A divergent index computed from the thread index alone whose
-/// source quads' own threads all hold the position they are read at
-/// (readsNamedThreads) reads the thread it names too. A shuffle whose index is the same in a quad (an immediate, or
-/// low bits that are uniform) reads the thread it names. Divergent indices
-/// are split into the four quad positions:
-///
-///   r = shuffle(v, idx & ~3); r = idx & 3 == k ? shuffle(v, idx & ~3 | k) : r
-///
-/// leaving out the positions that the known bits of the index exclude.
-/// Quad shuffles take the four immediate positions instead. Relative
-/// shuffles with divergent deltas become shuffles of the computed thread;
-/// threads whose source is outside the SIMD-group (or quad) keep their own
-/// value, as Metal documents for simd_shuffle_up and simd_shuffle_down.
-static cl::opt<bool> AGXShuffleSelects(
-    "agx-shuffle-selects", cl::init(true), cl::Hidden,
-    cl::desc("A shuffle at select(c, i, thread index) as a select between "
-             "the shuffle at i and the value (a shuffle_xor for i = thread "
-             "index ^ k)"));
-
-/// A thread reads its own value at its own index: a SIMD-group shuffle at
-/// select(C, I, thread index) (through a mask that leaves both alone) is
-/// select(C, shuffle at I, the value), and a shuffle at the thread index
-/// xor a constant is a shuffle_xor, whose index is no longer divergent:
-/// partial reductions' butterflies (the lane's partner where it is in range,
-/// else the lane) were split into four shuffles each. Takes the shuffles it
-/// rewrites out of Worklist and adds the ones it makes that still need a
-/// split.
-static bool shuffleSelectedLanes(SmallVectorImpl<IntrinsicInst *> &Worklist,
-                                 const DataLayout &DL) {
-  using namespace PatternMatch;
-  bool Changed = false;
-  auto IsLane = [](Value *V) {
-    auto *II = dyn_cast<IntrinsicInst>(V);
-    return II && II->getIntrinsicID() == Intrinsic::agx_thread_index_in_simdgroup;
-  };
-  SmallVector<IntrinsicInst *, 8> Out;
-  for (IntrinsicInst *II : Worklist) {
-    Value *Idx = II->getArgOperand(1);
-    // a mask that keeps every bit the index can have (the thread index and
-    // its xor with a constant are below 32)
-    const APInt *K;
-    Value *L;
-    auto IsLaneXor = [&](Value *V) {
-      return match(V, m_c_Xor(m_Value(L), m_APInt(K))) && IsLane(L) &&
-             K->ult(32);
-    };
-    auto Below32 = [&](Value *V) { return IsLane(V) || IsLaneXor(V); };
-    const APInt *M;
-    Value *X, *C, *T, *E;
-    if (match(Idx, m_And(m_Value(X), m_APInt(M))) &&
-        ((computeKnownBits(X, DL).Zero | *M).isAllOnes() ||
-         (M->countr_one() >= 5 &&
-          match(X, m_Select(m_Value(), m_Value(T), m_Value(E))) &&
-          Below32(T) && Below32(E))))
-      Idx = X;
-    if (II->getIntrinsicID() != Intrinsic::agx_simd_shuffle ||
-        !match(Idx, m_Select(m_Value(C), m_Value(T), m_Value(E))) ||
-        IsLane(T) == IsLane(E)) {
-      Out.push_back(II);
-      continue;
-    }
-    bool LaneIfTrue = IsLane(T);
-    Value *I = LaneIfTrue ? E : T;
-    Value *V = II->getArgOperand(0);
-    IRBuilder<> B(II);
-    Value *R;
-    if (IsLaneXor(I)) {
-      R = B.CreateIntrinsic(Intrinsic::agx_simd_shuffle_xor, {V->getType()},
-                            {V, B.getInt32(K->getZExtValue())});
-    } else {
-      auto *S = cast<IntrinsicInst>(B.CreateIntrinsic(
-          Intrinsic::agx_simd_shuffle, {V->getType()}, {V, I}));
-      R = S;
-      if (!isa<Constant>(I))
-        Out.push_back(S);
-    }
-    Value *Sel = LaneIfTrue ? B.CreateSelect(C, V, R) : B.CreateSelect(C, R, V);
-    Sel->takeName(II);
-    II->replaceAllUsesWith(Sel);
-    II->eraseFromParent();
-    Changed = true;
-  }
-  Worklist.assign(Out.begin(), Out.end());
-  return Changed;
-}
-
-bool AGXCodeGenPrepare::lowerDivergentShuffles(Function &F,
-                                               const TargetTransformInfo &TTI) {
-  SmallVector<IntrinsicInst *, 8> Worklist;
-  for (Instruction &I : instructions(F)) {
-    auto *II = dyn_cast<IntrinsicInst>(&I);
-    if (!II)
-      continue;
-    switch (II->getIntrinsicID()) {
-    case Intrinsic::agx_simd_shuffle:
-    case Intrinsic::agx_simd_shuffle_xor:
-    case Intrinsic::agx_simd_shuffle_up:
-    case Intrinsic::agx_simd_shuffle_down:
-    case Intrinsic::agx_quad_shuffle:
-    case Intrinsic::agx_quad_shuffle_xor:
-    case Intrinsic::agx_quad_shuffle_up:
-    case Intrinsic::agx_quad_shuffle_down:
-      if (!isa<Constant>(II->getArgOperand(1)))
-        Worklist.push_back(II);
-      break;
-    default:
-      break;
-    }
-  }
-
-  if (AGXUnsplitShuffles)
-    return false;
-  bool Changed = false;
-  if (AGXShuffleSelects)
-    Changed |= shuffleSelectedLanes(Worklist, F.getDataLayout());
-  // Most compute kernels have no variable shuffle indices. Do not compute
-  // whole-function divergence (and its dominator/cycle analyses) for them.
-  // Build it after matrix lowering, which can itself introduce shuffles.
-  if (Worklist.empty())
-    return Changed;
-  DominatorTree DT(F);
-  CycleInfo CI;
-  CI.compute(F);
-  UniformityInfo UI(DT, CI, &TTI);
-  UI.compute();
-  LaneEvaluator LE;
-  llvm::erase_if(Worklist, [&](IntrinsicInst *II) {
-    if (!UI.isDivergentAtUse(II->getArgOperandUse(1)))
-      return true;
-    return AGXQuadUniformShuffles &&
-           II->getIntrinsicID() == Intrinsic::agx_simd_shuffle &&
-           readsNamedThreads(II->getArgOperand(1), LE);
-  });
-
-  for (IntrinsicInst *II : Worklist) {
-    IRBuilder<> B(II);
-    Value *V = II->getArgOperand(0);
-    Value *Idx = II->getArgOperand(1);
-    Type *Ty = V->getType();
-    Intrinsic::ID ID = II->getIntrinsicID();
-    bool Quad = ID == Intrinsic::agx_quad_shuffle ||
-                ID == Intrinsic::agx_quad_shuffle_xor ||
-                ID == Intrinsic::agx_quad_shuffle_up ||
-                ID == Intrinsic::agx_quad_shuffle_down;
-    unsigned Size = Quad ? 4 : 32;
-
-    // The thread to read, relative to the start of the quad for quad
-    // shuffles.
-    Value *Lane = nullptr;
-    if (ID != Intrinsic::agx_simd_shuffle && ID != Intrinsic::agx_quad_shuffle) {
-      Lane = B.CreateIntrinsic(Intrinsic::agx_thread_index_in_simdgroup, {});
-      if (Quad)
-        Lane = B.CreateAnd(Lane, 3);
-    }
-    switch (ID) {
-    case Intrinsic::agx_simd_shuffle_xor:
-    case Intrinsic::agx_quad_shuffle_xor:
-      Idx = B.CreateAnd(B.CreateXor(Lane, Idx), Size - 1);
-      break;
-    case Intrinsic::agx_simd_shuffle_up:
-    case Intrinsic::agx_quad_shuffle_up:
-      Idx = B.CreateSelect(B.CreateICmpUGE(Lane, Idx), B.CreateSub(Lane, Idx),
-                           Lane);
-      break;
-    case Intrinsic::agx_simd_shuffle_down:
-    case Intrinsic::agx_quad_shuffle_down:
-      Idx = B.CreateSelect(
-          B.CreateICmpULT(Idx, B.CreateSub(B.getInt32(Size), Lane)),
-          B.CreateAdd(Lane, Idx), Lane);
-      break;
-    default:
-      break;
-    }
-
-    Intrinsic::ID Shuffle =
-        Quad ? Intrinsic::agx_quad_shuffle : Intrinsic::agx_simd_shuffle;
-    Value *Low = B.CreateAnd(Idx, 3);
-    Value *Base = Quad ? nullptr : B.CreateAnd(Idx, 0x1c);
-    auto Position = [&](unsigned K) -> Value * {
-      if (Quad)
-        return B.getInt32(K);
-      return K ? B.CreateOr(Base, K) : Base;
-    };
-    // Positions the low bits cannot take need no shuffle.
-    KnownBits Known = computeKnownBits(Idx, F.getDataLayout());
-    SmallVector<unsigned, 4> Positions;
-    for (unsigned K = 0; K < 4; ++K)
-      if ((K & Known.Zero.getZExtValue() & 3) == 0 &&
-          (~K & Known.One.getZExtValue() & 3) == 0)
-        Positions.push_back(K);
-    Value *Result =
-        B.CreateIntrinsic(Shuffle, {Ty}, {V, Position(Positions[0])});
-    for (unsigned K : drop_begin(Positions)) {
-      Value *R = B.CreateIntrinsic(Shuffle, {Ty}, {V, Position(K)});
-      Result = B.CreateSelect(B.CreateICmpEQ(Low, B.getInt32(K)), R, Result);
-    }
-    Result->takeName(II);
-    II->replaceAllUsesWith(Result);
-    II->eraseFromParent();
-  }
-  return Changed || !Worklist.empty();
-}
-
-/// Whether I computes a floating point value from its operands (and so
-/// reads and produces denormals according to the denormal mode).
-static bool isFPArithmetic(const Instruction &I) {
-  switch (I.getOpcode()) {
-  case Instruction::FAdd:
-  case Instruction::FSub:
-  case Instruction::FMul:
-  case Instruction::FDiv:
-  case Instruction::FRem:
-    return true;
-  default:
-    break;
-  }
-  const auto *II = dyn_cast<IntrinsicInst>(&I);
-  if (!II)
-    return false;
-  switch (II->getIntrinsicID()) {
-  case Intrinsic::fma:
-  case Intrinsic::fmuladd:
-  case Intrinsic::sqrt:
-  case Intrinsic::minnum:
-  case Intrinsic::maxnum:
-  case Intrinsic::minimum:
-  case Intrinsic::maximum:
-  case Intrinsic::minimumnum:
-  case Intrinsic::maximumnum:
-  case Intrinsic::exp2:
-  case Intrinsic::log2:
-  case Intrinsic::sin:
-  case Intrinsic::cos:
-  case Intrinsic::agx_exp2:
-  case Intrinsic::agx_log2:
-  case Intrinsic::agx_sin:
-  case Intrinsic::agx_cos:
-  case Intrinsic::floor:
-  case Intrinsic::ceil:
-  case Intrinsic::trunc:
-  case Intrinsic::rint:
-  case Intrinsic::nearbyint:
-  case Intrinsic::roundeven:
-  case Intrinsic::canonicalize:
-  case Intrinsic::agx_rcp:
-  case Intrinsic::agx_rsqrt:
-    return true;
-  default:
-    return false;
-  }
-}
-
-static bool isHalf(const Type *Ty) { return Ty->getScalarType()->isHalfTy(); }
-
-/// llvm.agx.simdgroup.matrix.fma: D = A * B + C on 8x8 matrices spread over
-/// the SIMD-group. Thread t holds the elements (r, c) and (r, c + 1) of each
-/// matrix, with r = 4 * (t / 16) + (t / 2) % 4 and c = 4 * ((t / 8) % 2) +
-/// 2 * (t % 2). Each thread gathers its row of A and its two columns of B
-/// with shuffles and accumulates in order of k with fused multiply-adds.
-///
-/// On G14 the matrix unit (simd_matrix_fmadd32 / 16) computes the same chain
-/// of fused multiply-adds for the same layout (measured: Apple-M2-Playground
-/// results/2026-10-21-b15-simd-matrix): float flushing denormals like the
-/// ALU, half keeping them. It is used where the shuffled form gives the same
-/// results: float without IEEE denormals in software (ieee-fp32), half with
-/// IEEE denormals, and no canonical NaNs.
-bool AGXCodeGenPrepare::lowerMatrixFMA(Function &F, const AGXSubtarget &ST) {
-  SmallVector<IntrinsicInst *, 2> Calls;
-  for (Instruction &I : instructions(F))
-    if (auto *II = dyn_cast<IntrinsicInst>(&I);
-        II && II->getIntrinsicID() == Intrinsic::agx_simdgroup_matrix_fma)
-      Calls.push_back(II);
-  bool Unit = ST.hasSIMDMatrix() && !ST.hasMesaISA() && !ST.hasCanonicalNaN() &&
-              ST.getGeneration() == AGXSubtarget::G14;
-  bool FloatUnit =
-      Unit && !(ST.hasIEEEFP32() &&
-                F.getDenormalMode(APFloat::IEEEsingle()) == DenormalMode::getIEEE());
-  bool HalfUnit =
-      Unit && F.getDenormalMode(APFloat::IEEEhalf()) == DenormalMode::getIEEE();
-  for (IntrinsicInst *II : Calls) {
-    IRBuilder<> B(II);
-    Type *VT = II->getType();
-    Value *A = II->getArgOperand(0), *Bm = II->getArgOperand(1),
-          *C = II->getArgOperand(2);
-    Type *ET = VT->getScalarType();
-    if ((ET->isFloatTy() && FloatUnit) || (ET->isHalfTy() && HalfUnit)) {
-      Type *IT = ET->isFloatTy() ? B.getInt64Ty() : B.getInt32Ty();
-      Intrinsic::ID ID = ET->isFloatTy() ? Intrinsic::agx_simd_matrix_fmadd32
-                                         : Intrinsic::agx_simd_matrix_fmadd16;
-      Value *D = B.CreateIntrinsic(ID, {},
-                                   {B.CreateBitCast(A, IT), B.CreateBitCast(Bm, IT),
-                                    B.CreateBitCast(C, IT)});
-      II->replaceAllUsesWith(B.CreateBitCast(D, VT));
-      II->eraseFromParent();
-      continue;
-    }
-    Value *T = B.CreateIntrinsic(Intrinsic::agx_thread_index_in_simdgroup, {});
-    auto Bits = [&](Value *V, unsigned Shift, unsigned Mask) {
-      return B.CreateAnd(B.CreateLShr(V, Shift), Mask);
-    };
-    // The thread holding the elements 2j and 2j + 1 of row r.
-    auto Holder = [&](Value *R, Value *J) {
-      Value *L = B.CreateShl(B.CreateLShr(R, 2), 4);
-      L = B.CreateOr(L, B.CreateShl(B.CreateLShr(J, 1), 3));
-      L = B.CreateOr(L, B.CreateShl(B.CreateAnd(R, 3), 1));
-      return B.CreateOr(L, B.CreateAnd(J, 1));
-    };
-    auto Shuffle = [&](Value *V, unsigned Elt, Value *Lane) {
-      Value *X = B.CreateExtractElement(V, Elt);
-      return B.CreateIntrinsic(Intrinsic::agx_simd_shuffle, {X->getType()}, {X, Lane});
-    };
-    Value *Row = B.CreateOr(B.CreateShl(Bits(T, 4, 1), 2), Bits(T, 1, 3));
-    Value *ColPair = B.CreateOr(B.CreateShl(Bits(T, 3, 1), 1), Bits(T, 0, 1));
-    SmallVector<Value *, 8> RowA, ColB0, ColB1;
-    for (unsigned J = 0; J < 4; ++J) {
-      Value *Lane = Holder(Row, B.getInt32(J));
-      RowA.push_back(Shuffle(A, 0, Lane));
-      RowA.push_back(Shuffle(A, 1, Lane));
-    }
-    for (unsigned K = 0; K < 8; ++K) {
-      Value *Lane = Holder(B.getInt32(K), ColPair);
-      ColB0.push_back(Shuffle(Bm, 0, Lane));
-      ColB1.push_back(Shuffle(Bm, 1, Lane));
-    }
-    Value *D0 = B.CreateExtractElement(C, uint64_t(0));
-    Value *D1 = B.CreateExtractElement(C, 1);
-    for (unsigned K = 0; K < 8; ++K) {
-      D0 = B.CreateIntrinsic(Intrinsic::fma, {D0->getType()}, {RowA[K], ColB0[K], D0});
-      D1 = B.CreateIntrinsic(Intrinsic::fma, {D1->getType()}, {RowA[K], ColB1[K], D1});
-    }
-    Value *R = B.CreateInsertElement(PoisonValue::get(VT), D0, uint64_t(0));
-    R = B.CreateInsertElement(R, D1, 1);
-    II->replaceAllUsesWith(R);
-    II->eraseFromParent();
-  }
-  return !Calls.empty();
-}
-
-/// The hardware minimum and maximum return a denormal operand as it is, also
-/// where float denormals are flushed: flush their results.
-bool AGXCodeGenPrepare::flushFloatMinMax(Function &F) {
-  if (F.getDenormalMode(APFloat::IEEEsingle()).Output == DenormalMode::IEEE)
-    return false;
-  SmallVector<IntrinsicInst *, 8> MinMax;
-  for (Instruction &I : instructions(F)) {
-    auto *II = dyn_cast<IntrinsicInst>(&I);
-    if (!II || !II->getType()->isFloatTy() || II->hasMetadata("agx.ieee") ||
-        II->hasMetadata("agx.exact"))
-      continue;
-    switch (II->getIntrinsicID()) {
-    case Intrinsic::minnum:
-    case Intrinsic::maxnum:
-    case Intrinsic::minimum:
-    case Intrinsic::maximum:
-    case Intrinsic::minimumnum:
-    case Intrinsic::maximumnum:
-      MinMax.push_back(II);
-      break;
-    default:
-      break;
-    }
-  }
-  for (IntrinsicInst *II : MinMax) {
-    IRBuilder<> B(II->getNextNode());
-    SmallVector<Use *, 4> Uses;
-    // The hardware's compares flush denormals, and a min / max gives what
-    // flushing its operands would once its own result is flushed.
-    for (Use &U : II->uses())
-      if (!isa<FCmpInst>(U.getUser()) && !llvm::is_contained(MinMax, U.getUser()))
-        Uses.push_back(&U);
-    if (Uses.empty())
-      continue;
-    Value *R = B.CreateUnaryIntrinsic(Intrinsic::canonicalize, II);
-    for (Use *U : Uses)
-      U->set(R);
-  }
-  return !MinMax.empty();
-}
-
-bool AGXCodeGenPrepare::flushHalfDenormals(Function &F) {
-  DenormalMode Mode = F.getDenormalMode(APFloat::IEEEhalf());
-  bool FlushInputs = Mode.Input != DenormalMode::IEEE &&
-                     Mode.Input != DenormalMode::Dynamic;
-  bool FlushOutputs = Mode.Output != DenormalMode::IEEE &&
-                      Mode.Output != DenormalMode::Dynamic;
-  if (!FlushInputs && !FlushOutputs)
-    return false;
-  bool PositiveZero = Mode.Output == DenormalMode::PositiveZero;
-
-  // flush(x) = |x| < 2^-14 ? +-0 : x. NaNs compare false and pass through.
-  SmallPtrSet<Value *, 16> Flushed;
-  auto Flush = [&](IRBuilder<> &B, Value *X, bool Positive) -> Value * {
-    if (Flushed.contains(X))
-      return X;
-    if (auto *C = dyn_cast<ConstantFP>(X))
-      if (!C->getValueAPF().isDenormal())
-        return X;
-    Type *Ty = X->getType();
-    Value *Abs = B.CreateUnaryIntrinsic(Intrinsic::fabs, X);
-    Value *Small = B.CreateFCmpOLT(
-        Abs, ConstantFP::get(Ty, APFloat::getSmallestNormalized(
-                                     APFloat::IEEEhalf())));
-    Value *Zero = Positive ? ConstantFP::get(Ty, 0.0)
-                           : B.CreateBinaryIntrinsic(Intrinsic::copysign,
-                                                     ConstantFP::get(Ty, 0.0),
-                                                     X);
-    Value *R = B.CreateSelect(Small, Zero, X);
-    Flushed.insert(R);
-    return R;
-  };
-
-  SmallVector<Instruction *, 32> Worklist;
-  for (Instruction &I : instructions(F)) {
-    // Operations with their own denormal handling (from AGXLowerFPEnv), and
-    // those a flush does not change (a front end's air.flush.harmless).
-    if (I.hasMetadata("agx.ieee") || I.hasMetadata("agx.exact") ||
-        I.hasMetadata("air.flush.harmless"))
-      continue;
-    bool Arith = isFPArithmetic(I) && isHalf(I.getType());
-    bool Reads = Arith || (isa<FCmpInst>(I) &&
-                           isHalf(I.getOperand(0)->getType())) ||
-                 (isa<FPExtInst>(I) && isHalf(I.getOperand(0)->getType())) ||
-                 ((isa<FPToSIInst>(I) || isa<FPToUIInst>(I)) &&
-                  isHalf(I.getOperand(0)->getType()));
-    bool Writes = Arith || (isa<FPTruncInst>(I) && isHalf(I.getType()));
-    if (Reads || Writes)
-      Worklist.push_back(&I);
-  }
-
-  for (Instruction *I : Worklist) {
-    IRBuilder<> B(I);
-    bool Arith = isFPArithmetic(*I) && isHalf(I->getType());
-    bool Reads = !isa<FPTruncInst>(I);
-    if (FlushInputs && Reads) {
-      unsigned NumOps = isa<CallBase>(I) ? cast<CallBase>(I)->arg_size()
-                                         : I->getNumOperands();
-      for (unsigned Op = 0; Op < NumOps; ++Op)
-        if (I->getOperand(Op)->getType()->isFPOrFPVectorTy() &&
-            isHalf(I->getOperand(Op)->getType()))
-          I->setOperand(Op, Flush(B, I->getOperand(Op), false));
-    }
-    if (auto *II = dyn_cast<IntrinsicInst>(I);
-        II && II->getIntrinsicID() == Intrinsic::canonicalize) {
-      // The operand is flushed already; nothing else to canonicalize.
-      Value *Op = II->getArgOperand(0);
-      if (FlushOutputs && !Flushed.contains(Op))
-        Op = Flush(B, Op, PositiveZero);
-      II->replaceAllUsesWith(Op);
-      II->eraseFromParent();
-      continue;
-    }
-    if (FlushOutputs && (Arith || isa<FPTruncInst>(I))) {
-      B.SetInsertPoint(I->getNextNode());
-      SmallVector<User *, 4> OldUsers(I->users());
-      Value *R = Flush(B, I, PositiveZero);
-      I->replaceUsesWithIf(R, [&](Use &U) {
-        return is_contained(OldUsers, U.getUser());
-      });
-    }
-  }
-  // The flushes are explicit now. Later combines would otherwise assume that
-  // the hardware flushes and fold them away.
-  AttrBuilder AB(F.getContext());
-  AB.addDenormalFPEnvAttr(DenormalFPEnv(
-      DenormalMode::getIEEE(), F.getDenormalMode(APFloat::IEEEsingle())));
-  F.addFnAttrs(AB);
-  return true;
-}
-
-bool AGXCodeGenPrepare::diagnoseDoubles(Function &F) {
-  SmallVector<Instruction *, 8> Unsupported;
-  for (Instruction &I : instructions(F)) {
-    bool Double = (isFPArithmetic(I) || isa<FCmpInst>(I) ||
-                   isa<FPToSIInst>(I) || isa<FPToUIInst>(I) ||
-                   isa<FPTruncInst>(I)) &&
-                  I.getOperand(0)->getType()->getScalarType()->isDoubleTy();
-    Double |= (isa<SIToFPInst>(I) || isa<UIToFPInst>(I) ||
-               isa<FPExtInst>(I) || isFPArithmetic(I)) &&
-              I.getType()->getScalarType()->isDoubleTy();
-    if (Double)
-      Unsupported.push_back(&I);
-  }
-  if (Unsupported.empty())
-    return false;
-  F.getContext().diagnose(DiagnosticInfoUnsupported(
-      F, "double precision floating point arithmetic (AGX has no double "
-         "precision hardware)",
-      Unsupported.front()->getDebugLoc()));
-  for (Instruction *I : Unsupported) {
-    I->replaceAllUsesWith(PoisonValue::get(I->getType()));
-    I->eraseFromParent();
-  }
-  return true;
-}
-
-static cl::opt<bool> AGXMergeMaskedOrs(
-    "agx-merge-masked-ors", cl::init(true), cl::Hidden,
-    cl::desc("Merge the masked parts of one shifted value in an or tree "
-             "(byte permutes with constant selectors)"));
-
-/// An or tree (of 32-bit ors with one use) whose leaves are masked parts of
-/// a few shifted values, as a byte permute with a constant selector folds to
-/// (one leaf per byte): the leaves of one value and shift, (x op c) & m1 and
-/// (x op c) & m2, become one, (x op c) & (m1 | m2), which instruction
-/// selection then sees as a half of a register or a bit-field insert.
-static bool mergeMaskedOrs(Function &F) {
-  if (!AGXMergeMaskedOrs)
-    return false;
-  using namespace PatternMatch;
-  bool Changed = false;
-  SmallVector<WeakVH, 16> Roots;
-  for (Instruction &I : instructions(F)) {
-    auto *BO = dyn_cast<BinaryOperator>(&I);
-    if (!BO || BO->getOpcode() != Instruction::Or ||
-        !BO->getType()->isIntegerTy(32))
-      continue;
-    // a root: not itself the single-use operand of another or
-    if (BO->hasOneUse())
-      if (auto *U = dyn_cast<BinaryOperator>(BO->user_back());
-          U && U->getOpcode() == Instruction::Or)
-        continue;
-    Roots.push_back(BO);
-  }
-  for (WeakVH &H : Roots) {
-    // (a root deleted with an earlier tree, as its dead leaf)
-    auto *Root = dyn_cast_or_null<BinaryOperator>(H);
-    if (!Root)
-      continue;
-    SmallVector<Value *, 8> Leaves, Work{Root};
-    while (!Work.empty()) {
-      Value *V = Work.pop_back_val();
-      auto *O = dyn_cast<BinaryOperator>(V);
-      if (O && O->getOpcode() == Instruction::Or &&
-          (O == Root || O->hasOneUse())) {
-        Work.push_back(O->getOperand(0));
-        Work.push_back(O->getOperand(1));
-        continue;
-      }
-      Leaves.push_back(V);
-    }
-    if (Leaves.size() < 3)
-      continue;
-    // a leaf as (shifted value, mask)
-    struct Part {
-      Value *Shifted;
-      APInt Mask;
-    };
-    SmallVector<Part, 8> Parts;
-    for (Value *L : Leaves) {
-      Value *X;
-      const APInt *M;
-      if (match(L, m_And(m_Value(X), m_APInt(M))))
-        Parts.push_back({X, *M});
-      else
-        Parts.push_back({L, APInt::getAllOnes(32)});
-    }
-    // the same shifted value: one instruction (x << c, x >> c) or the value
-    bool Merge = false;
-    for (unsigned I = 0; I < Parts.size() && !Merge; ++I)
-      for (unsigned J = I + 1; J < Parts.size() && !Merge; ++J)
-        Merge = Parts[I].Shifted == Parts[J].Shifted;
-    if (!Merge)
-      continue;
-    SmallVector<Part, 8> Merged;
-    for (Part &P : Parts) {
-      auto It = llvm::find_if(Merged,
-                              [&](Part &Q) { return Q.Shifted == P.Shifted; });
-      if (It == Merged.end())
-        Merged.push_back(P);
-      else
-        It->Mask |= P.Mask;
-    }
-    IRBuilder<> B(Root);
-    Value *R = nullptr;
-    for (Part &P : Merged) {
-      Value *L =
-          P.Mask.isAllOnes() ? P.Shifted : B.CreateAnd(P.Shifted, P.Mask);
-      R = R ? B.CreateOr(R, L) : L;
-    }
-    Root->replaceAllUsesWith(R);
-    RecursivelyDeleteTriviallyDeadInstructions(Root);
-    Changed = true;
-  }
-  return Changed;
-}
-
-static cl::opt<bool> AGXBytePermutes(
-    "agx-byte-permutes", cl::init(true), cl::Hidden,
-    cl::desc("Build 32-bit values whose bytes are bytes (or sign bytes) of "
-             "other values from 16-bit halves: bit-field inserts of bytes"));
-
-namespace {
-/// Where a byte of a value comes from: zero, byte Idx of V, or all copies of
-/// the sign bit of byte Idx of V.
-struct ByteSrc {
-  enum Kind { Zero, Byte, Sign } K = Zero;
-  Value *V = nullptr;
-  unsigned Idx = 0;
-  bool operator==(const ByteSrc &O) const {
-    return K == O.K && (K == Zero || (V == O.V && Idx == O.Idx));
-  }
-};
-using Bytes4 = std::array<ByteSrc, 4>;
-} // namespace
-
-/// The bytes of 32-bit V through ors of disjoint bytes, masks of whole bytes,
-/// shifts by whole bytes, sign fills (ashr by whole bytes or by 31) and zero
-/// extensions; Tree gets the instructions looked through.
-static Bytes4 byteSources(Value *V, unsigned Depth,
-                          SmallVectorImpl<Instruction *> &Tree) {
-  using namespace PatternMatch;
-  auto Leaf = [&](Value *L) {
-    Bytes4 R;
-    unsigned N = L->getType()->getIntegerBitWidth() / 8;
-    for (unsigned I = 0; I < N && I < 4; ++I)
-      R[I] = {ByteSrc::Byte, L, I};
-    return R;
-  };
-  auto *I = dyn_cast<Instruction>(V);
-  if (auto *C = dyn_cast<ConstantInt>(V); C && C->isZero())
-    return Bytes4();
-  if (!I || Depth == 0 || !I->getType()->isIntegerTy(32))
-    return Leaf(V);
-  Value *X, *Y;
-  const APInt *C;
-  Bytes4 R;
-  // (the instructions below this one join Tree only with it)
-  SmallVector<Instruction *, 16> Sub;
-  if (match(I, m_And(m_Value(X), m_APInt(C)))) {
-    for (unsigned B = 0; B < 4; ++B) {
-      unsigned M = C->extractBitsAsZExtValue(8, 8 * B);
-      if (M != 0 && M != 255)
-        return Leaf(V);
-    }
-    Bytes4 S = byteSources(X, Depth - 1, Sub);
-    for (unsigned B = 0; B < 4; ++B)
-      if (C->extractBitsAsZExtValue(8, 8 * B))
-        R[B] = S[B];
-  } else if (match(I, m_Or(m_Value(X), m_Value(Y)))) {
-    Bytes4 A = byteSources(X, Depth - 1, Sub);
-    Bytes4 Bs = byteSources(Y, Depth - 1, Sub);
-    for (unsigned B = 0; B < 4; ++B) {
-      if (A[B].K != ByteSrc::Zero && Bs[B].K != ByteSrc::Zero)
-        return Leaf(V);
-      R[B] = A[B].K != ByteSrc::Zero ? A[B] : Bs[B];
-    }
-  } else if (match(I, m_Shl(m_Value(X), m_APInt(C))) && C->ult(32) &&
-             C->getZExtValue() % 8 == 0) {
-    unsigned K = C->getZExtValue() / 8;
-    Bytes4 S = byteSources(X, Depth - 1, Sub);
-    for (unsigned B = K; B < 4; ++B)
-      R[B] = S[B - K];
-  } else if (match(I, m_LShr(m_Value(X), m_APInt(C))) && C->ult(32) &&
-             C->getZExtValue() % 8 == 0) {
-    unsigned K = C->getZExtValue() / 8;
-    Bytes4 S = byteSources(X, Depth - 1, Sub);
-    for (unsigned B = 0; B + K < 4; ++B)
-      R[B] = S[B + K];
-  } else if (match(I, m_AShr(m_Value(X), m_APInt(C))) && C->ult(32) &&
-             (C->getZExtValue() % 8 == 0 || C->getZExtValue() == 31)) {
-    Bytes4 S = byteSources(X, Depth - 1, Sub);
-    if (S[3].K == ByteSrc::Zero)
-      return Leaf(V);
-    ByteSrc Fill = S[3];
-    if (Fill.K == ByteSrc::Byte)
-      Fill.K = ByteSrc::Sign;
-    unsigned K = C->getZExtValue() == 31 ? 4 : C->getZExtValue() / 8;
-    for (unsigned B = 0; B < 4; ++B)
-      R[B] = B + K < 4 ? S[B + K] : Fill;
-  } else if (auto *Sel = dyn_cast<SelectInst>(I);
-             Sel && isa<ConstantInt>(Sel->getTrueValue()) &&
-             isa<ConstantInt>(Sel->getFalseValue())) {
-    // whole bytes of the sign of a byte: c ? m : 0 (or c ? 0 : m) with c
-    // testing bit 8 i + 7 of x (as InstCombine writes a sign fill)
-    CmpPredicate Pred;
-    const APInt *Bit;
-    unsigned Pos;
-    bool SetWhenTrue;
-    if (match(Sel->getCondition(),
-              m_ICmp(Pred, m_And(m_Value(X), m_APInt(Bit)), m_Zero())) &&
-        Bit->isPowerOf2() && ICmpInst::isEquality(Pred)) {
-      Pos = Bit->logBase2();
-      SetWhenTrue = Pred == ICmpInst::ICMP_NE;
-    } else if (match(Sel->getCondition(),
-                     m_SpecificICmp(ICmpInst::ICMP_SLT, m_Value(X), m_Zero())) &&
-               X->getType()->isIntegerTy(32)) {
-      Pos = 31;
-      SetWhenTrue = true;
-    } else {
-      return Leaf(V);
-    }
-    const APInt &T = cast<ConstantInt>(Sel->getTrueValue())->getValue();
-    const APInt &Fv = cast<ConstantInt>(Sel->getFalseValue())->getValue();
-    const APInt &M = SetWhenTrue ? T : Fv;
-    if (Pos % 8 != 7 || !X->getType()->isIntegerTy(32) ||
-        !(SetWhenTrue ? Fv : T).isZero())
-      return Leaf(V);
-    ByteSrc Src = byteSources(X, Depth - 1, Sub)[Pos / 8];
-    if (Src.K == ByteSrc::Zero)
-      return Leaf(V);
-    if (Src.K == ByteSrc::Byte)
-      Src.K = ByteSrc::Sign;
-    for (unsigned B = 0; B < 4; ++B) {
-      unsigned Mb = M.extractBitsAsZExtValue(8, 8 * B);
-      if (Mb != 0 && Mb != 255)
-        return Leaf(V);
-      if (Mb)
-        R[B] = Src;
-    }
-  } else if (match(I, m_ZExt(m_Value(X))) &&
-             X->getType()->getIntegerBitWidth() <= 16) {
-    Value *W;
-    if (X->getType()->isIntegerTy(16) && match(X, m_Trunc(m_Value(W))) &&
-        W->getType()->isIntegerTy(32)) {
-      Bytes4 S = byteSources(W, Depth - 1, Sub);
-      R[0] = S[0];
-      R[1] = S[1];
-    } else {
-      R = Leaf(X);
-    }
-  } else {
-    return Leaf(V);
-  }
-  Tree.append(Sub.begin(), Sub.end());
-  Tree.push_back(I);
-  return R;
-}
-
-/// 32-bit or trees whose bytes are bytes of other values (constant byte
-/// permutes, PTX prmt, byte packing and sign extension of bytes), built half
-/// by half: each 16-bit half is at most one bit-field insert of one byte
-/// into the other's half (and a shift or a sign fill for the byte), the
-/// halves the 32-bit register's, where that takes fewer instructions than
-/// the tree.
-static cl::opt<bool> AGXByteLoads(
-    "agx-byte-loads", cl::init(true), cl::Hidden,
-    cl::desc("a word loaded only to take its bytes apart as a vector of "
-             "bytes (each zero-extended in a 16-bit half)"));
-
-/// A device i32 load whose users only take its bytes apart (trunc, lshr by
-/// whole bytes, and with low masks, zext), every value used otherwise being
-/// one byte zero-extended, is a <4 x i8> load: the byte format's access puts
-/// each byte, zero-extended, in a 16-bit half, without the shifts and masks
-/// (RGBA8 pixels). A byte vector load is no more poisonous than the word.
-/// Only the bytes up to the last one used: 1 (an i8 load), 2 or 4.
-static bool loadBytesApart(Function &F) {
-  if (!AGXByteLoads)
-    return false;
-  using namespace PatternMatch;
-  SmallVector<LoadInst *, 8> Loads;
-  for (Instruction &I : instructions(F))
-    if (auto *L = dyn_cast<LoadInst>(&I);
-        L && L->isSimple() &&
-        L->getPointerAddressSpace() == AGX::DEVICE_ADDRESS &&
-        ((L->getType()->isIntegerTy(32) && L->getAlign() >= 4) ||
-         (L->getType()->isIntegerTy(16) && L->getAlign() >= 2)))
-      Loads.push_back(L);
-  bool Changed = false;
-  for (LoadInst *L : Loads) {
-    // The bits [Lo, Hi) of the word each value holds, zero-extended above.
-    DenseMap<Value *, std::pair<unsigned, unsigned>> Range;
-    SmallVector<Instruction *, 16> Work{L};
-    SmallVector<std::pair<Instruction *, unsigned>, 8> Bytes;
-    unsigned WordBits = L->getType()->getIntegerBitWidth();
-    Range[L] = {0, WordBits};
-    bool OK = true;
-    while (OK && !Work.empty()) {
-      Instruction *V = Work.pop_back_val();
-      auto [Lo, Hi] = Range[V];
-      bool UsedOutside = false;
-      for (User *U : V->users()) {
-        auto *UI = cast<Instruction>(U);
-        unsigned NLo = Lo, NHi = Hi;
-        const APInt *C;
-        if (isa<TruncInst>(UI))
-          NHi = std::min(Hi, Lo + UI->getType()->getScalarSizeInBits());
-        else if (isa<ZExtInst>(UI))
-          ;
-        else if (match(UI, m_LShr(m_Specific(V), m_APInt(C))) &&
-                 C->getZExtValue() % 8 == 0)
-          NLo = Lo + C->getZExtValue();
-        else if (match(UI, m_And(m_Specific(V), m_APInt(C))) && C->isMask())
-          NHi = std::min(Hi, Lo + unsigned(C->countr_one()));
-        else {
-          UsedOutside = true;
+      Value *C = Br2->getCondition();
+      BasicBlock *A = nullptr, *T1 = nullptr;
+      unsigned K = 0;
+      for (BasicBlock *P : predecessors(M)) {
+        auto *Br1 = dyn_cast<CondBrInst>(P->getTerminator());
+        if (!Br1 || Br1->getCondition() != C)
           continue;
-        }
-        if (NLo >= NHi || !UI->getType()->isIntegerTy()) {
-          OK = false;
-          break;
-        }
-        auto It = Range.find(UI);
-        if (It == Range.end()) {
-          Range[UI] = {NLo, NHi};
-          Work.push_back(UI);
-        } else if (It->second != std::make_pair(NLo, NHi)) {
-          OK = false;
-        }
+        for (unsigned I = 0; I < 2; ++I)
+          if (Br1->getSuccessor(1 - I) == M && Br1->getSuccessor(I) != M)
+            A = P, T1 = Br1->getSuccessor(I), K = I;
       }
-      if (!OK)
-        break;
-      if (!UsedOutside)
+      // (T1 is not M: A's successor on that side is not)
+      if (!A || !T1->getSinglePredecessor() ||
+          T1->getSingleSuccessor() != M ||
+          !isa<UncondBrInst>(T1->getTerminator()) || isa<PHINode>(T1->front()))
         continue;
-      // A value used outside the chain must be one byte (not the word), and
-      // not sign-extended: signed bytes share one xor of the word instead
-      // (E86), which zero-extended halves would lose.
-      if (V == L || Hi - Lo != 8 || Lo % 8 ||
-          any_of(V->users(), [](const User *U) {
-            return isa<SExtInst>(U) || isa<SIToFPInst>(U);
-          })) {
-        OK = false;
-        break;
+      BasicBlock *T2 = Br2->getSuccessor(K), *J = Br2->getSuccessor(1 - K);
+      if (T2 == J || T2 == M || J == M || T2 == T1 || J == A || J == T1 ||
+          T2->getSinglePredecessor() != M || T2->getSingleSuccessor() != J ||
+          !isa<UncondBrInst>(T2->getTerminator()) ||
+          isa<PHINode>(T2->front()) || pred_size(J) != 2)
+        continue;
+      bool Bad = false;
+      for (Instruction &I : *T2)
+        if (auto *CB = dyn_cast<CallBase>(&I))
+          Bad |= CB->isConvergent();
+      SmallVector<PHINode *, 4> Phis;
+      for (PHINode &P : M->phis()) {
+        Phis.push_back(&P);
+        for (Value *V : P.incoming_values())
+          if (auto *I = dyn_cast<Instruction>(V))
+            Bad |= I->getParent() == M;
       }
-      Bytes.push_back({V, Lo / 8});
+      if (Bad)
+        continue;
+      // J's phis: M's edge becomes A's, T2's becomes T1's (a phi of M as
+      // its value from there).
+      for (PHINode &Q : J->phis())
+        for (unsigned I = 0, E = Q.getNumIncomingValues(); I != E; ++I) {
+          BasicBlock *From = Q.getIncomingBlock(I) == M    ? A
+                             : Q.getIncomingBlock(I) == T2 ? T1
+                                                           : nullptr;
+          if (!From)
+            continue;
+          // (set even when unchanged: it keeps the use lists' order)
+          Value *V = Q.getIncomingValue(I);
+          auto *P = dyn_cast<PHINode>(V);
+          Q.setIncomingValue(
+              I, P && P->getParent() == M ? P->getIncomingValueForBlock(From)
+                                          : V);
+          Q.setIncomingBlock(I, From);
+        }
+      // T2's code, with T1's values of M's phis, at the end of T1.
+      for (PHINode *P : Phis)
+        P->replaceUsesWithIf(P->getIncomingValueForBlock(T1), [&](Use &U) {
+          return cast<Instruction>(U.getUser())->getParent() == T2;
+        });
+      T1->getTerminator()->eraseFromParent();
+      T1->splice(T1->end(), T2);
+      cast<UncondBrInst>(T1->getTerminator())->setSuccessor(0, J);
+      cast<CondBrInst>(A->getTerminator())->setSuccessor(1 - K, J);
+      for (PHINode *P : Phis) {
+        if (!P->use_empty()) {
+          PHINode *N = PHINode::Create(P->getType(), 2, P->getName(),
+                                       J->begin());
+          N->addIncoming(P->getIncomingValueForBlock(A), A);
+          N->addIncoming(P->getIncomingValueForBlock(T1), T1);
+          P->replaceAllUsesWith(N);
+        }
+        P->eraseFromParent();
+      }
+      Br2->eraseFromParent();
+      M->eraseFromParent();
+      T2->eraseFromParent();
+      Changed = Again = true;
+      break;
     }
-    if (!OK || Bytes.empty())
-      continue;
-    IRBuilder<> B(L);
-    // Only the bytes up to the last one used (1, 2 or 4 from the word's
-    // address): the others would take registers for nothing.
-    unsigned N = 1;
-    for (auto [V, K] : Bytes)
-      while (N <= K)
-        N *= 2;
-    Type *VT = N == 1 ? B.getInt8Ty()
-                      : (Type *)FixedVectorType::get(B.getInt8Ty(), N);
-    LoadInst *NL = B.CreateAlignedLoad(VT, L->getPointerOperand(),
-                                       L->getAlign(), L->getName() + ".bytes");
-    NL->setAAMetadata(L->getAAMetadata());
-    for (auto [V, K] : Bytes) {
-      // The byte's value is used outside the chain: its uses there take
-      // the vector element instead.
-      B.SetInsertPoint(NL->getNextNode());
-      Value *E = B.CreateZExt(N == 1 ? (Value *)NL : B.CreateExtractElement(NL, K),
-                              V->getType());
-      V->replaceUsesWithIf(E, [&](Use &U) { return !Range.count(U.getUser()); });
-    }
-    for (auto It = Range.begin(); It != Range.end(); ++It)
-      if (auto *I = dyn_cast<Instruction>(It->first); I && I != L)
-        I->dropAllReferences();
-    for (auto It = Range.begin(); It != Range.end(); ++It)
-      if (auto *I = dyn_cast<Instruction>(It->first); I && I != L)
-        I->eraseFromParent();
-    L->eraseFromParent();
-    Changed = true;
   }
   return Changed;
 }
 
-/// The values whose low bytes make up V, each at its bit offset, if V is
-/// only bytes put together: an or of pieces, zext, shl by whole bytes, a
-/// value masked by 255, and a value shifted into the top byte (whose other
-/// bits are shifted out).
-static bool bytePieces(Value *V, unsigned Shift,
-                       SmallVectorImpl<std::pair<Value *, unsigned>> &Pieces,
-                       unsigned Depth = 0) {
-  using namespace PatternMatch;
-  if (Depth > 8)
-    return false;
-  unsigned W = V->getType()->getScalarSizeInBits();
-  Value *A, *B;
-  const APInt *C;
-  if (match(V, m_Or(m_Value(A), m_APInt(C)))) {
-    // A constant's nonzero bytes are pieces of their own (an alpha of 255);
-    // its zero bytes are the other operand's.
-    for (unsigned K = 0; K < W / 8; ++K) {
-      uint64_t Byte = C->extractBitsAsZExtValue(8, 8 * K);
-      if (Byte)
-        Pieces.push_back(
-            {ConstantInt::get(Type::getInt8Ty(V->getContext()), Byte),
-             Shift + 8 * K});
-    }
-    return bytePieces(A, Shift, Pieces, Depth + 1);
-  }
-  if (match(V, m_Or(m_Value(A), m_Value(B))))
-    return bytePieces(A, Shift, Pieces, Depth + 1) &&
-           bytePieces(B, Shift, Pieces, Depth + 1);
-  if (match(V, m_ZExt(m_Value(A)))) {
-    if (A->getType()->getScalarSizeInBits() == 8) {
-      Pieces.push_back({A, Shift});
-      return true;
-    }
-    return bytePieces(A, Shift, Pieces, Depth + 1);
-  }
-  if (match(V, m_Shl(m_Value(A), m_APInt(C))) && C->getZExtValue() % 8 == 0 &&
-      C->getZExtValue() < W) {
-    unsigned Sh = C->getZExtValue();
-    if (Sh == W - 8) {
-      Pieces.push_back({A, Shift + Sh});
-      return true;
-    }
-    return bytePieces(A, Shift + Sh, Pieces, Depth + 1);
-  }
-  if (match(V, m_And(m_Value(A), m_SpecificInt(255)))) {
-    Pieces.push_back({A, Shift});
-    return true;
-  }
-  // A value known to fit in its low byte (a clamp to [0, 255]).
-  if (isa<Instruction>(V) && W > 8 &&
-      computeKnownBits(V, cast<Instruction>(V)->getDataLayout())
-              .countMinLeadingZeros() >= W - 8) {
-    Pieces.push_back({V, Shift});
-    return true;
-  }
-  return false;
-}
-
-static cl::opt<bool> AGXByteStores(
-    "agx-byte-stores", cl::init(true), cl::Hidden,
-    cl::desc("a device word store of four bytes put together as a store of "
-             "the bytes (the byte format, from 16-bit halves)"));
-
-/// A device i32 store of four bytes put together (bytePieces) is a <4 x i8>
-/// store of them: the byte format's access stores each 16-bit half's low
-/// byte, without the shifts, masks and ors that pack the word.
-static bool storeBytesTogether(Function &F) {
-  if (!AGXByteStores)
-    return false;
-  SmallVector<StoreInst *, 8> Stores;
-  for (Instruction &I : instructions(F))
-    if (auto *St = dyn_cast<StoreInst>(&I);
-        St && St->getValueOperand()->getType()->isIntegerTy(32) &&
-        St->isSimple() && St->getAlign() >= 4 &&
-        St->getPointerAddressSpace() == AGX::DEVICE_ADDRESS)
-      Stores.push_back(St);
+/// A branch on c1 or c2 (c1 and c2), both compares used only there, c2 an
+/// integer compare a p b: c1 selects b (a) where p holds at equality (does
+/// not): (c1 ? b : a) p b is c1 or (a p b), (c1 ? a : b) p b is c1 and
+/// (a p b). One select, whose compare is c1's, and the branch's compare,
+/// not a select of each compare's i1 and their or (2D bounds checks,
+/// x >= w || y >= h). Plain or / and only: their poison operands already
+/// make the branch undefined, as the select's do (L15-E738).
+static bool branchConditionSelects(Function &F, LoopInfo &LI) {
   bool Changed = false;
-  for (StoreInst *St : Stores) {
-    SmallVector<std::pair<Value *, unsigned>, 4> Pieces;
-    if (!bytePieces(St->getValueOperand(), 0, Pieces) || Pieces.size() != 4)
+  for (BasicBlock &BB : F) {
+    // (not in a loop: find_first's exit on in and v <= t as a select lost
+    // its threaded exits, +46%; mergeLoopExits' own form is E735's)
+    if (LI.getLoopFor(&BB))
       continue;
-    Value *ByOff[4] = {};
-    bool OK = true;
-    for (auto [P, Off] : Pieces) {
-      if (Off % 8 || Off >= 32 || ByOff[Off / 8]) {
-        OK = false;
-        break;
-      }
-      ByOff[Off / 8] = P;
-    }
-    // Separate values only (conversions' results, say): bytes of the same
-    // word (a byte permute, PTX prmt) are built from its halves already
-    // (bit-field inserts), which the halves of a byte store would only move.
-    SmallPtrSet<Value *, 4> Roots;
-    for (Value *P : ByOff) {
-      Value *R = P;
-      while (isa<TruncInst>(R) || isa<ZExtInst>(R) ||
-             (isa<BinaryOperator>(R) &&
-              (cast<BinaryOperator>(R)->getOpcode() == Instruction::LShr ||
-               cast<BinaryOperator>(R)->getOpcode() == Instruction::AShr ||
-               cast<BinaryOperator>(R)->getOpcode() == Instruction::And) &&
-              isa<Constant>(cast<BinaryOperator>(R)->getOperand(1))))
-        R = cast<Instruction>(R)->getOperand(0);
-      OK &= Roots.insert(R).second;
-    }
-    if (!OK)
+    auto *Br = dyn_cast<CondBrInst>(BB.getTerminator());
+    auto *BO = Br ? dyn_cast<BinaryOperator>(Br->getCondition()) : nullptr;
+    if (!BO || !BO->hasOneUse() || BO->getParent() != &BB ||
+        (BO->getOpcode() != Instruction::Or &&
+         BO->getOpcode() != Instruction::And))
       continue;
-    IRBuilder<> B(St);
-    Value *Vec = PoisonValue::get(FixedVectorType::get(B.getInt8Ty(), 4));
-    for (unsigned K = 0; K < 4; ++K)
-      Vec = B.CreateInsertElement(Vec, B.CreateTrunc(ByOff[K], B.getInt8Ty()), K);
-    StoreInst *NS = B.CreateAlignedStore(Vec, St->getPointerOperand(),
-                                         St->getAlign());
-    NS->setAAMetadata(St->getAAMetadata());
-    Value *Old = St->getValueOperand();
-    St->eraseFromParent();
-    RecursivelyDeleteTriviallyDeadInstructions(Old);
-    Changed = true;
-  }
-  return Changed;
-}
-
-static cl::opt<bool> AGXSinkMulExtensions(
-    "agx-sink-mul-extensions", cl::init(true), cl::Hidden,
-    cl::desc("a 64-bit multiply's operand that is a 32-bit value extended "
-             "(and shifted) in another block, extended again next to it"));
-
-/// A 64-bit multiply whose operand is a sext / zext of a 32-bit value, or
-/// such a value shifted left by a constant, computed in another block (a
-/// loop-invariant stride LICM hoisted): the extension (and shift) are made
-/// again next to the multiply, so that instruction selection, which sees
-/// one block, makes it a 32 x 32 -> 64-bit multiply (and the shift part of
-/// the address addition) instead of the four-multiply 64-bit product
-/// (index_add's row offsets).
-static bool sinkMulExtensions(Function &F) {
-  if (!AGXSinkMulExtensions)
-    return false;
-  using namespace PatternMatch;
-  bool Changed = false;
-  for (Instruction &I : instructions(F)) {
-    if (I.getOpcode() != Instruction::Mul || !I.getType()->isIntegerTy(64))
-      continue;
-    // The extension (and a shift of it) of a 32-bit value, and its kind.
-    auto ExtOf = [](Value *V, const APInt *&C) -> Instruction * {
-      using namespace PatternMatch;
-      C = nullptr;
-      Value *X;
-      if (!match(V, m_Shl(m_Value(X), m_APInt(C))))
-        X = V;
-      auto *E = dyn_cast<CastInst>(X);
-      if (!E || !isa<SExtInst, ZExtInst>(E) ||
-          !E->getSrcTy()->isIntegerTy(32))
-        return nullptr;
-      return E;
+    bool Or = BO->getOpcode() == Instruction::Or;
+    auto Fits = [&](Value *V) {
+      auto *C = dyn_cast<ICmpInst>(V);
+      if (!C || !C->hasOneUse() || C->getParent() != &BB ||
+          !C->getOperand(0)->getType()->isIntegerTy())
+        return false;
+      bool Reflexive = ICmpInst::isTrueWhenEqual(C->getPredicate());
+      return Or == Reflexive;
     };
-    // Only a multiply of two extensions of one kind is the 32 x 32 -> 64-bit
-    // multiply the cloned extension lets the DAG see.
-    const APInt *C0, *C1;
-    Instruction *E0 = ExtOf(I.getOperand(0), C0);
-    Instruction *E1 = ExtOf(I.getOperand(1), C1);
-    if (!E0 || !E1 || E0->getOpcode() != E1->getOpcode())
+    Value *Op0 = BO->getOperand(0), *Op1 = BO->getOperand(1);
+    Value *C1v, *C2v;
+    if (Fits(Op1))
+      C1v = Op0, C2v = Op1;
+    else if (Fits(Op0))
+      C1v = Op1, C2v = Op0;
+    else
       continue;
-    for (Use &U : I.operands()) {
-      auto *Op = dyn_cast<Instruction>(U.get());
-      if (!Op || Op->getParent() == I.getParent())
-        continue;
-      const APInt *C;
-      ExtOf(Op, C);
-      IRBuilder<> B(&I);
-      Instruction *Ext = C ? cast<Instruction>(Op->getOperand(0)) : Op;
-      Instruction *NewExt = Ext->clone();
-      B.Insert(NewExt);
-      Value *New = NewExt;
-      if (C) {
-        Instruction *NewShl = Op->clone();
-        NewShl->setOperand(0, NewExt);
-        B.Insert(NewShl);
-        New = NewShl;
-      }
-      U.set(New);
-      Changed = true;
-    }
+    auto *C1 = dyn_cast<CmpInst>(C1v);
+    if (!C1 || !C1->hasOneUse() || C1->getParent() != &BB)
+      continue;
+    auto *C2 = cast<ICmpInst>(C2v);
+    Value *A = C2->getOperand(0), *Bv = C2->getOperand(1);
+    CmpInst::Predicate P = C2->getPredicate();
+    IRBuilder<> B(Br);
+    // (b frozen: read twice, an undef b would be two values; alive2's
+    // branch-condition-selects tests)
+    if (!isGuaranteedNotToBeUndefOrPoison(Bv))
+      Bv = B.CreateFreeze(Bv);
+    Value *S = Or ? B.CreateSelect(C1, Bv, A) : B.CreateSelect(C1, A, Bv);
+    Br->setCondition(B.CreateICmp(P, S, Bv));
+    BO->eraseFromParent();
+    C2->eraseFromParent();
+    Changed = true;
   }
   return Changed;
 }
 
-static cl::opt<bool> AGXSatConvertClamps(
-    "agx-sat-convert-clamps", cl::init(true), cl::Hidden,
-    cl::desc("a float clamped above at an 8- or 16-bit integer's maximum and "
-             "converted to it as the saturating conversion of the unclamped "
-             "value"));
-
-/// fptosi / fptoui (minnum(y, h)) to i8 / i16, h at least the type's
-/// maximum and y never NaN, is fpto[su]i.sat(y): above the maximum the
-/// conversion was poison (h above it) or the maximum (h equal), which the
-/// saturation gives, and below it the truncation commutes with the bound.
-/// The conversions saturate in hardware (B27): the bound goes (quant_i8's
-/// clamp to [-127, 127] keeps only its lower half).
-static bool satConvertClamps(Function &F) {
-  if (!AGXSatConvertClamps)
-    return false;
-  using namespace PatternMatch;
-  SmallVector<CastInst *, 8> Work;
-  for (Instruction &I : instructions(F))
-    if (isa<FPToSIInst>(I) || isa<FPToUIInst>(I))
-      Work.push_back(cast<CastInst>(&I));
+/// A loop of two blocks that exits from both (Mandelbrot's escape test in
+/// the header, its iteration count in the latch):
+///   H: ...; br e1, XH, T      T: (arithmetic); br e2, XT, H
+/// is structurized as an if inside the loop, with flags for which exit was
+/// taken, every iteration. Where T has no side effects and is small, it
+/// runs in H, the loop has one exit on e1 | e2, and a block after it goes
+/// to XH where e1 held, else to XT: T's work is wasted only on the last
+/// iteration of the threads that leave by e1.
+static bool mergeLoopExits(Function &F) {
+  DominatorTree DT(F);
+  LoopInfo LI(DT);
+  SmallVector<Loop *, 4> Loops;
+  for (Loop *L : LI.getLoopsInPreorder())
+    if (L->isInnermost() && L->getNumBlocks() == 2)
+      Loops.push_back(L);
   bool Changed = false;
-  for (CastInst *C : Work) {
-    Type *IT = C->getType();
-    unsigned W = IT->getScalarSizeInBits();
-    if (W != 8 && W != 16)
+  for (Loop *L : Loops) {
+    BasicBlock *H = L->getHeader(), *T = L->getLoopLatch();
+    if (!T || T == H || T->getSinglePredecessor() != H)
       continue;
-    bool Signed = isa<FPToSIInst>(C);
-    Value *Y;
-    const APFloat *H;
-    if (!match(C->getOperand(0),
-               m_CombineOr(m_Intrinsic<Intrinsic::minnum>(m_Value(Y), m_APFloat(H)),
-                           m_Intrinsic<Intrinsic::minimumnum>(m_Value(Y),
-                                                              m_APFloat(H)))))
+    auto *BH = dyn_cast<CondBrInst>(H->getTerminator());
+    auto *BT = dyn_cast<CondBrInst>(T->getTerminator());
+    if (!BH || !BT)
       continue;
-    double Max = Signed ? double((1u << (W - 1)) - 1) : double((1u << W) - 1);
-    if (H->isNaN() || H->convertToDouble() < Max)
+    bool HToT = BH->getSuccessor(0) == T;
+    BasicBlock *XH = BH->getSuccessor(HToT ? 1 : 0);
+    bool TToH = BT->getSuccessor(0) == H;
+    BasicBlock *XT = BT->getSuccessor(TToH ? 1 : 0);
+    if (BH->getSuccessor(HToT ? 0 : 1) != T ||
+        BT->getSuccessor(TToH ? 0 : 1) != H || L->contains(XH) ||
+        L->contains(XT) || XH == XT)
       continue;
-    // y never NaN: a maxnum / maximumnum with a non-NaN constant, or what
-    // ValueTracking proves (sums of products of converted integers, say).
-    const APFloat *L;
-    if (!(match(Y, m_CombineOr(m_Intrinsic<Intrinsic::maxnum>(m_Value(), m_APFloat(L)),
-                               m_Intrinsic<Intrinsic::maximumnum>(m_Value(),
-                                                                  m_APFloat(L)))) &&
-          !L->isNaN()) &&
-        !isKnownNeverNaN(Y, SimplifyQuery(F.getDataLayout())))
-      continue;
-    IRBuilder<> B(C);
-    Value *R = B.CreateIntrinsic(
-        Signed ? Intrinsic::fptosi_sat : Intrinsic::fptoui_sat,
-        {IT, Y->getType()}, {Y});
-    C->replaceAllUsesWith(R);
-    C->eraseFromParent();
-    Changed = true;
-  }
-  // A saturating conversion's own bounds: fptoui.sat (maxnum(m, l)), l <= 0,
-  // is fptoui.sat (m) for every m (a NaN m gives l, converted to 0, as the
-  // conversion gives NaN); fptosi.sat (maxnum(m, l)), l at most the type's
-  // minimum, and fpto[su]i.sat (minnum(m, h)), h at least its maximum, are
-  // the conversion of m where m is never NaN (a maxnum / minnum with a
-  // non-NaN constant).
-  auto NeverNaN = [&](Value *V) {
-    const APFloat *K;
-    return (match(V, m_CombineOr(
-                        m_CombineOr(m_Intrinsic<Intrinsic::maxnum>(m_Value(), m_APFloat(K)),
-                                    m_Intrinsic<Intrinsic::minnum>(m_Value(), m_APFloat(K))),
-                        m_CombineOr(m_Intrinsic<Intrinsic::maximumnum>(m_Value(), m_APFloat(K)),
-                                    m_Intrinsic<Intrinsic::minimumnum>(m_Value(), m_APFloat(K))))) &&
-            !K->isNaN()) ||
-           isKnownNeverNaN(V, SimplifyQuery(F.getDataLayout()));
-  };
-  SmallVector<IntrinsicInst *, 8> Sats;
-  for (Instruction &I : instructions(F))
-    if (auto *II = dyn_cast<IntrinsicInst>(&I);
-        II && (II->getIntrinsicID() == Intrinsic::fptosi_sat ||
-               II->getIntrinsicID() == Intrinsic::fptoui_sat))
-      Sats.push_back(II);
-  for (IntrinsicInst *II : Sats) {
-    bool Signed = II->getIntrinsicID() == Intrinsic::fptosi_sat;
-    unsigned W = II->getType()->getScalarSizeInBits();
-    if (W > 32)
-      continue;
-    double Max = Signed ? double((uint64_t(1) << (W - 1)) - 1)
-                        : double((uint64_t(1) << W) - 1);
-    double Min = Signed ? -double(uint64_t(1) << (W - 1)) : 0.0;
-    for (unsigned Round = 0; Round < 2; ++Round) {
-      Value *X = II->getArgOperand(0), *M;
-      const APFloat *K;
-      bool Drop = false;
-      if (match(X, m_CombineOr(m_Intrinsic<Intrinsic::maxnum>(m_Value(M), m_APFloat(K)),
-                               m_Intrinsic<Intrinsic::maximumnum>(m_Value(M), m_APFloat(K)))) &&
-          !K->isNaN() && K->convertToDouble() <= Min)
-        Drop = !Signed || NeverNaN(M);
-      else if (match(X, m_CombineOr(m_Intrinsic<Intrinsic::minnum>(m_Value(M), m_APFloat(K)),
-                                    m_Intrinsic<Intrinsic::minimumnum>(m_Value(M), m_APFloat(K)))) &&
-               !K->isNaN() && K->convertToDouble() >= Max)
-        Drop = NeverNaN(M);
-      if (!Drop)
-        break;
-      II->setArgOperand(0, M);
-      Changed = true;
+    unsigned N = 0;
+    bool Ok = true;
+    for (Instruction &I : *T) {
+      if (I.isTerminator())
+        continue;
+      if (isa<PHINode>(I) || ++N > MergeLoopExits ||
+          !isSafeToSpeculativelyExecute(&I))
+        Ok = false;
     }
+    if (!Ok)
+      continue;
+    for (Instruction &I : make_early_inc_range(*T))
+      if (!I.isTerminator())
+        I.moveBefore(BH->getIterator());
+    IRBuilder<> B(BH);
+    Value *E1 = BH->getCondition(), *E2 = BT->getCondition();
+    if (HToT)
+      E1 = B.CreateNot(E1);
+    if (TToH)
+      E2 = B.CreateNot(E2);
+    BasicBlock *X = BasicBlock::Create(F.getContext(), H->getName() + ".exit",
+                                       &F, XH);
+    // e1 or a == b as (e1 ? b : a) == b, b loop-invariant: one select and
+    // the branch's compare, not a select for each condition (mandelbrot's
+    // escape test and iteration limit, L15-E735). X then branches on a copy
+    // of e1's compare, so that the loop's select reads e1's compare itself.
+    Value *Exit = nullptr;
+    Instruction *E1Copy = nullptr;
+    {
+      using namespace PatternMatch;
+      Value *A, *Bv;
+      auto *C1 = dyn_cast<CmpInst>(E1);
+      if (C1 && C1->hasOneUse() &&
+          match(E2,
+                m_SpecificICmp(ICmpInst::ICMP_EQ, m_Value(A), m_Value(Bv))) &&
+          A->getType()->isIntegerTy(32) &&
+          (L->isLoopInvariant(A) || L->isLoopInvariant(Bv))) {
+        // (compared with the loop-invariant one: the counter then only
+        // read by the select, before its increment)
+        if (!L->isLoopInvariant(Bv))
+          std::swap(A, Bv);
+        // (b frozen: read twice; alive2's merged-exit-select test)
+        if (!isGuaranteedNotToBeUndefOrPoison(Bv))
+          Bv = B.CreateFreeze(Bv);
+        Exit = B.CreateICmpEQ(B.CreateSelect(E1, Bv, A), Bv);
+        E1Copy = C1->clone();
+      }
+    }
+    if (!Exit)
+      Exit = B.CreateOr(E1, E2);
+    B.CreateCondBr(Exit, X, H);
+    IRBuilder<> XB(X);
+    if (E1Copy)
+      E1 = XB.Insert(E1Copy);
+    XB.CreateCondBr(E1, XH, XT);
+    BH->eraseFromParent();
+    for (PHINode &P : H->phis())
+      P.replaceIncomingBlockWith(T, H);
+    for (PHINode &P : XH->phis())
+      P.replaceIncomingBlockWith(H, X);
+    for (PHINode &P : XT->phis())
+      P.replaceIncomingBlockWith(T, X);
+    T->eraseFromParent();
+    Changed = true;
   }
   return Changed;
 }
@@ -3004,367 +966,736 @@ static bool foldConditionChains(Function &F, const TargetTransformInfo &TTI) {
   return Changed;
 }
 
-static cl::opt<bool> AGXWordBFloatLoads(
-    "agx-word-bfloat-loads", cl::init(true), cl::Hidden,
-    cl::desc("a vector of bfloats loaded only to be extended to floats as "
-             "32-bit words, each pair's floats the word's halves, and "
-             "vectors of bfloats stored as 16-bit integers"));
-
-/// A <2k x bfloat> load whose only users extend it to floats: bfloat is not
-/// a register type, so the load was split into a 16-bit load per element,
-/// each shifted into a float. Loaded as <2k x i16> instead (one load, as k
-/// words), each element zero-extended and shifted left by 16: the DAG makes
-/// the high element of a word the word with its low half cleared (an and on
-/// the ALU), the low element the word shifted left by 16.
-static bool loadBFloatsAsWords(Function &F) {
-  if (!AGXWordBFloatLoads)
-    return false;
+/// phi [x op y, A], [x op y, B] is x op y in the phi's block, with the
+/// flags both had (each original goes where the phi was its only user): x
+/// and y dominate every predecessor, so the join. InstCombine's phi folding, which llc does not run: the PTX
+/// front end's x + 1 on both sides of a branch (jacobi2d), each then its own
+/// register and a copy at the join (L15-E421).
+static bool mergePhiOperations(Function &F) {
   bool Changed = false;
-  SmallVector<LoadInst *, 8> Loads;
-  for (Instruction &I : instructions(F)) {
-    // A <2k x bfloat> store likewise, as <2k x i16> (the same bits element
-    // by element): one store of k words instead of one per element.
-    if (auto *St = dyn_cast<StoreInst>(&I)) {
-      auto *VT = dyn_cast<FixedVectorType>(St->getValueOperand()->getType());
-      if (VT && VT->getElementType()->isBFloatTy() &&
-          VT->getNumElements() % 2 == 0 && St->isSimple() &&
-          St->getAlign() >= 4) {
-        // Element by element (the scalarizer's elements, gathered), so
-        // that the DAG sees each element's 16 bits.
-        IRBuilder<> B(St);
-        unsigned N = VT->getNumElements();
-        Value *V = PoisonValue::get(FixedVectorType::get(B.getInt16Ty(), N));
-        for (unsigned E = 0; E < N; ++E)
-          V = B.CreateInsertElement(
-              V,
-              B.CreateBitCast(B.CreateExtractElement(St->getValueOperand(), E),
-                              B.getInt16Ty()),
-              E);
-        St->setOperand(0, V);
-        Changed = true;
-      }
-      continue;
-    }
-    auto *L = dyn_cast<LoadInst>(&I);
-    auto *VT = L ? dyn_cast<FixedVectorType>(L->getType()) : nullptr;
-    if (!VT || !VT->getElementType()->isBFloatTy() ||
-        VT->getNumElements() % 2 || !L->isSimple() || L->getAlign() < 4 ||
-        L->user_empty())
-      continue;
-    auto IsFloatExt = [](const User *U) {
-      auto *E = dyn_cast<FPExtInst>(U);
-      return E && E->getType()->getScalarType()->isFloatTy();
-    };
-    // The vector extended, or (after the scalarizer) its elements each.
-    if (all_of(L->users(), [&](const User *U) {
-          if (IsFloatExt(U))
-            return true;
-          auto *X = dyn_cast<ExtractElementInst>(U);
-          return X && isa<ConstantInt>(X->getIndexOperand()) &&
-                 !X->user_empty() && all_of(X->users(), IsFloatExt);
-        }))
-      Loads.push_back(L);
-  }
-  for (LoadInst *L : Loads) {
-    unsigned N = cast<FixedVectorType>(L->getType())->getNumElements();
-    IRBuilder<> B(L);
-    // As 16-bit integers, which keeps each element's poison its own (a word
-    // with a poison half would be poison whole); the DAG sees the vector as
-    // words, each element's float a half of one.
-    auto *HT = FixedVectorType::get(B.getInt16Ty(), N);
-    LoadInst *W = B.CreateAlignedLoad(HT, L->getPointerOperand(),
-                                      L->getAlign(), L->getName() + ".bits");
-    W->setAAMetadata(L->getAAMetadata());
-    for (unsigned K : {LLVMContext::MD_nontemporal,
-                       LLVMContext::MD_invariant_load})
-      if (MDNode *MD = L->getMetadata(K))
-        W->setMetadata(K, MD);
-    SmallVector<Value *, 8> Floats;
-    for (unsigned I = 0; I < N; ++I) {
-      Value *E = B.CreateZExt(B.CreateExtractElement(W, I), B.getInt32Ty());
-      Floats.push_back(B.CreateBitCast(B.CreateShl(E, 16), B.getFloatTy()));
-    }
-    Value *V = nullptr;
-    for (User *U : make_early_inc_range(L->users())) {
-      auto *E = cast<Instruction>(U);
-      if (auto *X = dyn_cast<ExtractElementInst>(E)) {
-        uint64_t Idx = cast<ConstantInt>(X->getIndexOperand())->getZExtValue();
-        Value *Fl = Idx < N ? Floats[Idx]
-                            : PoisonValue::get(B.getFloatTy());
-        for (User *XU : make_early_inc_range(X->users())) {
-          cast<Instruction>(XU)->replaceAllUsesWith(Fl);
-          cast<Instruction>(XU)->eraseFromParent();
-        }
-        X->eraseFromParent();
+  for (BasicBlock &BB : F)
+    for (PHINode &P : make_early_inc_range(BB.phis())) {
+      if (P.getNumIncomingValues() < 2)
         continue;
-      }
-      if (!V) {
-        V = PoisonValue::get(FixedVectorType::get(B.getFloatTy(), N));
-        for (unsigned I = 0; I < N; ++I)
-          V = B.CreateInsertElement(V, Floats[I], I);
-      }
-      E->replaceAllUsesWith(V);
-      E->eraseFromParent();
-    }
-    L->eraseFromParent();
-  }
-  return Changed || !Loads.empty();
-}
-
-static bool permuteBytes(Function &F) {
-  if (!AGXBytePermutes)
-    return false;
-  SmallVector<WeakVH, 16> Roots;
-  for (Instruction &I : instructions(F)) {
-    if (I.getOpcode() != Instruction::Or || !I.getType()->isIntegerTy(32))
-      continue;
-    if (I.hasOneUse())
-      if (auto *U = dyn_cast<Instruction>(I.user_back());
-          U && U->getType()->isIntegerTy(32) &&
-          (U->getOpcode() == Instruction::Or ||
-           U->getOpcode() == Instruction::And ||
-           U->getOpcode() == Instruction::Shl ||
-           U->getOpcode() == Instruction::LShr ||
-           U->getOpcode() == Instruction::AShr))
+      auto *First = dyn_cast<BinaryOperator>(P.getIncomingValue(0));
+      // (not a division: one with other uses would be computed twice)
+      if (!First || First->isIntDivRem() ||
+          First->getOpcode() == Instruction::FDiv ||
+          First->getOpcode() == Instruction::FRem)
         continue;
-    Roots.push_back(&I);
-  }
-  bool Changed = false;
-  for (WeakVH &H : Roots) {
-    auto *Root = dyn_cast_or_null<Instruction>(H);
-    if (!Root)
-      continue;
-    SmallVector<Instruction *, 16> Tree;
-    Bytes4 Src = byteSources(Root, 8, Tree);
-    if (Tree.empty() || Tree.back() != Root)
-      continue;
-    // the instructions that go with the tree: the root and those of one use
-    unsigned Old = 0;
-    for (Instruction *I : Tree)
-      Old += I == Root || I->hasOneUse();
-    // a byte of a value narrower than 32 bits: its 16-bit half
-    auto HalfCost = [](Value *S, unsigned K) {
-      return S->getType()->isIntegerTy(8) ? 1u : 0u;
-    };
-    auto SignCost = [&](const ByteSrc &B) {
-      return HalfCost(B.V, B.Idx / 2) + (B.Idx % 2 ? 1u : 2u);
-    };
-    // the cost of half H (bytes 2H, 2H + 1), and whether it is zero
-    auto PlanHalf = [&](const ByteSrc &Q0, const ByteSrc &Q1) -> unsigned {
-      if (Q0.K == ByteSrc::Zero && Q1.K == ByteSrc::Zero)
-        return 0;
-      if (Q0.K == ByteSrc::Byte && Q1.K == ByteSrc::Byte && Q0.V == Q1.V &&
-          Q0.Idx % 2 == 0 && Q1.Idx == Q0.Idx + 1)
-        return HalfCost(Q0.V, Q0.Idx / 2);
-      if (Q0.K == ByteSrc::Sign && Q0 == Q1)
-        return SignCost(Q0);
-      auto Carrier = [&](const ByteSrc &Q) -> unsigned {
-        if (Q.K == ByteSrc::Sign)
-          return SignCost(Q);
-        return HalfCost(Q.V, Q.Idx / 2) + Q.Idx % 2;
-      };
-      if (Q1.K == ByteSrc::Zero)
-        return Carrier(Q0) + (Q0.K == ByteSrc::Byte && Q0.Idx % 2 ? 0 : 1);
-      if (Q0.K == ByteSrc::Zero)
-        return (Q1.K == ByteSrc::Sign ? SignCost(Q1) : HalfCost(Q1.V, 0)) + 1;
-      // the low byte's carrier, bfi into the high byte's half (or of it)
-      unsigned High = Q1.K == ByteSrc::Sign ? SignCost(Q1)
-                                            : HalfCost(Q1.V, Q1.Idx / 2);
-      return Carrier(Q0) + High + 1;
-    };
-    bool Z0 = Src[0].K == ByteSrc::Zero && Src[1].K == ByteSrc::Zero;
-    bool Z1 = Src[2].K == ByteSrc::Zero && Src[3].K == ByteSrc::Zero;
-    unsigned New = PlanHalf(Src[0], Src[1]) + PlanHalf(Src[2], Src[3]) +
-                   (Z0 != Z1 ? 1 : 0);
-    // a sign-extended byte of a 32-bit value: two shifts
-    bool SextByte = Src[0].K == ByteSrc::Byte &&
-                    Src[0].V->getType()->isIntegerTy(32) &&
-                    Src[1].K == ByteSrc::Sign && Src[1].V == Src[0].V &&
-                    Src[1].Idx == Src[0].Idx && Src[2] == Src[1] &&
-                    Src[3] == Src[1];
-    if (SextByte)
-      New = std::min(New, Src[0].Idx == 3 ? 1u : 2u);
-    // (halves that are halves of values, or zero, are the register halves
-    // instruction selection already makes: only trees with bytes moved)
-    auto WholeHalf = [](const ByteSrc &Q0, const ByteSrc &Q1) {
-      return (Q0.K == ByteSrc::Zero && Q1.K == ByteSrc::Zero) ||
-             (Q0.K == ByteSrc::Byte && Q1.K == ByteSrc::Byte && Q0.V == Q1.V &&
-              Q0.Idx % 2 == 0 && Q1.Idx == Q0.Idx + 1);
-    };
-    if (WholeHalf(Src[0], Src[1]) && WholeHalf(Src[2], Src[3]))
-      continue;
-    if (New >= Old)
-      continue;
-    IRBuilder<> B(Root);
-    Type *I16 = B.getInt16Ty();
-    Value *R;
-    if (SextByte && New == (Src[0].Idx == 3 ? 1u : 2u)) {
-      Value *X = Src[0].V;
-      if (Src[0].Idx != 3)
-        X = B.CreateShl(X, 24 - 8 * Src[0].Idx);
-      R = B.CreateAShr(X, 24);
-    } else {
-      DenseMap<std::pair<Value *, unsigned>, Value *> Halves, Signs;
-      auto Half = [&](Value *S, unsigned K) -> Value * {
-        Value *&H = Halves[{S, K}];
-        if (H)
-          return H;
-        if (S->getType()->isIntegerTy(32))
-          H = B.CreateTrunc(K ? B.CreateLShr(S, 16) : S, I16);
-        else
-          H = B.CreateZExtOrTrunc(S, I16);
-        return H;
-      };
-      auto Sign = [&](const ByteSrc &Q) -> Value * {
-        Value *&G = Signs[{Q.V, Q.Idx}];
-        if (G)
-          return G;
-        Value *H = Half(Q.V, Q.Idx / 2);
-        if (Q.Idx % 2 == 0)
-          H = B.CreateShl(H, 8);
-        G = B.CreateAShr(H, 15);
-        return G;
-      };
-      // a value with byte Q in its low byte
-      auto Low = [&](const ByteSrc &Q) -> Value * {
-        if (Q.K == ByteSrc::Sign)
-          return Sign(Q);
-        Value *H = Half(Q.V, Q.Idx / 2);
-        return Q.Idx % 2 ? B.CreateLShr(H, 8) : H;
-      };
-      auto BuildHalf = [&](const ByteSrc &Q0, const ByteSrc &Q1) -> Value * {
-        if (Q0.K == ByteSrc::Zero && Q1.K == ByteSrc::Zero)
-          return nullptr;
-        if (Q0.K == ByteSrc::Byte && Q1.K == ByteSrc::Byte && Q0.V == Q1.V &&
-            Q0.Idx % 2 == 0 && Q1.Idx == Q0.Idx + 1)
-          return Half(Q0.V, Q0.Idx / 2);
-        if (Q0.K == ByteSrc::Sign && Q0 == Q1)
-          return Sign(Q0);
-        if (Q1.K == ByteSrc::Zero) {
-          Value *L = Low(Q0);
-          return Q0.K == ByteSrc::Byte && Q0.Idx % 2
-                     ? L
-                     : B.CreateAnd(L, ConstantInt::get(I16, 255));
-        }
-        // the high byte: in the high byte of a half (and its mask), or in
-        // the low byte of one shifted up
-        Value *Hi;
-        if (Q1.K == ByteSrc::Sign)
-          Hi = B.CreateAnd(Sign(Q1), ConstantInt::get(I16, 0xff00));
-        else if (Q1.Idx % 2)
-          Hi = B.CreateAnd(Half(Q1.V, Q1.Idx / 2),
-                           ConstantInt::get(I16, 0xff00));
-        else
-          Hi = B.CreateShl(Half(Q1.V, Q1.Idx / 2), 8);
-        if (Q0.K == ByteSrc::Zero)
-          return Hi;
-        Value *L = B.CreateAnd(Low(Q0), ConstantInt::get(I16, 255));
-        return B.CreateOr(L, Hi, "", /*IsDisjoint=*/true);
-      };
-      Value *H0 = BuildHalf(Src[0], Src[1]);
-      Value *H1 = BuildHalf(Src[2], Src[3]);
-      Type *I32 = B.getInt32Ty();
-      Value *W0 = H0 ? B.CreateZExt(H0, I32) : nullptr;
-      Value *W1 = H1 ? B.CreateShl(B.CreateZExt(H1, I32), 16) : nullptr;
-      R = W0 && W1 ? B.CreateOr(W0, W1, "", /*IsDisjoint=*/true)
-                   : (W0 ? W0 : W1);
+      bool Same = true;
+      for (Value *V : P.incoming_values()) {
+        auto *B = dyn_cast<BinaryOperator>(V);
+        Same &= B && B->getOpcode() == First->getOpcode() &&
+                B->getOperand(0) == First->getOperand(0) &&
+                B->getOperand(1) == First->getOperand(1) &&
+                B->getParent() != &BB;
+      }
+      // (two distinct instructions at least; one may come in on several
+      // edges)
+      SmallPtrSet<Value *, 4> Distinct(P.incoming_values().begin(),
+                                       P.incoming_values().end());
+      if (!Same || Distinct.size() < 2)
+        continue;
+      auto *N = BinaryOperator::Create(First->getOpcode(),
+                                       First->getOperand(0),
+                                       First->getOperand(1), P.getName(),
+                                       BB.getFirstInsertionPt());
+      N->copyIRFlags(First);
+      for (Value *V : P.incoming_values())
+        N->andIRFlags(V);
+      P.replaceAllUsesWith(N);
+      SmallVector<Instruction *, 4> Old;
+      for (Value *V : Distinct)
+        Old.push_back(cast<Instruction>(V));
+      P.eraseFromParent();
+      // (one that has other uses stays)
+      for (Instruction *I : Old)
+        if (I->use_empty())
+          I->eraseFromParent();
+      Changed = true;
     }
-    R->takeName(Root);
-    Root->replaceAllUsesWith(R);
-    RecursivelyDeleteTriviallyDeadInstructions(Root);
-    Changed = true;
-  }
   return Changed;
 }
 
-static cl::opt<bool> AGXHoistAddressParts(
-    "agx-hoist-address-parts", cl::init(true), cl::Hidden,
-    cl::desc("A loop's integer address ((inv + i) << c) + base as "
-             "(base + (inv << c)) + (i << c), the sum before the loop"));
-
-/// An address that PTX computes in 64-bit integers, ((Inv + I) << C) + Base
-/// with Inv and Base the same every iteration (a row's offset and a buffer)
-/// and I the loop's index (a sign-extended 32-bit counter), is
-/// (Base + (Inv << C)) + (I << C) modulo 2^64: the first sum goes before
-/// the loop, and the access takes the base and the 32-bit index (two 64-bit
-/// additions less each iteration). Loop strength reduction does not see it:
-/// I's add has no nsw, so its extension is not a recurrence.
-static bool hoistInvariantAddressParts(Function &F) {
-  if (!AGXHoistAddressParts)
+/// The induction's start S0 (step s, the loop going on while iv.next < UB)
+/// advanced past the iterations where the mask A < K (A <= K) holds, A an
+/// increasing recurrence with the induction's step: by k = ceil(max(K -
+/// A0, 0) / s) steps (K + 1 for <=), but at most to the last iteration the
+/// loop ran, k_max = max(UB - (S0 + 1), 0) / s, which the mask then also
+/// covers (the loads stay those of iterations that ran) (L15-E481).
+static bool raiseMaskedHead(Loop *L, PHINode *IV, BinaryOperator *IVNext,
+                            ICmpInst *Exit,
+                            const std::tuple<Value *, Value *, CmpPredicate> &M,
+                            ScalarEvolution &SE, DominatorTree &DT,
+                            Value **Clamped = nullptr) {
+  Value *UB = Exit->getOperand(1);
+  auto [A, K, Pred] = M;
+  auto *ARA = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(A));
+  auto *ARI = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(IV));
+  auto *Step = dyn_cast<ConstantInt>(IVNext->getOperand(1));
+  if (!ARA || !ARI || !Step || IVNext->getOperand(0) != IV ||
+      ARA->getStepRecurrence(SE) != ARI->getStepRecurrence(SE) ||
+      A->getType() != IV->getType() || K->getType() != IV->getType() ||
+      !Step->getValue().isStrictlyPositive())
     return false;
+  BasicBlock *PH = L->getLoopPredecessor();
+  if (auto *KI = dyn_cast<Instruction>(K);
+      KI && !DT.dominates(KI, PH->getTerminator()))
+    return false;
+  const SCEV *A0 = ARA->getStart();
+  SCEVExpander Exp(SE, "maskhead");
+  if (!Exp.isSafeToExpand(A0))
+    return false;
+  Instruction *At = PH->getTerminator();
+  Value *A0V = Exp.expandCodeFor(A0, A->getType(), At);
+  IRBuilder<> B(At);
+  Value *S0 = IV->getIncomingValueForBlock(PH);
+  // (in 32 bits where every input fits, extended: the start's range then
+  // shows, which the indices' 32-bit rebasing needs; K + 1 saturating at
+  // 2^32 - 1 there only advances the start less)
+  Type *Wide = IV->getType();
+  Type *Ty = Wide;
+  if (Wide->getIntegerBitWidth() > 32 &&
+      all_of(std::initializer_list<const SCEV *>{SE.getSCEV(UB), SE.getSCEV(K),
+                                                 A0, SE.getSCEV(S0)},
+             [&](const SCEV *X) {
+               return SE.getUnsignedRangeMax(X).isIntN(32);
+             }) &&
+      Step->getValue().ult(1u << 16)) {
+    Ty = B.getInt32Ty();
+    UB = B.CreateTrunc(UB, Ty);
+    K = B.CreateTrunc(K, Ty);
+    A0V = B.CreateTrunc(A0V, Ty);
+    S0 = B.CreateTrunc(S0, Ty);
+    Step = ConstantInt::get(cast<IntegerType>(Ty), Step->getZExtValue());
+  }
+  Value *One = ConstantInt::get(Ty, 1);
+  Value *KK = Pred == ICmpInst::ICMP_ULE
+                  ? B.CreateBinaryIntrinsic(Intrinsic::uadd_sat, K, One)
+                  : K;
+  Value *D = B.CreateBinaryIntrinsic(Intrinsic::usub_sat, KK, A0V);
+  Value *KHead = B.CreateAdd(
+      B.CreateUDiv(D, Step),
+      B.CreateZExt(B.CreateICmpNE(B.CreateURem(D, Step),
+                                  ConstantInt::get(Ty, 0)),
+                   Ty));
+  Value *KMax = B.CreateUDiv(
+      B.CreateBinaryIntrinsic(
+          Intrinsic::usub_sat, UB,
+          B.CreateBinaryIntrinsic(Intrinsic::uadd_sat, S0, One)),
+      Step);
+  Value *Kk = B.CreateBinaryIntrinsic(Intrinsic::umin, KHead, KMax);
+  // (the start then the last iteration, still masked: the first unmasked one
+  // is past it)
+  if (Clamped)
+    *Clamped = B.CreateICmpUGT(KHead, KMax, "head.clamped");
+  Value *NewS0 = B.CreateAdd(S0, B.CreateMul(Kk, Step, "", /*NUW=*/true),
+                             "unmasked.start", /*NUW=*/true);
+  if (Ty != Wide)
+    NewS0 = B.CreateZExt(NewS0, Wide);
+  // umin(start, umax(UB, S0)), the start itself (at most the last
+  // iteration, below UB, or S0 where that is not below UB), whose range
+  // SCEV then bounds by UB's and S0's (the counters' 32-bit narrowing needs
+  // it: it does not see through the saturating subtractions)
+  Value *S0W = IV->getIncomingValueForBlock(PH);
+  Value *UBW = Exit->getOperand(1);
+  NewS0 = B.CreateBinaryIntrinsic(
+      Intrinsic::umin, NewS0,
+      B.CreateBinaryIntrinsic(Intrinsic::umax, UBW, S0W), nullptr,
+      "unmasked.start.b");
+  IV->setIncomingValueForBlock(PH, NewS0);
+  SE.forgetLoop(L);
+  return true;
+}
+
+static cl::opt<bool> AGXMaskedTailUnmaskedBody(
+    "agx-masked-tail-unmasked-body", cl::init(true), cl::Hidden,
+    cl::desc("A masked tail's loop skipped where its first iteration is "
+             "masked, the mask then false in it"));
+
+/// maskedTailExits' loop L (one block BB) whose iterations are unmasked from
+/// the first on under each of Masks (Pred(A, K): the tail's once its bound is
+/// in, A increasing; the head's once its start is raised, true up to an
+/// iteration): where the first iteration is masked under one of them all
+/// iterations are masked (a tail mask stays on; a raised head start is past
+/// the head's masked iterations unless clamped to the last one), and each
+/// leaves the reductions as they were, so the preheader branches to the exit
+/// with their start values there. Then no iteration runs masked: the mask
+/// compares in BB are false (their inverses true) (L15-E518, E519).
+static void unmaskBody(Loop *L, PHINode *IV, BasicBlock *PH, BasicBlock *BB,
+                       ArrayRef<std::tuple<Value *, Value *, CmpPredicate>> Masks,
+                       ArrayRef<Value *> Firsts, DominatorTree &DT, LoopInfo &LI,
+                       ScalarEvolution &SE) {
+  using namespace PatternMatch;
+  if (!PH)
+    return;
+  // (a preheader and an exit of the loop's own, as LoopSimplify makes them)
+  if (!L->hasDedicatedExits())
+    formDedicatedExitBlocks(L, &DT, &LI, nullptr, /*PreserveLCSSA=*/false);
+  if (!L->getLoopPreheader()) {
+    BasicBlock *NewPH =
+        InsertPreheaderForLoop(L, &DT, &LI, nullptr, /*PreserveLCSSA=*/false);
+    if (!NewPH)
+      return;
+    PH = NewPH;
+  }
+  BasicBlock *Exit = L->getExitBlock();
+  auto *PHBr = dyn_cast<UncondBrInst>(PH->getTerminator());
+  if (!Exit || !PHBr || Exit->getSinglePredecessor() != BB ||
+      PH->getSingleSuccessor() != BB || L->getLoopPreheader() != PH)
+    return;
+  // each mask's value at the first iteration: its recurrence's start
+  SE.forgetLoop(L);
+  SCEVExpander Exp(SE, "unmask");
+  for (auto &[A, K, Pred] : Masks) {
+    auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(A));
+    if (!AR || AR->getLoop() != L || !Exp.isSafeToExpand(AR->getStart()))
+      return;
+    if (auto *KI = dyn_cast<Instruction>(K);
+        KI && !DT.dominates(KI, PHBr))
+      return;
+  }
+  formLCSSA(*L, DT, &LI, &SE);
+  // each exit phi's value: a reduction's latch value, whose start it takes
+  // from the new edge
+  SmallVector<std::pair<PHINode *, Value *>, 4> Starts;
+  for (PHINode &X : Exit->phis()) {
+    Value *V = X.getIncomingValueForBlock(BB);
+    PHINode *R = nullptr;
+    for (PHINode &P : BB->phis())
+      if (&P != IV && P.getIncomingValueForBlock(BB) == V)
+        R = &P;
+    if (!R)
+      return;
+    Starts.push_back({&X, R->getIncomingValueForBlock(PH)});
+  }
+  // the mask compares: Pred(A, K) itself, or its inverse
+  MapVector<ICmpInst *, bool> Cmps;
+  for (Instruction &I : *BB) {
+    auto *C = dyn_cast<ICmpInst>(&I);
+    if (!C)
+      continue;
+    for (auto &[A, K, Pred] : Masks)
+      for (bool Swap : {false, true}) {
+        Value *X = C->getOperand(Swap), *Y = C->getOperand(!Swap);
+        CmpInst::Predicate P =
+            Swap ? C->getSwappedPredicate() : C->getPredicate();
+        if (X == A && Y == K) {
+          if (P == static_cast<CmpInst::Predicate>(Pred))
+            Cmps.insert({C, false});
+          else if (P == CmpInst::getInversePredicate(Pred))
+            Cmps.insert({C, true});
+        }
+      }
+  }
+  if (Cmps.empty())
+    return;
+  IRBuilder<> B(PHBr);
+  Value *Masked0 = nullptr;
+  for (unsigned Idx = 0; Idx < Masks.size(); ++Idx) {
+    auto &[A, K, Pred] = Masks[Idx];
+    // (a raised head's: whether its start was clamped, computed already)
+    Value *M = Firsts[Idx];
+    if (!M) {
+      auto *AR = cast<SCEVAddRecExpr>(SE.getSCEV(A));
+      Value *A0 = Exp.expandCodeFor(AR->getStart(), A->getType(), PHBr);
+      M = B.CreateICmp(Pred, A0, K, "first.masked");
+    }
+    Masked0 = Masked0 ? B.CreateOr(Masked0, M) : M;
+  }
+  B.CreateCondBr(Masked0, Exit, BB);
+  PHBr->eraseFromParent();
+  for (auto [X, V] : Starts)
+    X->addIncoming(V, PH);
+  for (auto [C, Inverse] : Cmps) {
+    C->replaceAllUsesWith(ConstantInt::getBool(C->getContext(), Inverse));
+    C->eraseFromParent();
+  }
+  // (the selects, ands and ors of the constants)
+  const DataLayout &DL = BB->getDataLayout();
+  for (bool Again = true; Again;) {
+    Again = false;
+    for (Instruction &I : make_early_inc_range(*BB))
+      if (Value *V = simplifyInstruction(&I, SimplifyQuery(DL))) {
+        I.replaceAllUsesWith(V);
+        I.eraseFromParent();
+        Again = true;
+      }
+  }
+  DT.recalculate(*BB->getParent());
+  SE.forgetLoop(L);
+}
+
+static cl::opt<bool> AGXMaskedHeadUnmaskedBody(
+    "agx-masked-head-unmasked-body", cl::init(true), cl::Hidden,
+    cl::desc("agx-masked-tail-unmasked-body also for the head mask of a "
+             "raised start"));
+
+static cl::opt<bool> AGXMaskedTailOr(
+    "agx-masked-tail-or", cl::init(true), cl::Hidden,
+    cl::desc("A masked tail's exit also for a mask that is an or with the "
+             "tail compare"));
+
+/// A loop whose only side effects are loads, and whose values carried
+/// around it (other than its induction) are reductions that a mask leaves
+/// unchanged, P' = op(P, select(m, identity, x)) or P' = select(m, P, y),
+/// where m is a compare of an increasing recurrence with a loop invariant
+/// that, once true, stays true (j > k, j >= k: a causal mask's j > row),
+/// leaves the loop as soon as the next iteration would be masked: those
+/// iterations change nothing (L15-E476).
+///
+/// It also starts a loop at the first iteration that a mask true up to
+/// some iteration leaves (a sliding window's lower edge).
+static bool maskedTailExits(Function &F) {
   using namespace PatternMatch;
   DominatorTree DT(F);
   LoopInfo LI(DT);
+  if (LI.empty())
+    return false;
+  OwnScalarEvolution OwnSE(F, DT, LI);
+  ScalarEvolution &SE = OwnSE.SE;
+  const DataLayout &DL = F.getDataLayout();
   bool Changed = false;
   for (Loop *L : LI.getLoopsInPreorder()) {
-    BasicBlock *Pre = L->getLoopPreheader();
-    if (!Pre)
+    if (!L->isInnermost() || L->getNumBlocks() != 1)
       continue;
-    auto Inv = [&](Value *V) { return L->isLoopInvariant(V); };
-    for (BasicBlock *BB : L->blocks()) {
-      if (LI.getLoopFor(BB) != L)
+    BasicBlock *BB = L->getHeader();
+    auto *Br = dyn_cast<CondBrInst>(BB->getTerminator());
+    if (!Br || !L->getExitBlock() || !L->getLoopPredecessor() ||
+        pred_size(BB) != 2)
+      continue;
+    bool ContinueOnTrue = Br->getSuccessor(0) == BB;
+    // only loads
+    if (any_of(*BB, [](Instruction &I) {
+          return I.mayWriteToMemory() || I.mayThrow() ||
+                 (isa<CallBase>(I) && !isa<IntrinsicInst>(I)) ||
+                 (I.mayReadFromMemory() && !isa<LoadInst>(I)) ||
+                 (isa<LoadInst>(I) && !cast<LoadInst>(I).isSimple());
+        }))
+      continue;
+    // m: icmp of an increasing recurrence with an invariant, true from
+    // some iteration on; the recurrence and the compare as (A, K, Pred)
+    // with Pred(A, K) the mask
+    // (Head: a mask true up to some iteration instead, A < K or A <= K)
+    auto MaskOf = [&](Value *C, bool Inverse = false, bool Head = false)
+        -> std::optional<std::tuple<Value *, Value *, CmpPredicate>> {
+      auto *Cmp = dyn_cast<ICmpInst>(C);
+      if (!Cmp || Cmp->getParent() != BB)
+        return std::nullopt;
+      Value *A = Cmp->getOperand(0), *K = Cmp->getOperand(1);
+      CmpPredicate P = Inverse ? CmpPredicate(Cmp->getInversePredicate())
+                               : Cmp->getCmpPredicate();
+      if (L->isLoopInvariant(A)) {
+        std::swap(A, K);
+        P = CmpInst::getSwappedPredicate(P);
+      }
+      if (!L->isLoopInvariant(K) || !A->getType()->isIntegerTy())
+        return std::nullopt;
+      bool Signed = ICmpInst::isSigned(P);
+      if (!Head && P != ICmpInst::ICMP_UGT && P != ICmpInst::ICMP_UGE &&
+          P != ICmpInst::ICMP_SGT && P != ICmpInst::ICMP_SGE)
+        return std::nullopt;
+      if (Head && P != ICmpInst::ICMP_ULT && P != ICmpInst::ICMP_ULE)
+        return std::nullopt;
+      auto *AR = dyn_cast<SCEVAddRecExpr>(SE.getSCEV(A));
+      if (!AR || AR->getLoop() != L || !AR->isAffine())
+        return std::nullopt;
+      auto *Step = dyn_cast<SCEVConstant>(AR->getStepRecurrence(SE));
+      if (!Step || !Step->getAPInt().isStrictlyPositive())
+        return std::nullopt;
+      // not wrapping: SCEV's flag, or the IR's: the induction phi, or an
+      // add of it and an invariant, with nuw (nsw) on the add and on the
+      // induction's increment (a wrap would be poison, which the reduction
+      // then carries anyway)
+      auto NoWrap = [&](Value *V) {
+        auto *O = dyn_cast<OverflowingBinaryOperator>(V);
+        return O && (Signed ? O->hasNoSignedWrap() : O->hasNoUnsignedWrap());
+      };
+      auto IVNoWrap = [&](Value *V) {
+        auto *Phi = dyn_cast<PHINode>(V);
+        if (!Phi || Phi->getParent() != BB)
+          return false;
+        Value *Inc = Phi->getIncomingValueForBlock(BB);
+        return NoWrap(Inc) &&
+               (cast<Instruction>(Inc)->getOperand(0) == Phi ||
+                cast<Instruction>(Inc)->getOperand(1) == Phi);
+      };
+      bool Monotone =
+          (Signed ? AR->hasNoSignedWrap() : AR->hasNoUnsignedWrap()) ||
+          IVNoWrap(A);
+      if (!Monotone)
+        if (auto *Add = dyn_cast<BinaryOperator>(A);
+            Add && Add->getOpcode() == Instruction::Add && NoWrap(Add))
+          for (unsigned Op = 0; Op < 2; ++Op)
+            if (IVNoWrap(Add->getOperand(Op)) &&
+                L->isLoopInvariant(Add->getOperand(1 - Op)))
+              Monotone = true;
+      if (!Monotone)
+        return std::nullopt;
+      return std::make_tuple(A, K, P);
+    };
+    // the reductions' masks: the tail compares (true from some iteration
+    // on) and the head compares (true up to some iteration) each implies
+    using MaskT = std::tuple<Value *, Value *, CmpPredicate>;
+    // (a mask that the compare implies: the compare itself, or an or of it
+    // with anything; or, negated, the condition of the unmasked values: the
+    // inverse compare, or an and of it with anything, as a sliding window's
+    // j <= row && j + w >= row: L15-E480)
+    std::function<std::optional<MaskT>(Value *, bool, bool, unsigned)>
+        Implied = [&](Value *C, bool Unmasked, bool Head,
+                      unsigned D) -> std::optional<MaskT> {
+      if (auto M = MaskOf(C, /*Inverse=*/Unmasked, Head))
+        return M;
+      Value *X, *Y;
+      if (D < 3 && AGXMaskedTailOr && isa<Instruction>(C) &&
+          cast<Instruction>(C)->getParent() == BB &&
+          (Unmasked ? match(C, m_LogicalAnd(m_Value(X), m_Value(Y)))
+                    : match(C, m_LogicalOr(m_Value(X), m_Value(Y))))) {
+        if (auto M = Implied(X, Unmasked, Head, D + 1))
+          return M;
+        return Implied(Y, Unmasked, Head, D + 1);
+      }
+      return std::nullopt;
+    };
+    auto Same = [](const std::optional<MaskT> &X,
+                   const std::optional<MaskT> &Y) {
+      return X && Y && std::get<0>(*X) == std::get<0>(*Y) &&
+             std::get<1>(*X) == std::get<1>(*Y) &&
+             static_cast<CmpInst::Predicate>(std::get<2>(*X)) ==
+                 static_cast<CmpInst::Predicate>(std::get<2>(*Y));
+    };
+    // every reduction's mask implies Mask (the tail) / HeadMask, or it is
+    // given up (a first reduction sets them)
+    std::optional<MaskT> Mask, HeadMask;
+    bool First = true, TailOK = true, HeadOK = true;
+    auto SameMask = [&](Value *C, bool Unmasked = false) {
+      auto T = Implied(C, Unmasked, false, 0);
+      auto H = Implied(C, Unmasked, true, 0);
+      if (!T && !H)
+        return false;
+      if (First) {
+        Mask = T;
+        HeadMask = H;
+        First = false;
+      }
+      TailOK &= Same(T, Mask);
+      HeadOK &= Same(H, HeadMask);
+      return TailOK || HeadOK;
+    };
+    // x is P's identity under op where the mask holds
+    auto Identity = [&](Instruction *Op, PHINode *P, Value *I) {
+      Value *Init = P->getIncomingValueForBlock(L->getLoopPredecessor());
+      auto *CF = dyn_cast<ConstantFP>(I);
+      auto InitIs = [&](FPClassTest Never) {
+        return computeKnownFPClass(Init, DL, Never).isKnownNever(Never);
+      };
+      if (Op->getOpcode() == Instruction::FAdd)
+        return CF && CF->isZero() &&
+               (CF->isNegative() || InitIs(fcNegZero));
+      if (auto *II = dyn_cast<IntrinsicInst>(Op)) {
+        switch (II->getIntrinsicID()) {
+        case Intrinsic::maximum:
+          return CF && CF->isInfinity() && CF->isNegative();
+        case Intrinsic::minimum:
+          return CF && CF->isInfinity() && !CF->isNegative();
+        case Intrinsic::maxnum:
+          return CF && CF->isInfinity() && CF->isNegative() && InitIs(fcNan);
+        case Intrinsic::minnum:
+          return CF && CF->isInfinity() && !CF->isNegative() && InitIs(fcNan);
+        default:
+          return false;
+        }
+      }
+      if (Op->getOpcode() == Instruction::Add ||
+          Op->getOpcode() == Instruction::Or ||
+          Op->getOpcode() == Instruction::Xor)
+        return match(I, m_Zero());
+      return false;
+    };
+    bool OK = true;
+    PHINode *IV = nullptr;
+    for (PHINode &P : BB->phis()) {
+      Value *Next = P.getIncomingValueForBlock(BB);
+      auto *NI = dyn_cast<Instruction>(Next);
+      if (!NI || NI->getParent() != BB) {
+        OK = false;
+        break;
+      }
+      // the induction (or another recurrence): left alone, but its value
+      // after the loop would change
+      if (SE.isSCEVable(P.getType()) && isa<SCEVAddRecExpr>(SE.getSCEV(&P))) {
+        for (User *U : NI->users())
+          if (cast<Instruction>(U)->getParent() != BB)
+            OK = false;
+        for (User *U : P.users())
+          if (cast<Instruction>(U)->getParent() != BB)
+            OK = false;
+        IV = &P;
         continue;
-      for (Instruction &I : make_early_inc_range(*BB)) {
-        Value *X, *Base, *A, *Bv;
-        const APInt *C = nullptr;
-        if (!I.getType()->isIntegerTy(64) ||
-            !match(&I, m_c_Add(m_Value(X), m_Value(Base))) || !Inv(Base) ||
-            Inv(X) || !X->hasOneUse() ||
-            !all_of(I.users(), [](User *U) { return isa<IntToPtrInst>(U); }))
-          continue;
-        Value *Y = X;
-        if (match(X, m_Shl(m_Value(Y), m_APInt(C))) &&
-            (C->uge(64) || !Y->hasOneUse()))
-          continue;
-        if (!match(Y, m_c_Add(m_Value(A), m_Value(Bv))) || !isa<Instruction>(Y))
-          continue;
-        if (!Inv(A))
-          std::swap(A, Bv);
-        if (!Inv(A) || Inv(Bv))
-          continue;
-        IRBuilder<> P(Pre->getTerminator());
-        Value *Hoisted = P.CreateAdd(Base, C ? P.CreateShl(A, *C) : A);
-        IRBuilder<> B(&I);
-        Value *New = B.CreateAdd(Hoisted, C ? B.CreateShl(Bv, *C) : Bv);
-        New->takeName(&I);
-        I.replaceAllUsesWith(New);
-        RecursivelyDeleteTriviallyDeadInstructions(&I);
-        Changed = true;
+      }
+      // P' = select(m, P, y), or select(u, y, P), u the unmasked values'
+      if (auto *S = dyn_cast<SelectInst>(NI);
+          S && ((S->getTrueValue() == &P && SameMask(S->getCondition())) ||
+                (S->getFalseValue() == &P &&
+                 SameMask(S->getCondition(), /*Unmasked=*/true))))
+        continue;
+      // P' = op(P, select(m, identity, x)) or op(P, select(u, x, identity)),
+      // op commutative here
+      bool Found = false;
+      if (NI->getNumOperands() >= 2) {
+        for (unsigned Idx = 0; Idx < 2 && !Found; ++Idx) {
+          if (NI->getOperand(Idx) != &P)
+            continue;
+          auto *S = dyn_cast<SelectInst>(NI->getOperand(1 - Idx));
+          if (!S)
+            continue;
+          if (Identity(NI, &P, S->getTrueValue()) &&
+              SameMask(S->getCondition()))
+            Found = true;
+          else if (Identity(NI, &P, S->getFalseValue()) &&
+                   SameMask(S->getCondition(), /*Unmasked=*/true))
+            Found = true;
+        }
+      }
+      if (!Found) {
+        OK = false;
+        break;
       }
     }
+    unsigned IVs = 0;
+    for (PHINode &P : BB->phis())
+      IVs += SE.isSCEVable(P.getType()) && isa<SCEVAddRecExpr>(SE.getSCEV(&P));
+    if (!OK || First || !(TailOK || HeadOK) || !IV)
+      continue;
+    if (!TailOK)
+      Mask.reset();
+    if (!HeadOK || IVs != 1)
+      HeadMask.reset();
+    if (!Mask && !HeadMask)
+      continue;
+    // after the loop only the reductions' values (theirs at the early exit
+    // are their final ones)
+    SmallPtrSet<Value *, 8> Finals;
+    for (PHINode &P : BB->phis())
+      Finals.insert(P.getIncomingValueForBlock(BB));
+    if (any_of(*BB, [&](Instruction &I) {
+          return !Finals.contains(&I) && any_of(I.users(), [&](User *U) {
+                   return cast<Instruction>(U)->getParent() != BB;
+                 });
+        }))
+      continue;
+    // The exit: continue while iv.next < UB (unsigned), iv.next = iv + s
+    // nuw; the mask A > K (or A >= K), A = iv or iv + c (nuw), c and K
+    // invariant: the next iteration is unmasked while iv.next + c <= K, so
+    // UB becomes umin(UB, (K + 1) - c) (saturating; K - c for >=), computed
+    // before the loop: the exit stays one compare of the induction, for
+    // SCEV and the indices' rebasing.
+    if (!ContinueOnTrue)
+      continue;
+    auto *Exit = dyn_cast<ICmpInst>(Br->getCondition());
+    if (!Exit || Exit->getPredicate() != ICmpInst::ICMP_ULT ||
+        !Exit->hasOneUse())
+      continue;
+    auto *IVNext = dyn_cast<BinaryOperator>(Exit->getOperand(0));
+    Value *UB = Exit->getOperand(1);
+    if (!IVNext || IVNext != IV->getIncomingValueForBlock(BB) ||
+        IVNext->getOpcode() != Instruction::Add ||
+        !IVNext->hasNoUnsignedWrap() || !L->isLoopInvariant(UB) ||
+        UB->getType() != IV->getType())
+      continue;
+    BasicBlock *PH = L->getLoopPredecessor();
+    if (auto *UI = dyn_cast<Instruction>(UB);
+        UI && !DT.dominates(UI, PH->getTerminator()))
+      continue;
+    // the tail's bound, then the head's start
+    // (the masks the loop's iterations no longer meet once they are known
+    // unmasked from the first: the tail's once its bound is in, the head's
+    // once its start is raised)
+    SmallVector<std::tuple<Value *, Value *, CmpPredicate>, 2> Gone;
+    SmallVector<Value *, 2> GoneFirst;
+    auto Head = [&] {
+      Value *Clamped = nullptr;
+      if (HeadMask && raiseMaskedHead(L, IV, IVNext, Exit, *HeadMask, SE, DT,
+                                      &Clamped)) {
+        Changed = true;
+        if (AGXMaskedHeadUnmaskedBody) {
+          Gone.push_back(*HeadMask);
+          GoneFirst.push_back(Clamped);
+        }
+      }
+      if (!Gone.empty() && AGXMaskedTailUnmaskedBody)
+        unmaskBody(L, IV, L->getLoopPredecessor(), BB, Gone, GoneFirst, DT,
+                   LI, SE);
+    };
+    if (!Mask) {
+      Head();
+      continue;
+    }
+    auto [A, K, Pred] = *Mask;
+    if (ICmpInst::isSigned(Pred) || UB->getType() != A->getType()) {
+      Head();
+      continue;
+    }
+    Value *Off = nullptr;
+    if (A == IV)
+      Off = ConstantInt::get(A->getType(), 0);
+    else if (auto *Add = dyn_cast<BinaryOperator>(A);
+             Add && Add->getOpcode() == Instruction::Add &&
+             Add->hasNoUnsignedWrap())
+      for (unsigned Op = 0; Op < 2 && !Off; ++Op)
+        if (Add->getOperand(Op) == IV &&
+            L->isLoopInvariant(Add->getOperand(1 - Op)))
+          Off = Add->getOperand(1 - Op);
+    if (!Off) {
+      Head();
+      continue;
+    }
+    for (Value *V : {K, Off, UB})
+      if (auto *VI = dyn_cast<Instruction>(V); VI && !DT.dominates(VI, PH->getTerminator()))
+        Off = nullptr;
+    if (!Off) {
+      Head();
+      continue;
+    }
+    IRBuilder<> B(PH->getTerminator());
+    // max(K - c, 0) (+ 1 for >), the subtraction in the narrower type
+    // where K and c are zero extensions of it (exact; extended), the + 1
+    // in the wide type, saturating (K - c at the wide maximum masks
+    // nothing: the bound is then the maximum, as UB is at most)
+    Value *KN = K, *OffN = Off, *X;
+    if (match(K, m_ZExt(m_Value(X)))) {
+      Type *NT = X->getType();
+      Value *Y;
+      if (match(Off, m_ZExt(m_Value(Y))) && Y->getType() == NT) {
+        KN = X;
+        OffN = Y;
+      } else if (auto *CI = dyn_cast<ConstantInt>(Off);
+                 CI && CI->getValue().isIntN(NT->getIntegerBitWidth())) {
+        KN = X;
+        OffN = ConstantInt::get(
+            NT, CI->getValue().trunc(NT->getIntegerBitWidth()));
+      }
+    }
+    Value *Lim = B.CreateBinaryIntrinsic(Intrinsic::usub_sat, KN, OffN);
+    if (KN != K)
+      Lim = B.CreateZExt(Lim, K->getType());
+    if (Pred == ICmpInst::ICMP_UGT)
+      Lim = B.CreateBinaryIntrinsic(Intrinsic::uadd_sat, Lim,
+                                    ConstantInt::get(K->getType(), 1));
+    Value *NewUB = B.CreateBinaryIntrinsic(Intrinsic::umin, UB, Lim,
+                                           nullptr, "unmasked.bound");
+    Exit->setOperand(1, NewUB);
+    Changed = true;
+    // With the loop also skipped where its first iteration is masked (all
+    // are then, and each leaves every reduction as it was: the result is
+    // their start values), no iteration is masked: the tail compare is false
+    // in the loop and the selects take the unmasked values (L15-E518).
+    // (after the head's start: the first iteration's mask is the final
+    // start's)
+    Gone.push_back(*Mask);
+    GoneFirst.push_back(nullptr);
+    Head();
   }
   return Changed;
 }
 
-static cl::opt<bool> AGXNarrowMaskedIndices(
-    "agx-narrow-masked-indices", cl::init(true), cl::Hidden,
-    cl::desc("(zext(x) << c) & m with m below 2^32 as zext((x << c) & m)"));
-
-/// An index modulo a power of two that MLIR computes in 64 bits,
-/// (zext(x) << c) & m with m below 2^32 (a broadcast operand's (i * 4) %
-/// 4096), is zext((x << c) & m): the mask clears every bit the 32-bit
-/// shift loses. The access then takes the base and the 32-bit index (no
-/// 64-bit shift, and or add, nor the base's copy to registers).
-static bool narrowMaskedIndices(Function &F) {
-  if (!AGXNarrowMaskedIndices)
-    return false;
+/// A block M ending in br (and C, Y) or br (or C, Y), where a predecessor P
+/// branches on C into M on the side that decides M's branch (C false into
+/// an and, true into an or): P's edge goes straight to M's successor for
+/// that value. An scf.while whose condition guards a load, `in = j < n;
+/// v = in ? x[j] : 0; go = in & (v <= t)` (find_first): the loop exits at
+/// its header where j reaches n, and the load's block is the latch, without
+/// the merge that the guard's if and its phi took (L15-E685). Only where
+/// M's successor's phis take, from M, M's own phis or values from outside
+/// M (which then dominate P), P is not already its predecessor, and M has
+/// nothing the edge would skip: no side effects, its values read only in M
+/// or by its successors' phis from it.
+static bool threadDecidedBranches(Function &F) {
   using namespace PatternMatch;
   bool Changed = false;
-  for (Instruction &I : make_early_inc_range(instructions(F))) {
-    Value *X;
-    const APInt *C, *M;
-    if (!I.getType()->isIntegerTy(64) ||
-        !match(&I, m_And(m_Shl(m_ZExt(m_Value(X)), m_APInt(C)), m_APInt(M))) ||
-        !X->getType()->isIntegerTy(32) || C->uge(32) || !M->isIntN(32))
+  DominatorTree DT(F);
+  for (BasicBlock &M : F) {
+    auto *Br = dyn_cast<CondBrInst>(M.getTerminator());
+    if (!Br || Br->getSuccessor(0) == Br->getSuccessor(1))
       continue;
-    IRBuilder<> B(&I);
-    Value *N = B.CreateAnd(B.CreateShl(X, C->getZExtValue()),
-                           M->trunc(32).getZExtValue());
-    Value *Z = B.CreateZExt(N, I.getType());
-    Z->takeName(&I);
-    I.replaceAllUsesWith(Z);
-    RecursivelyDeleteTriviallyDeadInstructions(&I);
-    Changed = true;
+    Value *Cond = Br->getCondition(), *A, *Bv;
+    bool IsAnd = match(Cond, m_LogicalAnd(m_Value(A), m_Value(Bv)));
+    if (!IsAnd && !match(Cond, m_LogicalOr(m_Value(A), m_Value(Bv))))
+      continue;
+    // (not a loop's header: its preheader's edge stays)
+    if (any_of(predecessors(&M),
+               [&](BasicBlock *P) { return DT.dominates(&M, P); }))
+      continue;
+    // (nothing of M's that an edge past it would skip: no side effects, its
+    // values read only in M or by its successors' phis from it; a loop's
+    // exit block that stores the loop's results was bypassed, the stores
+    // lost: agx-loop-fuzz seed 20707)
+    if (any_of(M, [&](Instruction &I) {
+          if (I.isTerminator())
+            return false;
+          if (I.mayHaveSideEffects() || I.mayReadFromMemory())
+            return true;
+          return any_of(I.uses(), [&](Use &U) {
+            auto *UI = cast<Instruction>(U.getUser());
+            if (UI->getParent() == &M)
+              return false;
+            auto *PN = dyn_cast<PHINode>(UI);
+            return !PN || PN->getIncomingBlock(U) != &M;
+          });
+        }))
+      continue;
+    SmallVector<BasicBlock *, 4> Preds(predecessors(&M));
+    for (BasicBlock *P : Preds) {
+      if (pred_size(&M) < 2)
+        break;
+      auto *PBr = dyn_cast<CondBrInst>(P->getTerminator());
+      if (!PBr || (PBr->getCondition() != A && PBr->getCondition() != Bv) ||
+          PBr->getSuccessor(0) == PBr->getSuccessor(1))
+        continue;
+      unsigned Idx = PBr->getSuccessor(0) == &M ? 0 : 1;
+      bool Known = Idx == 0;
+      // and(false, _) = false, or(true, _) = true
+      if (IsAnd == Known)
+        continue;
+      BasicBlock *T = Br->getSuccessor(IsAnd ? 1 : 0);
+      if (T == &M || is_contained(successors(P), T))
+        continue;
+      SmallVector<std::pair<PHINode *, Value *>, 4> In;
+      bool OK = true;
+      for (PHINode &Phi : T->phis()) {
+        Value *V = Phi.getIncomingValueForBlock(&M);
+        if (auto *VP = dyn_cast<PHINode>(V); VP && VP->getParent() == &M)
+          V = VP->getIncomingValueForBlock(P);
+        else if (auto *VI = dyn_cast<Instruction>(V);
+                 VI && VI->getParent() == &M)
+          OK = false;
+        In.push_back({&Phi, V});
+      }
+      if (!OK)
+        continue;
+      for (auto [Phi, V] : In)
+        Phi->addIncoming(V, P);
+      for (PHINode &Phi : M.phis())
+        Phi.removeIncomingValue(P, /*DeletePHIIfEmpty=*/false);
+      PBr->setSuccessor(Idx, T);
+      DT.recalculate(F);
+      Changed = true;
+      // M now entered only past P's other side (its latch, the load's
+      // block): C is !Known there, and M's condition the other operand
+      BasicBlock *Other = PBr->getSuccessor(1 - Idx);
+      auto *CI = dyn_cast<Instruction>(Cond);
+      if (CI && CI->getParent() == &M && CI->hasOneUse() &&
+          Other->getSinglePredecessor() == P &&
+          all_of(predecessors(&M),
+                 [&](BasicBlock *Q) { return DT.dominates(Other, Q); })) {
+        Value *C = PBr->getCondition();
+        Value *Y = A == C ? Bv : A;
+        Br->setCondition(Y);
+        RecursivelyDeleteTriviallyDeadInstructions(CI);
+        break;
+      }
+    }
   }
   return Changed;
 }
@@ -3378,22 +1709,78 @@ bool AGXCodeGenPrepare::runOnFunction(Function &F) {
       getAnalysis<TargetPassConfig>().getTM<TargetMachine>();
   const auto &ST = TM.getSubtarget<AGXSubtarget>(F);
   bool Changed = diagnoseDoubles(F);
+  // (first: a whole-kernel copy, before any expansion of the divisions)
+  Changed |= pow2DivisorVersions(F, Pow2Test);
+  // (first: the loops' maxima as the front end wrote them)
+  markExpsBelowLoopMax(F);
+  Changed |= threadDecidedBranches(F);
+  Changed |= mergeSameConditionIfs(F);
+  Changed |= mergePhiOperations(F);
+  Changed |= signedWideMuls(F);
+  // (before the min / max flushes, which hide the NaN selects' operands)
+  Changed |= foldNeverNaNTests(F);
+  Changed |= zeroSignFreeMinMax(F);
+  // (after the zero-sign-free min / max: an nsz link lowers without the fix
+  // this defers, to as few instructions)
+  Changed |= deferredMinMaxReductions(F);
+  Changed |= combineDeferredMinMax(F);
+  Changed |= onlineSoftmaxExps(F);
+  Changed |= rebaseLoopIndices(F);
+  Changed |= relativeIndexSelects(F);
+  Changed |= reluZeroSelects(F);
+  Changed |= conditionalSums(F);
+  // (before the dyadic sums: the conversions they fold)
+  Changed |= satConvertClampSelects(F);
+  Changed |= exactDyadicSums(F);
+  // (after: exactDyadicSums takes converted bytes' sums as integer ones)
+  Changed |= byteFloatsALU(F);
+  Changed |= AGX::narrowBoundedI64(F);
+  // (after the indices are rebased and narrowed, which need the loops' own
+  // exit compares)
+  Changed |= maskedTailExits(F);
+  Changed |= narrowSignedCompares(F);
+  Changed |= narrowTruncatedOps(F);
+  Changed |= halfFromFloat(F);
   // (before the matrix FMAs become i64 operands, which the fold does not see through)
   Changed |= foldLaneIdentities(F);
+  // (before the scan recognition, which matches the folded segment tests)
+  Changed |= rangedCompares(F);
+  Changed |= simdScans(F, ST);
+  Changed |= ownValueShifts(F);
+  Changed |= mergeLoopExits(F);
+  {
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
+    Changed |= branchConditionSelects(F, LI);
+  }
+  Changed |= forwardOwnSlots(F);
+  Changed |= strideDivisions(F);
   Changed |= lowerMatrixFMA(F, ST);
+  Changed |= lanePermutations(F);
   if (ST.hasQuadShuffleIndexMerge())
     Changed |= lowerDivergentShuffles(F, TTI);
-  Changed |= combineUniformAtomics(F, TTI);
   Changed |= lowerConstrainedFP(F);
+  if (!ST.hasIEEEFP32())
+    Changed |= tanhPlusOnes(F);
   Changed |= expandMath(F, ST);
+  Changed |= bfloatSqrts(F, ST);
   Changed |= flushHalfDenormals(F);
   Changed |= flushFloatMinMax(F);
-  Changed |= expandDivisions(F);
+  Changed |= expandDivisions(F, Pow2Test);
+  // (after the expansions: the exp argument's clamps, the divisions' uses)
+  Changed |= halfSelects(F);
   Changed |= mergeMaskedOrs(F);
   Changed |= permuteBytes(F);
   Changed |= loadBFloatsAsWords(F);
   Changed |= foldConditionChains(F, TTI);
+  Changed |= nonNegXorDivisions(F);
+  Changed |= floorModulos(F);
+  // (last: the lane analyses above see the SIMD-group shuffles)
+  Changed |= quadXorShuffles(F);
+  Changed |= quadShifts(F);
+  Changed |= convertedMinMaxNum(F);
   Changed |= satConvertClamps(F);
+  Changed |= satConvertSelects(F);
   Changed |= loadBytesApart(F);
   Changed |= storeBytesTogether(F);
   Changed |= sinkMulExtensions(F);
@@ -3401,468 +1788,267 @@ bool AGXCodeGenPrepare::runOnFunction(Function &F) {
   Changed |= narrowMaskedIndices(F);
   Changed |= expandMemIntrinsics(F, TTI);
   Changed |= fenceHostCoherentAccesses(F);
+  // (before the block barriers, which take the fences right around one)
+  Changed |= sinkBarrierFences(F);
   Changed |= useBlockBarriers(F, ST);
-  Changed |= unifyExits(F);
+  // (late: the folds above see the phis of the guarded loads)
+  Changed |= speculateThreadgroupLoads(F);
+  Changed |= agxUnifyExits(F);
   return Changed;
 }
 
-static cl::opt<bool> AGXAtomicOptimizer(
-    "agx-atomic-optimizer", cl::init(false), cl::Hidden,
-    cl::desc("Combine the atomics of a SIMD-group to one uniform address into "
-             "one atomic of the group's reduction (as AMDGPUAtomicOptimizer)"));
+/// Fewest fallbacks of one condition in a block branched around.
+static constexpr unsigned RareFallbacksMin = 2;
 
-/// The AGX SIMD-group reduction operation (AGX::SIMDOp numbering of
-/// llvm.agx.simd.reduce) for an atomicrmw, or -1.
-static int simdOpFor(const AtomicRMWInst &RMW) {
-  bool Int32 = RMW.getType()->isIntegerTy(32);
-  switch (RMW.getOperation()) {
-  case AtomicRMWInst::Add:
-  case AtomicRMWInst::Sub:
-    return Int32 ? 16 : -1;
-  case AtomicRMWInst::And:
-    return Int32 ? 0 : -1;
-  case AtomicRMWInst::Or:
-    return Int32 ? 2 : -1;
-  case AtomicRMWInst::Xor:
-    return Int32 ? 4 : -1;
-  case AtomicRMWInst::Min:
-    return Int32 ? 20 : -1;
-  case AtomicRMWInst::Max:
-    return Int32 ? 22 : -1;
-  case AtomicRMWInst::UMin:
-    return Int32 ? 28 : -1;
-  case AtomicRMWInst::UMax:
-    return Int32 ? 30 : -1;
-  default:
-    // Not fadd: a reduction rounds and flushes denormals unlike the atomic
-    // (PTX-formalization atom-f32-ftz).
-    return -1;
+static cl::opt<bool> AGXRareFallbacksMerge(
+    "agx-rare-fallbacks-merge", cl::init(true), cl::Hidden,
+    cl::desc("the fallbacks of every condition in a block (an unrolled "
+             "loop's sins) in one block branched around where no thread "
+             "needs any of them"));
+
+/// The expansions' selects sel(c, a, h) whose h is a fallback for rare
+/// arguments (a call marked agx.rare: sin and cos's hardware reduction past
+/// 2^22) take h from a block branched to only where c is false: a SIMD-group
+/// whose threads all have c skips it (L15-E504). The selects of one block and
+/// condition share the block (sincos's two); with -agx-rare-fallbacks-merge
+/// those of every condition in the block do, branched to where any of the
+/// conditions is false, each select there of its own (an unrolled loop's
+/// sins, L15-E789). After the SimplifyCFG before structurization, which would
+/// speculate h again (AGXRareFallbacks).
+static cl::opt<bool> AGXRareUnlikely(
+    "agx-rare-fallbacks-unlikely", cl::init(true), cl::Hidden,
+    cl::desc("Weight the branch to a rare fallback's block unlikely"));
+
+static bool branchRareFallbacksOnce(Function &F) {
+  MapVector<std::pair<BasicBlock *, Value *>, SmallVector<SelectInst *, 2>>
+      Groups;
+  for (Instruction &I : instructions(F)) {
+    auto *S = dyn_cast<SelectInst>(&I);
+    // (unused: the half of a sin or cos expansion not asked for, until dead
+    // code elimination)
+    if (!S || S->use_empty() || !S->getCondition()->getType()->isIntegerTy(1))
+      continue;
+    auto *H = dyn_cast<CallInst>(S->getFalseValue());
+    if (!H || !H->getMetadata("agx.rare") || !H->hasOneUse() ||
+        H->getParent() != S->getParent())
+      continue;
+    Groups[{S->getParent(),
+            AGXRareFallbacksMerge ? nullptr : S->getCondition()}]
+        .push_back(S);
   }
-}
-
-/// Atomics of every active thread of a SIMD-group to one (uniform) address
-/// become one atomic, done by the first active thread, of the reduction of
-/// their operands; the others' results are rebuilt from the old value and an
-/// exclusive scan (only for add and sub, which have one). 32-bit integers. Same-address
-/// atomics serialize in the memory system, which agx_cost does not model:
-/// off by default until hardware measurements decide it (EXPERIMENTS.md).
-bool AGXCodeGenPrepare::combineUniformAtomics(Function &F,
-                                              const TargetTransformInfo &TTI) {
-  if (!AGXAtomicOptimizer)
-    return false;
-  SmallVector<AtomicRMWInst *, 8> Candidates;
-  for (Instruction &I : instructions(F))
-    if (auto *RMW = dyn_cast<AtomicRMWInst>(&I))
-      if (!RMW->isVolatile() && simdOpFor(*RMW) >= 0)
-        Candidates.push_back(RMW);
-  if (Candidates.empty())
-    return false;
-  DominatorTree DT(F);
-  CycleInfo CI;
-  CI.compute(F);
-  UniformityInfo UI(DT, CI, &TTI);
-  UI.compute();
-
   bool Changed = false;
-  for (AtomicRMWInst *RMW : Candidates) {
-    Value *Ptr = RMW->getPointerOperand();
-    if (UI.isDivergentAtUse(RMW->getOperandUse(AtomicRMWInst::getPointerOperandIndex())))
+  for (auto &[Key, Group] : Groups) {
+    // (one hardware sin or cos is 8 instructions, which AGXLowerControlFlow
+    // runs with an empty mask rather than jump over: the if would only add
+    // its own two)
+    if (Group.size() < RareFallbacksMin)
       continue;
-    AtomicRMWInst::BinOp Op = RMW->getOperation();
-    bool Scan = Op == AtomicRMWInst::Add || Op == AtomicRMWInst::Sub;
-    if (!RMW->use_empty() && !Scan)
+    // (the block the selects are in now: an earlier group's split of their
+    // block moved them to its tail)
+    BasicBlock *BB = Group.front()->getParent();
+    if (any_of(Group, [&](SelectInst *S) { return S->getParent() != BB; }))
       continue;
-    Type *Ty = RMW->getType();
-    Value *V = RMW->getValOperand();
-    int HWOp = simdOpFor(*RMW);
-    IRBuilder<> B(RMW);
-    Value *Total, *Before = nullptr;
-    // From the ballot of the active threads (the active-thread special
-    // registers disagree with it in agx_run).
-    Value *Ballot = B.CreateIntrinsic(Intrinsic::agx_simd_ballot,
-                                      ArrayRef<Type *>(), {B.getTrue()});
-    Value *Lane = B.CreateIntrinsic(Intrinsic::agx_thread_index_in_simdgroup,
-                                    ArrayRef<Type *>(), ArrayRef<Value *>());
-    Value *Active =
-        B.CreateIntrinsic(Intrinsic::ctpop, {B.getInt32Ty()}, {Ballot});
-    Value *Below = B.CreateAnd(
-        Ballot, B.CreateSub(B.CreateShl(B.getInt32(1), Lane), B.getInt32(1)));
-    Value *Index =
-        B.CreateIntrinsic(Intrinsic::ctpop, {B.getInt32Ty()}, {Below});
-    if (!UI.isDivergentAtUse(RMW->getOperandUse(1)) && Ty->isIntegerTy()) {
-      // A uniform operand: n times it for add and sub, itself otherwise.
-      bool Sum = Op == AtomicRMWInst::Add || Op == AtomicRMWInst::Sub;
-      Total = Sum ? B.CreateMul(V, Active) : V;
-      if (Sum && !RMW->use_empty())
-        Before = B.CreateMul(V, Index);
+    SelectInst *First = Group.front();
+    for (SelectInst *S : Group)
+      if (S->comesBefore(First))
+        First = S;
+    // The rest of the block that needs neither the selects nor a write
+    // before it goes ahead of them, out of the join: a load of the tail
+    // starts before the branch, as the scheduler had it (L15-E505), and a
+    // later select's operands are ready at the branch.
+    SmallPtrSet<Instruction *, 16> Stay(Group.begin(), Group.end());
+    SmallVector<Instruction *, 16> Hoist;
+    SmallPtrSet<Instruction *, 16> Hoisted;
+    bool Wrote = false;
+    for (Instruction &I : make_range(std::next(First->getIterator()),
+                                     BB->getTerminator()->getIterator())) {
+      bool Needs = any_of(I.operands(), [&](Value *V) {
+        auto *OI = dyn_cast<Instruction>(V);
+        return OI && Stay.count(OI);
+      });
+      bool Effects = I.mayWriteToMemory() || I.mayHaveSideEffects() ||
+                     (isa<CallBase>(I) && cast<CallBase>(I).isConvergent());
+      Wrote |= Effects;
+      if (Needs || Effects || (Wrote && I.mayReadFromMemory()) ||
+          any_of(Group,
+                 [&](SelectInst *S) { return S->getFalseValue() == &I; }))
+        Stay.insert(&I);
+      else
+        Hoist.push_back(&I), Hoisted.insert(&I);
+    }
+    auto Before = [&](Value *V) {
+      auto *I = dyn_cast<Instruction>(V);
+      // (without -agx-rare-fallbacks-merge, as before the hoist: E504)
+      return !I || I->getParent() != BB || I->comesBefore(First) ||
+             (AGXRareFallbacksMerge && Hoisted.count(I));
+    };
+    // (h moves to the new block: its operands must be there before)
+    auto Ready = [&](SelectInst *S) {
+      return Before(S->getCondition()) && Before(S->getTrueValue()) &&
+             all_of(cast<Instruction>(S->getFalseValue())->operands(),
+                    Before);
+    };
+    SmallVector<SelectInst *, 4> Sels;
+    if (AGXRareFallbacksMerge) {
+      for (SelectInst *S : Group)
+        if (Ready(S))
+          Sels.push_back(S);
+      if (Sels.empty() || Sels.size() < RareFallbacksMin)
+        continue;
     } else {
-      Total = B.CreateIntrinsic(Intrinsic::agx_simd_reduce, {Ty},
-                                {V, B.getInt32(HWOp)});
-      if (!RMW->use_empty())
-        Before = B.CreateIntrinsic(Intrinsic::agx_simd_prefix, {Ty},
-                                   {V, B.getInt32(HWOp)});
+      if (!all_of(Group, Ready))
+        continue;
+      Sels.assign(Group.begin(), Group.end());
     }
-    Value *First = B.CreateICmpEQ(Index, B.getInt32(0));
-    Instruction *Then = SplitBlockAndInsertIfThen(First, RMW, false);
-    BasicBlock *ThenBB = Then->getParent(), *Tail = RMW->getParent();
-    B.SetInsertPoint(Then);
-    AtomicRMWInst *One = B.CreateAtomicRMW(Op, Ptr, Total, RMW->getAlign(),
-                                           RMW->getOrdering(),
-                                           RMW->getSyncScopeID());
-    One->setVolatile(false);
-    if (!RMW->use_empty()) {
-      B.SetInsertPoint(RMW);
-      PHINode *Old = B.CreatePHI(Ty, 2);
-      Old->addIncoming(One, ThenBB);
-      Old->addIncoming(PoisonValue::get(Ty), ThenBB->getSinglePredecessor());
-      // The first active thread's lane: the lowest set bit of the ballot.
-      Value *FirstLane = B.CreateIntrinsic(Intrinsic::cttz, {B.getInt32Ty()},
-                                           {Ballot, B.getTrue()});
-      Value *Base = B.CreateIntrinsic(Intrinsic::agx_simd_shuffle, {Ty},
-                                      {Old, FirstLane});
-      Value *Result = Op == AtomicRMWInst::Sub ? B.CreateSub(Base, Before)
-                                               : B.CreateAdd(Base, Before);
-      RMW->replaceAllUsesWith(Result);
+    for (Instruction *I : Hoist)
+      I->moveBefore(First->getIterator());
+    BasicBlock *Tail = SplitBlock(BB, First);
+    BasicBlock *Rare =
+        BasicBlock::Create(F.getContext(), BB->getName() + ".rare", &F, Tail);
+    IRBuilder<>(Rare).CreateBr(Tail);
+    BB->getTerminator()->eraseFromParent();
+    SetVector<Value *> Conds;
+    for (SelectInst *S : Sels)
+      Conds.insert(S->getCondition());
+    IRBuilder<> BBB(BB);
+    // (L15-E862) the rare side weighted unlikely, so that AGXColdRegions
+    // moves it out of line: skipping it was a taken jump an element
+    MDBuilder RMDB(F.getContext());
+    if (Conds.size() == 1) {
+      BBB.CreateCondBr(Conds[0], Tail, Rare,
+                       AGXRareUnlikely ? RMDB.createLikelyBranchWeights()
+                                       : nullptr);
+    } else {
+      // (whether any condition is false, as a chain of selects: each a
+      // compare-select of its comparison, no i1 values and'ed)
+      Value *Any = BBB.getFalse();
+      for (Value *C : Conds)
+        Any = BBB.CreateSelect(C, Any, BBB.getTrue());
+      BBB.CreateCondBr(Any, Rare, Tail,
+                       AGXRareUnlikely ? RMDB.createUnlikelyBranchWeights()
+                                       : nullptr);
     }
-    (void)Tail;
-    RMW->eraseFromParent();
+    // (a comparison again in the rare block, which its select there reads:
+    // one compare-select, not the condition kept in a register across the
+    // branch)
+    DenseMap<Value *, Value *> RareConds;
+    for (Value *C : Conds) {
+      auto *CI = dyn_cast<CmpInst>(C);
+      RareConds[C] = C;
+      if (Conds.size() > 1 && CI) {
+        Instruction *Clone = CI->clone();
+        Clone->insertBefore(Rare->getTerminator()->getIterator());
+        // (and its fabs, which the compare-select reads as a modifier: one
+        // used across the branch is an and of the bits there)
+        for (Use &U : Clone->operands())
+          if (auto *A = dyn_cast<IntrinsicInst>(U.get());
+              A && A->getIntrinsicID() == Intrinsic::fabs) {
+            Instruction *AC = A->clone();
+            AC->insertBefore(Clone->getIterator());
+            U.set(AC);
+          }
+        RareConds[C] = Clone;
+      }
+    }
+    for (SelectInst *S : Sels) {
+      auto *H = cast<Instruction>(S->getFalseValue());
+      H->moveBefore(Rare->getTerminator()->getIterator());
+      // (branched around: a later round must not take its select in the
+      // rare block for another group)
+      H->setMetadata("agx.rare", nullptr);
+      // (where another condition is false, this one may be true: its value
+      // there the select of the two)
+      Value *R = H;
+      if (Conds.size() > 1)
+        R = SelectInst::Create(RareConds[S->getCondition()],
+                               S->getTrueValue(), H, S->getName() + ".rare",
+                               Rare->getTerminator()->getIterator());
+      PHINode *P = PHINode::Create(S->getType(), 2, S->getName(),
+                                   Tail->begin());
+      P->addIncoming(S->getTrueValue(), BB);
+      P->addIncoming(R, Rare);
+      S->replaceAllUsesWith(P);
+      S->eraseFromParent();
+    }
     Changed = true;
   }
   return Changed;
 }
 
-/// powi(x, n) with a variable n (float, half or bfloat, in float):
-/// pow(|x|, n) (AGX has no powi library function, and SelectionDAG's
-/// fallback, pow(x, n), is NaN for a negative x), with the sign of x for an
-/// odd n. A constant n is left to SelectionDAG's multiplications.
-static bool expandPowI(Function &F) {
-  SmallVector<IntrinsicInst *, 4> Calls;
-  for (Instruction &I : instructions(F))
-    if (auto *II = dyn_cast<IntrinsicInst>(&I);
-        II && II->getIntrinsicID() == Intrinsic::powi &&
-        !isa<Constant>(II->getArgOperand(1)) &&
-        (II->getType()->isFloatTy() || II->getType()->isHalfTy() ||
-         II->getType()->isBFloatTy()))
-      Calls.push_back(II);
-  for (IntrinsicInst *II : Calls) {
-    IRBuilder<> B(II);
-    B.setFastMathFlags(II->getFastMathFlags());
-    Type *F32 = B.getFloatTy();
-    Value *X = B.CreateFPExt(II->getArgOperand(0), F32);
-    Value *N = II->getArgOperand(1);
-    Value *Mag = B.CreateBinaryIntrinsic(
-        Intrinsic::pow, B.CreateUnaryIntrinsic(Intrinsic::fabs, X),
-        B.CreateSIToFP(N, F32));
-    Value *Odd = B.CreateTrunc(N, B.getInt1Ty());
-    Value *R = B.CreateCopySign(
-        Mag, B.CreateSelect(Odd, X, ConstantFP::get(F32, 1.0)));
-    R = B.CreateFPTrunc(R, II->getType());
-    R->takeName(II);
-    II->replaceAllUsesWith(R);
-    II->eraseFromParent();
-  }
-  return !Calls.empty();
+/// branchRareFallbacksOnce until no group is left: with
+/// -agx-rare-fallbacks-merge, the selects a block's branch could not take
+/// (an operand behind a store) are in its tail, a block of their own.
+static bool branchRareFallbacks(Function &F) {
+  if (!AGXRareFallbacksMerge)
+    return branchRareFallbacksOnce(F);
+  bool Changed = false;
+  while (branchRareFallbacksOnce(F))
+    Changed = true;
+  return Changed;
 }
 
-/// frem of float, half and bfloat (in float): fmod, exact (an fmod of
-/// half or bfloat values is one, so the truncation back is exact). A step reduces a by a
-/// divisor d with a / d < 2^24: q = trunc(a / d) is the integer part n or,
-/// rounded up, n + 1 (the quotient is correctly rounded and n representable),
-/// so the remainder is a - q d or a - (q - 1) d, whichever is in [0, d)
-/// (exact, or flushed). While a exceeds b 2^23 by more than an exponent
-/// step, a is first reduced by b 2^j, a multiple of b, with a / (b 2^j) <
-/// 2^24 (each step takes 23 bits off the exponent). A denormal b (IEEE float)
-/// is normalized by 2^24 for the loop, with a last step by b itself. The
-/// result has the sign of a; fmod(x, +-inf) is x (also a denormal x), and
-/// NaN for an infinite or NaN x, a NaN or zero y.
-static bool expandFRem(Function &F, const AGXSubtarget &ST) {
-  SmallVector<BinaryOperator *, 4> Rems;
-  for (Instruction &I : instructions(F))
-    if (I.getOpcode() == Instruction::FRem &&
-        (I.getType()->isFloatTy() || I.getType()->isHalfTy() ||
-         I.getType()->isBFloatTy()))
-      Rems.push_back(cast<BinaryOperator>(&I));
-  bool DenormalB =
-      ST.hasIEEEFP32() &&
-      F.getDenormalMode(APFloat::IEEEsingle()).Input == DenormalMode::IEEE;
-  for (BinaryOperator *Rem : Rems) {
-    LLVMContext &Ctx = F.getContext();
-    BasicBlock *Before = Rem->getParent();
-    BasicBlock *After = Before->splitBasicBlock(Rem, "frem.done");
-    BasicBlock *Header = BasicBlock::Create(Ctx, "frem.loop", &F, After);
-    BasicBlock *Body = BasicBlock::Create(Ctx, "frem.reduce", &F, After);
-    Before->getTerminator()->eraseFromParent();
-
-    IRBuilder<> B(Before);
-    Type *F32 = B.getFloatTy(), *I32 = B.getInt32Ty();
-    auto K = [&](float V) { return ConstantFP::get(F32, V); };
-    auto Bits = [&](Value *V) { return B.CreateBitCast(V, I32); };
-    auto Exponent = [&](Value *V) { return B.CreateLShr(Bits(V), 23); };
-    // a mod d for a / d < 2^24 (a, d positive)
-    auto Step = [&](Value *A, Value *D) {
-      Value *Q = B.CreateUnaryIntrinsic(Intrinsic::trunc, B.CreateFDiv(A, D));
-      auto Rem = [&](Value *Q) {
-        return B.CreateIntrinsic(Intrinsic::fma, {F32},
-                                 {B.CreateFNeg(Q), D, A});
-      };
-      // With q one too large, a - (q - 1) d is the remainder (below d);
-      // with the right q it is at least d. (a - q d < 0 would not show an
-      // overestimate whose remainder is flushed.)
-      Value *Low = Rem(B.CreateFSub(Q, K(1.0f)));
-      return B.CreateSelect(B.CreateFCmpOLT(Low, D), Low, Rem(Q));
-    };
-
-    Value *X = B.CreateFPExt(Rem->getOperand(0), F32);
-    Value *Y = B.CreateFPExt(Rem->getOperand(1), F32);
-    Value *AX = B.CreateUnaryIntrinsic(Intrinsic::fabs, X);
-    Value *AY = B.CreateUnaryIntrinsic(Intrinsic::fabs, Y);
-    Value *BN = AY;
-    if (DenormalB)
-      BN = B.CreateSelect(B.CreateFCmpOLT(AY, K(0x1p-126f)),
-                          B.CreateFMul(AY, K(0x1p24f)), AY);
-    // NaN, or x itself for an infinite y: no reduction.
-    Value *NaN = B.CreateOr(B.CreateFCmpUGE(AX, K(INFINITY)),
-                            B.CreateFCmpULE(BN, K(0.0f)));
-    Value *YInf = B.CreateFCmpOEQ(AY, K(INFINITY));
-    Value *Start = B.CreateSelect(B.CreateOr(NaN, YInf), K(0.0f), AX);
-    Value *EB = Exponent(BN);
-    B.CreateBr(Header);
-
-    B.SetInsertPoint(Header);
-    PHINode *A = B.CreatePHI(F32, 2);
-    A->addIncoming(Start, Before);
-    Value *J = B.CreateSub(B.CreateSub(Exponent(A), EB), B.getInt32(23));
-    B.CreateCondBr(B.CreateICmpSGT(J, B.getInt32(0)), Body, After);
-
-    B.SetInsertPoint(Body);
-    Value *BK = B.CreateBitCast(B.CreateAdd(Bits(BN), B.CreateShl(J, 23)), F32);
-    A->addIncoming(Step(A, BK), Body);
-    B.CreateBr(Header);
-
-    B.SetInsertPoint(Rem);
-    Value *R = Step(A, BN);
-    if (DenormalB)
-      R = Step(R, AY);
-    R = B.CreateCopySign(R, X);
-    R = B.CreateSelect(YInf, X, R);
-    R = B.CreateSelect(NaN, K(NAN), R);
-    R = B.CreateFPTrunc(R, Rem->getType());
-    R->takeName(Rem);
-    Rem->replaceAllUsesWith(R);
-    Rem->eraseFromParent();
-  }
-  return !Rems.empty();
-}
-
-static cl::opt<bool> AGXIntToBFloatOnce(
-    "agx-int-to-bf16-once", cl::init(true), cl::Hidden,
-    cl::desc("Convert integers of more than 24 bits to bfloat with one "
-             "rounding (rounded to odd at 24 bits first)"));
-
-/// sitofp / uitofp of an integer of more than 24 bits to bfloat, rounded once:
-/// instruction selection converts to float (rounded) and rounds that to
-/// bfloat again, which is wrong where the first rounding lands on a bfloat
-/// halfway point (21430271 came out 0x4ba4, not 0x4ba3). |x| is first rounded
-/// to odd at 24 significant bits (the bits below cleared, the lowest kept one
-/// set where any of them was): that converts to float exactly, and rounding
-/// it to nearest bfloat is rounding x once (float keeps the 2 extra bits).
-static bool convertIntsToBFloatOnce(Function &F) {
-  if (!AGXIntToBFloatOnce)
-    return false;
-  SmallVector<CastInst *, 4> Casts;
-  for (Instruction &I : instructions(F))
-    if (auto *C = dyn_cast<CastInst>(&I);
-        C && (isa<SIToFPInst>(C) || isa<UIToFPInst>(C)) &&
-        C->getType()->isBFloatTy() &&
-        C->getSrcTy()->getIntegerBitWidth() > 24)
-      Casts.push_back(C);
-  for (CastInst *C : Casts) {
-    IRBuilder<> B(C);
-    Value *X = C->getOperand(0);
-    auto *Ty = cast<IntegerType>(X->getType());
-    unsigned W = Ty->getBitWidth();
-    bool Signed = isa<SIToFPInst>(C);
-    auto K = [&](uint64_t V) { return ConstantInt::get(Ty, V); };
-    Value *A = Signed ? B.CreateBinaryIntrinsic(Intrinsic::abs, X, B.getFalse())
-                      : X;
-    // bits below the 24 significant ones: max(W - ctlz(a) - 24, 0)
-    Value *S = B.CreateSub(K(W - 24),
-                           B.CreateBinaryIntrinsic(
-                               Intrinsic::umin,
-                               B.CreateBinaryIntrinsic(Intrinsic::ctlz, A,
-                                                       B.getFalse()),
-                               K(W - 24)));
-    Value *Low = B.CreateSub(B.CreateShl(K(1), S), K(1));
-    Value *Sticky = B.CreateZExt(B.CreateICmpNE(B.CreateAnd(A, Low), K(0)), Ty);
-    Value *Odd = B.CreateOr(B.CreateAnd(A, B.CreateNot(Low)),
-                            B.CreateShl(Sticky, S));
-    Value *R = B.CreateFPTrunc(B.CreateUIToFP(Odd, B.getFloatTy()),
-                               C->getType());
-    if (Signed)
-      R = B.CreateSelect(B.CreateICmpSLT(X, K(0)), B.CreateFNeg(R), R);
-    R->takeName(C);
-    C->replaceAllUsesWith(R);
-    C->eraseFromParent();
-  }
-  return !Casts.empty();
-}
-
-/// lround / llround / lrint / llrint (no libcalls on AGX; half could not be
-/// selected): the integral value (round: halfway away from zero; rint: to
-/// nearest even, the only rounding direction here) converted, frozen (an
-/// out-of-range or NaN operand gives an unspecified value, not poison).
-static bool expandRoundToInt(Function &F) {
-  SmallVector<IntrinsicInst *, 4> Calls;
-  for (Instruction &I : instructions(F))
-    if (auto *II = dyn_cast<IntrinsicInst>(&I))
-      switch (II->getIntrinsicID()) {
-      case Intrinsic::lround:
-      case Intrinsic::llround:
-      case Intrinsic::lrint:
-      case Intrinsic::llrint:
-        Calls.push_back(II);
-        break;
-      default:
-        break;
-      }
-  for (IntrinsicInst *II : Calls) {
-    IRBuilder<> B(II);
-    Intrinsic::ID ID = II->getIntrinsicID();
-    bool Away = ID == Intrinsic::lround || ID == Intrinsic::llround;
-    Value *X = II->getArgOperand(0);
-    Value *R = B.CreateUnaryIntrinsic(Away ? Intrinsic::round : Intrinsic::rint, X);
-    R = B.CreateFreeze(B.CreateFPToSI(R, II->getType()));
-    R->takeName(II);
-    II->replaceAllUsesWith(R);
-    II->eraseFromParent();
-  }
-  return !Calls.empty();
-}
-
-bool AGXCodeGenPrepare::expandMath(Function &F, const AGXSubtarget &ST) {
-  bool Changed = expandRoundToInt(F);
-  Changed |= expandPowI(F);
-  Changed |= expandFRem(F, ST);
-  Changed |= convertIntsToBFloatOnce(F);
-  // An expansion may use functions that are expanded in turn (tan's sin).
-  for (;;) {
-    SmallVector<IntrinsicInst *, 8> Calls;
-    for (Instruction &I : instructions(F)) {
-      auto *II = dyn_cast<IntrinsicInst>(&I);
-      if (!II)
-        continue;
-      // With ieee-fp32, AGXStrictFP computes the precise functions exactly.
-      bool Approx = (isa<FPMathOperator>(II) && II->hasApproxFunc()) ||
-                    ST.hasIEEEFP32();
-      // The type of the operand: sincos returns a pair.
-      if (II->arg_size() &&
-          AGX::canExpandMath(II->getIntrinsicID(),
-                             II->getArgOperand(0)->getType(), Approx))
-        Calls.push_back(II);
-    }
-    if (Calls.empty())
-      return Changed;
-    for (IntrinsicInst *II : Calls) {
-      IRBuilder<> B(II);
-      B.setFastMathFlags(II->getFastMathFlags());
-      SmallVector<Value *, 2> Args(II->args());
-      Value *R = AGX::expandMath(B, II->getIntrinsicID(), Args,
-                                 !ST.hasIEEEFP32());
-      R->takeName(II);
-      II->replaceAllUsesWith(R);
-      II->eraseFromParent();
-    }
+namespace {
+/// (L15-E860) CodeGenPrepare's slow-division bypass branches on whether a
+/// 64-bit division's operands fit 32 bits (icmp ult (or a, b), 2^32, or the
+/// test reused as icmp ugt (or a, b), 2^32 - 1) to a 32-bit division and to
+/// the 64-bit one, with no weights. On a GPU the
+/// operands are an index and a size nearly always within 32 bits, and the
+/// 64-bit side is a long expansion that a jump not taken skipping it would
+/// save 34 cycles a division for: weighted unlikely, AGXColdRegions moves it
+/// out of line.
+static bool weightBypassedDivisions(Function &F) {
+  using namespace PatternMatch;
+  bool Changed = false;
+  for (BasicBlock &BB : F) {
+    auto *Br = dyn_cast<CondBrInst>(BB.getTerminator());
+    if (!Br || Br->hasMetadata(LLVMContext::MD_prof) ||
+        Br->getSuccessor(0) == Br->getSuccessor(1))
+      continue;
+    // (a | b) < 2^32: the fits side true; (a | b) > 2^32 - 1: false
+    Value *Or;
+    bool FitsTrue;
+    if (match(Br->getCondition(),
+              m_SpecificICmp(ICmpInst::ICMP_ULT, m_Value(Or),
+                             m_SpecificInt(APInt(64, 1) << 32))))
+      FitsTrue = true;
+    else if (match(Br->getCondition(),
+                   m_SpecificICmp(ICmpInst::ICMP_UGT, m_Value(Or),
+                                  m_SpecificInt(APInt::getLowBitsSet(64, 32)))))
+      FitsTrue = false;
+    else
+      continue;
+    if (!match(Or, m_Or(m_Value(), m_Value())))
+      continue;
+    MDBuilder MDB(F.getContext());
+    Br->setMetadata(LLVMContext::MD_prof,
+                    FitsTrue ? MDB.createLikelyBranchWeights()
+                             : MDB.createUnlikelyBranchWeights());
+    // (and the 64-bit side marked cold, for AGXColdRegions: the structurizer
+    // keeps the block but not always the probabilities of the edges into it)
+    BasicBlock *Slow = Br->getSuccessor(FitsTrue ? 1 : 0);
+    if (Slow->getSinglePredecessor() == &BB)
+      Slow->getFirstNonPHIIt()->setMetadata("agx.cold",
+                                               MDNode::get(F.getContext(), {}));
     Changed = true;
   }
+  return Changed;
 }
 
-/// With "agx-max-threads-per-threadgroup" at most 128, the threadgroup is one
-/// aligned block of 4 SIMD-groups (or less: a block cut short by the end of
-/// the threadgroup does not wait for the missing groups). Its block_barrier
-/// waits for the same threads as threadgroup_barrier, about 3x faster on G14,
-/// and orders their threadgroup and device memory, so the workgroup-scope
-/// fences right around the barrier go too.
-bool AGXCodeGenPrepare::useBlockBarriers(Function &F, const AGXSubtarget &ST) {
-  unsigned Threads =
-      F.getFnAttributeAsParsedInteger("agx-max-threads-per-threadgroup", 0);
-  if (!ST.hasBlockBarrier() || Threads == 0 || Threads > 128)
-    return false;
-  SmallVector<IntrinsicInst *, 4> Barriers;
-  for (Instruction &I : instructions(F))
-    if (auto *II = dyn_cast<IntrinsicInst>(&I);
-        II && II->getIntrinsicID() == Intrinsic::agx_threadgroup_barrier)
-      Barriers.push_back(II);
-  SyncScope::ID Workgroup = F.getContext().getOrInsertSyncScopeID("workgroup");
-  auto IsWorkgroupFence = [&](Instruction *I) {
-    auto *Fence = dyn_cast_or_null<FenceInst>(I);
-    return Fence && Fence->getSyncScopeID() == Workgroup;
-  };
-  for (IntrinsicInst *II : Barriers) {
-    for (Instruction *Fence : {II->getPrevNode(), II->getNextNode()})
-      if (IsWorkgroupFence(Fence))
-        Fence->eraseFromParent();
-    IRBuilder<> B(II);
-    B.CreateIntrinsic(Intrinsic::agx_block_barrier, {});
-    II->eraseFromParent();
-  }
-  return !Barriers.empty();
-}
-
-static bool isSystemScope(SyncScope::ID Scope, LLVMContext &Ctx) {
-  return Scope == SyncScope::System ||
-         Scope == Ctx.getOrInsertSyncScopeID("one-as");
-}
-
-bool AGX::isHostCoherentAccess(const Instruction &I) {
-  unsigned AS;
-  if (const auto *L = dyn_cast<LoadInst>(&I)) {
-    if (!L->isVolatile() &&
-        !(L->isAtomic() && isSystemScope(L->getSyncScopeID(), I.getContext())))
+/// branchRareFallbacks as a pass of its own, after the SimplifyCFG before
+/// structurization.
+class AGXRareFallbacks : public FunctionPass {
+public:
+  static char ID;
+  AGXRareFallbacks() : FunctionPass(ID) {}
+  StringRef getPassName() const override { return "AGX Rare Fallbacks"; }
+  bool runOnFunction(Function &F) override {
+    if (skipFunction(F))
       return false;
-    AS = L->getPointerAddressSpace();
-  } else if (const auto *S = dyn_cast<StoreInst>(&I)) {
-    if (!S->isVolatile() &&
-        !(S->isAtomic() && isSystemScope(S->getSyncScopeID(), I.getContext())))
-      return false;
-    AS = S->getPointerAddressSpace();
-  } else {
-    return false;
+    bool Changed = weightBypassedDivisions(F);
+    return branchRareFallbacks(F) || Changed;
   }
-  return AS == AGX::DEVICE_ADDRESS || AS == AGX::GENERIC_ADDRESS;
-}
+};
+} // namespace
 
-bool AGX::isHostCoherentAccess(const MachineInstr &MI) {
-  LLVMContext &Ctx = MI.getMF()->getFunction().getContext();
-  for (const MachineMemOperand *MMO : MI.memoperands())
-    if (MMO->isVolatile() ||
-        (MMO->isAtomic() && isSystemScope(MMO->getSyncScopeID(), Ctx)))
-      return true;
-  return false;
-}
-
-/// Host memory written during a dispatch is seen only by a coherent load
-/// after an f59d, and the host sees a store during the dispatch only when it
-/// is coherent and followed by an f533 (ptx-re-blockers B7, Apple-M2-Playground
-/// 2026-10-16-cpu-gpu-visibility). The coherency bit is set when the access is
-/// encoded (AGXMCInstLower); the barriers go here.
-bool AGXCodeGenPrepare::fenceHostCoherentAccesses(Function &F) {
-  SmallVector<Instruction *, 8> Accesses;
-  for (Instruction &I : instructions(F))
-    if (AGX::isHostCoherentAccess(I))
-      Accesses.push_back(&I);
-  if (Accesses.empty())
-    return false;
-  Module &M = *F.getParent();
-  Function *Barrier = Intrinsic::getOrInsertDeclaration(
-      &M, Intrinsic::agx_memory_barrier);
-  for (Instruction *I : Accesses) {
-    IRBuilder<> B(I);
-    if (isa<StoreInst>(I))
-      B.SetInsertPoint(I->getNextNode());
-    // f59d is memory_barrier 3, 1, 9; f533 is 0, 3, 3.
-    unsigned A = isa<LoadInst>(I) ? 3 : 0, Bv = isa<LoadInst>(I) ? 1 : 3,
-             C = isa<LoadInst>(I) ? 9 : 3;
-    B.CreateCall(Barrier, {B.getInt32(A), B.getInt32(Bv), B.getInt32(C)});
-  }
-  return true;
-}
+AGX_DEFINE_PASS(AGXRareFallbacks, "agx-rare-fallbacks", "AGX Rare Fallbacks",
+                FunctionPass, createAGXRareFallbacksPass)

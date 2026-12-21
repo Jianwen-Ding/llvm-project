@@ -223,6 +223,12 @@ public:
     // if this candidate is used as the basis of an executed rewrite.
     SmallVector<Instruction *> DropList;
 
+    // Whether Ins can be reused as a basis (ScalarEvolution's
+    // canReuseInstruction), computed the first time a candidate similar to
+    // this one looks for a basis.
+    enum ReuseState : uint8_t { ReuseUnknown, Reusable, NotReusable };
+    ReuseState Reuse = ReuseUnknown;
+
     /// Cost model: Evaluate the computational efficiency of the candidate.
     ///
     /// Efficiency levels (higher is better):
@@ -512,6 +518,10 @@ private:
 
   bool candidatePredicate(Candidate *Basis, Candidate &C, Candidate::DKind K);
 
+  // Whether Basis.Ins can be reused to rewrite another candidate (filling
+  // Basis.DropList), cached on Basis.
+  bool isReusableBasis(Candidate &Basis);
+
   bool hasSameSCEVUnknowns(const SCEV *A, const SCEV *B);
 
   bool searchFrom(const CandidateDictTy::BBToCandsTy &BBToCands, Candidate &C,
@@ -757,7 +767,7 @@ bool StraightLineStrengthReduce::hasSameSCEVUnknowns(const SCEV *A,
 bool StraightLineStrengthReduce::candidatePredicate(Candidate *Basis,
                                                     Candidate &C,
                                                     Candidate::DKind K) {
-  if (!isSimilar(C, *Basis, K))
+  if (!isSimilar(C, *Basis, K) || !isReusableBasis(*Basis))
     return false;
 
   // Once a reusable delta is found, only a constant delta can improve it.
@@ -1092,14 +1102,25 @@ void StraightLineStrengthReduce::allocateCandidatesAndFindBasis(
   LLVM_DEBUG(dbgs() << "Allocated Candidate: " << C << "\n");
   Candidates.push_back(C);
   RewriteCandidates[C.Ins].push_back(&Candidates.back());
-  // Only add to the dict if this instruction is safe to reuse as a basis. By
-  // doing this early we avoid calling canReuseInstruction repeatedly for the
-  // same instruction. The DropList is stored on the Candidate so the flags can
-  // be dropped only if this candidate is used by an executed rewrite.
-  if (!Opts.enable_poison_reuse_guard ||
-      SE->canReuseInstruction(SE->getSCEV(I), I, Candidates.back().DropList)) {
-    CandidateDict.add(Candidates.back());
-  }
+  // Whether the instruction is safe to reuse as a basis is checked when a
+  // similar candidate first considers it (isReusableBasis): most candidates
+  // are never considered, and canReuseInstruction's poison analysis took
+  // seconds on large straight-line kernels when run for every candidate. The
+  // IR does not change before the rewrites, so the answer is the same.
+  CandidateDict.add(Candidates.back());
+}
+
+bool StraightLineStrengthReduce::isReusableBasis(Candidate &Basis) {
+  if (!Opts.enable_poison_reuse_guard)
+    return true;
+  // The DropList is stored on the Candidate so the flags can be dropped only
+  // if this candidate is used by an executed rewrite.
+  if (Basis.Reuse == Candidate::ReuseUnknown)
+    Basis.Reuse = SE->canReuseInstruction(SE->getSCEV(Basis.Ins), Basis.Ins,
+                                          Basis.DropList)
+                      ? Candidate::Reusable
+                      : Candidate::NotReusable;
+  return Basis.Reuse == Candidate::Reusable;
 }
 
 void StraightLineStrengthReduce::allocateCandidatesAndFindBasis(
